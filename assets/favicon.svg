@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <!-- jux Favicon (optimized fill ratio for 16px / 32px browser tabs) -->
+  <rect width="64" height="64" rx="14" fill="#09090B" />
+  <g transform="translate(32, 32) scale(0.132) translate(-266, -256)">
+    <rect x="114" y="138" width="38" height="38" rx="7" fill="#FF4D1A" />
+    <path
+      d="M 114 202
+         H 150
+         V 304
+         C 150 348 124 372 82 372
+         H 76
+         V 338
+         H 82
+         C 104 338 114 326 114 302
+         Z"
+      fill="#FAFAFA"
+    />
+    <path
+      d="M 184 202
+         H 220
+         V 276
+         C 220 298 232 310 250 310
+         C 268 310 280 298 280 276
+         V 202
+         H 316
+         V 338
+         H 282
+         V 318
+         C 271 332 256 341 236 341
+         C 202 341 184 318 184 280
+         Z"
+      fill="#FAFAFA"
+    />
+    <path
+      d="M 338 202
+         H 380
+         L 396 236
+         L 412 202
+         H 454
+         L 416 268
+         L 456 338
+         H 414
+         L 396 302
+         L 378 338
+         H 336
+         L 376 268
+         Z"
+      fill="#FAFAFA"
+    />
+  </g>
+</svg>

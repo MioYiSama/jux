@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 272" width="420" height="272" fill="none">
+  <!-- jux Monochrome Wordmark (uses currentColor for CSS/inline embedding) -->
+  <g transform="translate(-56, -120)" fill="currentColor">
+    <rect x="114" y="140" width="36" height="36" rx="7" />
+    <path d="M 114 202 H 150 V 304 C 150 348 124 372 82 372 H 76 V 338 H 82 C 104 338 114 326 114 302 Z" />
+    <path d="M 184 202 H 220 V 276 C 220 298 232 310 250 310 C 268 310 280 298 280 276 V 202 H 316 V 338 H 282 V 318 C 271 332 256 341 236 341 C 202 341 184 318 184 280 Z" />
+    <path d="M 338 202 H 380 L 396 236 L 412 202 H 454 L 416 268 L 456 338 H 414 L 396 302 L 378 338 H 336 L 376 268 Z" />
+  </g>
+</svg>
