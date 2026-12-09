@@ -1,0 +1,251 @@
+//! Error recovery, Roslyn trivia attachment, bounded `NodeCache`, custom `TreeSink`,
+//! non-ASCII diagnostic spans, and `proptest` round-trip tests for `jux_syntax`.
+
+use jux_base::{FileId, LineIndex};
+use jux_diagnostics::{RenderOptions, SingleFileSource, render_diagnostic};
+use jux_syntax::ast::{AstNode, MemberDecl, SourceFile, TypeDecl};
+use jux_syntax::{NodeCache, ParseMode, SyntaxKind, TreeSink, parse, parse_into_sink};
+use proptest::prelude::*;
+
+#[test]
+fn broken_member_recovers_and_parses_subsequent_valid_members() {
+    let src = r#"
+public class BrokenRecovery {
+    private int broken = ;
+    public @@@ garbage here;
+
+    public String healthyAfterBrokenField(int count) {
+        return "ok:" + count;
+    }
+
+    void brokenStmtMethod() {
+        int x = 1 + ;
+        String s = "unterminated string on this line
+        int recovered = 42;
+    }
+
+    public int healthyAfterBrokenMethod(int a, int b) {
+        return a + b;
+    }
+}
+"#;
+    let parsed = parse(src, ParseMode::Full);
+    // Must report errors (not vacuous) AND stay 100% lossless!
+    assert!(!parsed.ok(), "broken corpus must report syntax errors");
+    assert_eq!(parsed.syntax().to_full_string(), src);
+
+    let Some(SourceFile::CompilationUnit(cu)) = parsed.tree() else {
+        panic!("expected CompilationUnit");
+    };
+    let TypeDecl::Class(cls) = cu.type_decls().next().expect("class") else {
+        panic!("expected ClassDecl");
+    };
+    let method_names: Vec<String> = cls
+        .body()
+        .expect("class body")
+        .members()
+        .filter_map(|m| match m {
+            MemberDecl::Method(md) => md.name().map(|t| t.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        method_names.contains(&"healthyAfterBrokenField".to_owned()),
+        "parser failed to recover member after broken field; got {method_names:?}"
+    );
+    assert!(
+        method_names.contains(&"healthyAfterBrokenMethod".to_owned()),
+        "parser failed to recover member after broken method; got {method_names:?}"
+    );
+}
+
+#[test]
+fn roslyn_leading_and_trailing_trivia_attachment() {
+    let src = concat!(
+        "class TriviaDemo {\n",
+        "    int first = 1; // trailing on first\n",
+        "    /** Javadoc for second */\n",
+        "    /// Markdown doc for second\n",
+        "    int second = 2;\n",
+        "}\n",
+        "// trailing EOF comment",
+    );
+
+    let parsed = parse(src, ParseMode::Full);
+    assert!(parsed.ok(), "errors: {:?}", parsed.errors());
+    assert_eq!(parsed.syntax().to_full_string(), src);
+
+    let Some(SourceFile::CompilationUnit(cu)) = parsed.tree() else {
+        panic!("expected CompilationUnit");
+    };
+    let TypeDecl::Class(cls) = cu.type_decls().next().expect("class") else {
+        panic!("expected ClassDecl");
+    };
+    let members: Vec<_> = cls.body().expect("body").members().collect();
+    assert_eq!(members.len(), 2);
+
+    // Trailing comment on line 2 attaches to `;` of `first`, NOT to `second`!
+    let first_semi = members[0].syntax().last_token().expect("first semi");
+    assert_eq!(first_semi.kind(), SyntaxKind::Semi);
+    let first_trailing: Vec<_> = first_semi
+        .trailing_trivia()
+        .into_iter()
+        .map(|t| (t.kind(), t.text().to_owned()))
+        .collect();
+    assert_eq!(
+        first_trailing,
+        vec![
+            (SyntaxKind::Whitespace, " ".to_owned()),
+            (SyntaxKind::LineComment, "// trailing on first".to_owned()),
+            (SyntaxKind::Newline, "\n".to_owned()),
+        ]
+    );
+
+    // Javadoc + Markdown Javadoc on lines 3-4 attach as leading trivia of `second`'s first token!
+    let second_first_tok = members[1].syntax().first_token().expect("second first tok");
+    assert_eq!(second_first_tok.kind(), SyntaxKind::IntKw);
+    let second_leading_kinds: Vec<_> = second_first_tok
+        .leading_trivia()
+        .into_iter()
+        .map(|t| t.kind())
+        .collect();
+    assert!(
+        second_leading_kinds.contains(&SyntaxKind::DocComment),
+        "Javadoc must attach to `second` leading trivia: {second_leading_kinds:?}"
+    );
+    assert!(
+        second_leading_kinds.contains(&SyntaxKind::MarkdownDocComment),
+        "Markdown Javadoc must attach to `second` leading trivia: {second_leading_kinds:?}"
+    );
+
+    // Trimmed `text_range()` of `second` excludes its leading Javadoc and trailing newline!
+    let second_trimmed = members[1]
+        .syntax()
+        .text_range()
+        .slice(src)
+        .expect("valid slice");
+    assert_eq!(second_trimmed, "int second = 2;");
+}
+
+#[test]
+fn non_ascii_cjk_and_emoji_syntax_error_renders_accurately() {
+    let src = "class 测试 { String s = \"中文🚀\"; int broken = ; }\n";
+    let parsed = parse(src, ParseMode::Full);
+    assert!(!parsed.ok());
+    assert_eq!(parsed.syntax().to_full_string(), src);
+
+    let file = FileId::new(1);
+    let diag = parsed.errors()[0].to_diagnostic(file);
+    let line_index = LineIndex::new(src);
+    let source_view = SingleFileSource::new(file, "Test.java", src, &line_index);
+    let rendered = render_diagnostic(&diag, &source_view, RenderOptions::plain());
+    assert!(
+        rendered.contains("Test.java:1:"),
+        "expected file:line header in rendered diagnostic:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("中文🚀"),
+        "expected non-ASCII source line preserved:\n{rendered}"
+    );
+}
+
+#[test]
+fn node_cache_is_strictly_bounded_for_long_lived_lsp() {
+    let mut cache = NodeCache::new();
+    for i in 0..10_000u32 {
+        let short_ident = format!("id_{i}");
+        let _ = cache.token(SyntaxKind::Ident, &short_ident, Vec::new(), Vec::new());
+        let short_ws = format!("// c{i}");
+        let _ = cache.trivia(SyntaxKind::LineComment, &short_ws);
+        // Large strings are never cached.
+        let big = "x".repeat(128);
+        let _ = cache.token(SyntaxKind::StringLiteral, &big, Vec::new(), Vec::new());
+    }
+    assert!(
+        cache.token_len() <= 4096,
+        "token cache grew unbounded: {}",
+        cache.token_len()
+    );
+    assert!(
+        cache.trivia_len() <= 1024,
+        "trivia cache grew unbounded: {}",
+        cache.trivia_len()
+    );
+}
+
+#[test]
+fn decoupled_event_stream_supports_custom_tree_sink() {
+    struct CountingSink {
+        nodes: usize,
+        tokens: usize,
+        lazy_blocks: usize,
+    }
+
+    impl TreeSink for CountingSink {
+        fn start_node(&mut self, _kind: SyntaxKind) {
+            self.nodes += 1;
+        }
+        fn token(&mut self, _kind: SyntaxKind, _n_raw_tokens: u8) {
+            self.tokens += 1;
+        }
+        fn lazy_block_content(&mut self, _n_raw_tokens: usize) {
+            self.lazy_blocks += 1;
+        }
+        fn finish_node(&mut self) {}
+        fn error(&mut self, _message: String) {}
+    }
+
+    let src = "public class Demo { void a() { int x = 1; } void b() { int y = 2; } }";
+    let mut sink = CountingSink {
+        nodes: 0,
+        tokens: 0,
+        lazy_blocks: 0,
+    };
+    parse_into_sink(src, ParseMode::Chameleon, &mut sink);
+    assert!(sink.nodes > 0);
+    assert!(sink.tokens > 0);
+    assert_eq!(
+        sink.lazy_blocks, 2,
+        "expected 2 Chameleon lazy block interiors"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn proptest_arbitrary_utf8_round_trips_in_both_modes(src in ".*") {
+        let full = parse(&src, ParseMode::Full);
+        prop_assert_eq!(full.syntax().to_full_string(), src.as_str());
+
+        let cham = parse(&src, ParseMode::Chameleon);
+        prop_assert_eq!(cham.syntax().to_full_string(), src.as_str());
+    }
+
+    #[test]
+    fn proptest_java_token_soup_round_trips_and_never_panics(
+        tokens in prop::collection::vec(
+            prop::sample::select(vec![
+                "class", "interface", "record", "enum", "sealed", "non-sealed", "permits",
+                "public", "private", "static", "final", "void", "int", "var", "yield", "when",
+                "module", "open", "import", "package", "if", "else", "for", "while", "do",
+                "switch", "case", "default", "try", "catch", "finally", "return", "throw",
+                "new", "this", "super", "instanceof", "null", "true", "false", "_",
+                "Foo", "bar", "x", "1", "3.14", "\"hi\"", "'a'", "\"\"\"\nhello\n\"\"\"",
+                "(", ")", "{", "}", "[", "]", "<", ">", ">>", ">>>", ">=", ">>=", ">>>=",
+                "->", "::", "...", ".", ",", ";", ":", "?", "@", "=", "==", "+", "-", "*", "/",
+                "&&", "||", "&", "|", "!", "~", "++", "--", " ", "\n", "// c\n", "/// md\n",
+                "/* bc */", "/** doc */", "\\u0063lass", "中文", "🚀",
+            ]),
+            0..64,
+        )
+    ) {
+        let src = tokens.join(" ");
+        let full = parse(&src, ParseMode::Full);
+        prop_assert_eq!(full.syntax().to_full_string(), src.as_str());
+
+        let cham = parse(&src, ParseMode::Chameleon);
+        prop_assert_eq!(cham.syntax().to_full_string(), src.as_str());
+    }
+}

@@ -1,0 +1,354 @@
+//! Integration and property tests for `jux_lexer`.
+
+use jux_lexer::{
+    TokenKind, decode_unicode_escapes, has_unicode_escape_candidate, tokenize, tokenize_spanned,
+};
+use proptest::prelude::*;
+
+fn kinds_and_texts(src: &str) -> Vec<(TokenKind, &str)> {
+    tokenize_spanned(src)
+        .into_iter()
+        .map(|st| {
+            (
+                st.token.kind,
+                st.range.slice(src).expect("valid token slice"),
+            )
+        })
+        .collect()
+}
+
+fn assert_lossless(src: &str) {
+    let tokens = tokenize(src);
+    let mut reconstructed = String::with_capacity(src.len());
+    let mut offset = 0usize;
+    for tok in &tokens {
+        let len = tok.len as usize;
+        assert!(len > 0, "zero-length token emitted for {src:?}: {tok:?}");
+        let slice = &src[offset..offset + len];
+        reconstructed.push_str(slice);
+        offset += len;
+    }
+    assert_eq!(offset, src.len(), "byte length mismatch for {src:?}");
+    assert_eq!(reconstructed, src, "round-trip mismatch for {src:?}");
+}
+
+#[test]
+fn empty_and_whitespace_variants() {
+    assert_eq!(tokenize(""), Vec::new());
+    let src = "  \t\x0C\n\r\n\r ";
+    assert_lossless(src);
+    let toks = kinds_and_texts(src);
+    assert_eq!(
+        toks,
+        vec![
+            (TokenKind::Whitespace, "  \t\x0C"),
+            (TokenKind::Newline, "\n"),
+            (TokenKind::Newline, "\r\n"),
+            (TokenKind::Newline, "\r"),
+            (TokenKind::Whitespace, " "),
+        ]
+    );
+}
+
+#[test]
+fn comments_and_markdown_javadoc() {
+    let src = "// line\n/// markdown doc\n/* block *//*!*/ /**/ /** javadoc */\n/* unterminated";
+    assert_lossless(src);
+    let toks = kinds_and_texts(src);
+    assert_eq!(
+        toks,
+        vec![
+            (TokenKind::LineComment, "// line"),
+            (TokenKind::Newline, "\n"),
+            (TokenKind::MarkdownDocComment, "/// markdown doc"),
+            (TokenKind::Newline, "\n"),
+            (TokenKind::BlockComment, "/* block */"),
+            (TokenKind::BlockComment, "/*!*/"),
+            (TokenKind::Whitespace, " "),
+            (TokenKind::BlockComment, "/**/"),
+            (TokenKind::Whitespace, " "),
+            (TokenKind::DocComment, "/** javadoc */"),
+            (TokenKind::Newline, "\n"),
+            (TokenKind::BlockComment, "/* unterminated"),
+        ]
+    );
+    let spanned = tokenize_spanned(src);
+    assert!(spanned.last().expect("non-empty").token.is_unterminated());
+}
+
+#[test]
+fn contextual_keywords_remain_identifiers() {
+    let src = "var yield record sealed permits when module open requires exports opens uses provides to with transitive value non-sealed";
+    assert_lossless(src);
+    let non_ws: Vec<_> = kinds_and_texts(src)
+        .into_iter()
+        .filter(|(k, _)| !k.is_trivia())
+        .collect();
+    for (kind, text) in &non_ws {
+        if *text == "-" {
+            assert_eq!(*kind, TokenKind::Minus);
+        } else {
+            assert_eq!(
+                *kind,
+                TokenKind::Ident,
+                "contextual keyword {text:?} must stay Ident"
+            );
+        }
+    }
+}
+
+#[test]
+fn reserved_keywords_and_underscore() {
+    let src =
+        "class interface enum public private protected static final synchronized _ true false null";
+    assert_lossless(src);
+    let kinds: Vec<_> = tokenize(src)
+        .into_iter()
+        .filter(|t| !t.kind.is_trivia())
+        .map(|t| t.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            TokenKind::ClassKw,
+            TokenKind::InterfaceKw,
+            TokenKind::EnumKw,
+            TokenKind::PublicKw,
+            TokenKind::PrivateKw,
+            TokenKind::ProtectedKw,
+            TokenKind::StaticKw,
+            TokenKind::FinalKw,
+            TokenKind::SynchronizedKw,
+            TokenKind::UnderscoreKw,
+            TokenKind::TrueKw,
+            TokenKind::FalseKw,
+            TokenKind::NullKw,
+        ]
+    );
+}
+
+#[test]
+fn numeric_literals_full_coverage() {
+    let src =
+        "0 42 1_000_000L 0xFF_00l 0b1010_0101 0777 3.14 .5 1. 1e10 2.5e-3f 1.0d 0x1.fp+3 0x1p-2f";
+    assert_lossless(src);
+    let non_ws: Vec<_> = kinds_and_texts(src)
+        .into_iter()
+        .filter(|(k, _)| !k.is_trivia())
+        .collect();
+    assert_eq!(
+        non_ws,
+        vec![
+            (TokenKind::IntLiteral, "0"),
+            (TokenKind::IntLiteral, "42"),
+            (TokenKind::IntLiteral, "1_000_000L"),
+            (TokenKind::IntLiteral, "0xFF_00l"),
+            (TokenKind::IntLiteral, "0b1010_0101"),
+            (TokenKind::IntLiteral, "0777"),
+            (TokenKind::FloatLiteral, "3.14"),
+            (TokenKind::FloatLiteral, ".5"),
+            (TokenKind::FloatLiteral, "1."),
+            (TokenKind::FloatLiteral, "1e10"),
+            (TokenKind::FloatLiteral, "2.5e-3f"),
+            (TokenKind::FloatLiteral, "1.0d"),
+            (TokenKind::FloatLiteral, "0x1.fp+3"),
+            (TokenKind::FloatLiteral, "0x1p-2f"),
+        ]
+    );
+}
+
+#[test]
+fn strings_chars_text_blocks_and_unterminated_recovery() {
+    let src = concat!(
+        "\"hello \\\"world\\\"\"\n",
+        "\"unterminated line\n",
+        "int after = 'a';\n",
+        "'unterminated\n",
+        "String tb = \"\"\"   \n",
+        "    line 1 \\\"\"\"\\s\n",
+        "    line 2 \\\n",
+        "    cont\n",
+        "    \"\"\";\n",
+    );
+    assert_lossless(src);
+    let spanned: Vec<_> = tokenize_spanned(src)
+        .into_iter()
+        .filter(|st| !st.token.kind.is_trivia())
+        .collect();
+
+    assert_eq!(spanned[0].token.kind, TokenKind::StringLiteral);
+    assert!(!spanned[0].token.is_unterminated());
+
+    assert_eq!(spanned[1].token.kind, TokenKind::StringLiteral);
+    assert!(spanned[1].token.is_unterminated());
+    assert_eq!(spanned[1].range.slice(src), Some("\"unterminated line"));
+
+    // Next line recovers immediately after the newline.
+    assert_eq!(spanned[2].token.kind, TokenKind::IntKw);
+    assert_eq!(spanned[3].range.slice(src), Some("after"));
+    assert_eq!(spanned[5].token.kind, TokenKind::CharLiteral);
+    assert!(!spanned[5].token.is_unterminated());
+
+    // Unterminated char recovers before next line.
+    assert_eq!(spanned[7].token.kind, TokenKind::CharLiteral);
+    assert!(spanned[7].token.is_unterminated());
+
+    // Text block recognized cleanly with escapes and line continuation.
+    let tb = spanned
+        .iter()
+        .find(|st| st.token.kind == TokenKind::TextBlockLiteral)
+        .expect("text block token");
+    assert!(!tb.token.is_unterminated());
+}
+
+#[test]
+fn unicode_escapes_jls_3_3_fast_and_slow_paths() {
+    assert!(!has_unicode_escape_candidate("public class Foo {}"));
+    assert!(has_unicode_escape_candidate("\\u0063lass Foo {}"));
+
+    // `\u0063lass` -> `class`, `\uuuu0046oo` -> `Foo`, surrogate pair `\uD83D\uDE80` -> `🚀`
+    let src = "\\u0063lass \\uuuu0046oo { String s = \"\\\\u0041\\uD83D\\uDE80\"; }";
+    assert_lossless(src);
+    let spanned: Vec<_> = tokenize_spanned(src)
+        .into_iter()
+        .filter(|st| !st.token.kind.is_trivia())
+        .collect();
+
+    assert_eq!(spanned[0].token.kind, TokenKind::ClassKw);
+    assert_eq!(spanned[0].range.slice(src), Some("\\u0063lass"));
+    assert!(spanned[0].token.has_unicode_escape());
+
+    assert_eq!(spanned[1].token.kind, TokenKind::Ident);
+    assert_eq!(spanned[1].range.slice(src), Some("\\uuuu0046oo"));
+    assert!(spanned[1].token.has_unicode_escape());
+    assert_eq!(
+        decode_unicode_escapes(spanned[1].range.slice(src).expect("slice")),
+        "Foo"
+    );
+
+    // Even backslash `\\u0041` is NOT decoded as `A`, while `\uD83D\uDE80` IS decoded as `🚀`.
+    let str_tok = spanned
+        .iter()
+        .find(|st| st.token.kind == TokenKind::StringLiteral)
+        .expect("string literal");
+    assert_eq!(
+        decode_unicode_escapes(str_tok.range.slice(src).expect("slice")),
+        "\"\\\\u0041🚀\""
+    );
+}
+
+#[test]
+fn malformed_unicode_escapes_are_lossless_and_flagged() {
+    let src = "String s = \"\\u12\"; int x = 1;";
+    assert_lossless(src);
+    let spanned = tokenize_spanned(src);
+    let has_malformed = spanned
+        .iter()
+        .any(|st| st.token.has_malformed_unicode_escape());
+    assert!(has_malformed, "expected malformed unicode escape flag");
+
+    // Lone UTF-16 surrogates in Java `char` literals are valid per JLS §3.3!
+    let surrogate_src = "char hi = '\\uD835', lo = '\\uDD04';";
+    assert_lossless(surrogate_src);
+    let sur_spanned = tokenize_spanned(surrogate_src);
+    assert!(
+        sur_spanned
+            .iter()
+            .all(|st| !st.token.has_malformed_unicode_escape()),
+        "lone UTF-16 surrogate char literals are valid in JLS 3.3"
+    );
+}
+
+#[test]
+fn operators_and_punctuation_longest_match() {
+    let src = "... . :: : -> -- -= - ++ += + == = != ! && &= & || |= | *= * /= / %= % ^= ^ <<= << <= < >>>= >>> >>= >> >= > () {} [] ; , @ ~ ?";
+    assert_lossless(src);
+    let non_ws: Vec<_> = tokenize(src)
+        .into_iter()
+        .filter(|t| !t.kind.is_trivia())
+        .map(|t| t.kind)
+        .collect();
+    assert_eq!(
+        non_ws,
+        vec![
+            TokenKind::DotDotDot,
+            TokenKind::Dot,
+            TokenKind::ColonColon,
+            TokenKind::Colon,
+            TokenKind::Arrow,
+            TokenKind::MinusMinus,
+            TokenKind::MinusEq,
+            TokenKind::Minus,
+            TokenKind::PlusPlus,
+            TokenKind::PlusEq,
+            TokenKind::Plus,
+            TokenKind::EqEq,
+            TokenKind::Eq,
+            TokenKind::BangEq,
+            TokenKind::Bang,
+            TokenKind::AmpAmp,
+            TokenKind::AmpEq,
+            TokenKind::Amp,
+            TokenKind::PipePipe,
+            TokenKind::PipeEq,
+            TokenKind::Pipe,
+            TokenKind::StarEq,
+            TokenKind::Star,
+            TokenKind::SlashEq,
+            TokenKind::Slash,
+            TokenKind::PercentEq,
+            TokenKind::Percent,
+            TokenKind::CaretEq,
+            TokenKind::Caret,
+            TokenKind::ShlEq,
+            TokenKind::Shl,
+            TokenKind::LtEq,
+            TokenKind::Lt,
+            TokenKind::UshrEq,
+            TokenKind::Ushr,
+            TokenKind::ShrEq,
+            TokenKind::Shr,
+            TokenKind::GtEq,
+            TokenKind::Gt,
+            TokenKind::LParen,
+            TokenKind::RParen,
+            TokenKind::LBrace,
+            TokenKind::RBrace,
+            TokenKind::LBracket,
+            TokenKind::RBracket,
+            TokenKind::Semi,
+            TokenKind::Comma,
+            TokenKind::At,
+            TokenKind::Tilde,
+            TokenKind::Question,
+        ]
+    );
+}
+
+#[test]
+fn unicode_identifiers_and_cjk_emoji_in_comments() {
+    let src = "int 变量名 = 1; // 中文 🚀\nString 名前 = \"🚀\";";
+    assert_lossless(src);
+    let non_ws: Vec<_> = kinds_and_texts(src)
+        .into_iter()
+        .filter(|(k, _)| !k.is_trivia())
+        .collect();
+    assert_eq!(non_ws[1], (TokenKind::Ident, "变量名"));
+    assert_eq!(non_ws[6], (TokenKind::Ident, "名前"));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn proptest_arbitrary_utf8_is_lossless_and_never_panics(src in ".*") {
+        assert_lossless(&src);
+    }
+
+    #[test]
+    fn proptest_java_like_fragments_with_unicode_escapes(
+        src in r#"[a-zA-Z0-9_ \t\r\n"'\(\)\{\}\[\];,\.\+\-\*/=<>!&\|\^~?:@\\u0-9a-fA-F🚀中]{0,256}"#
+    ) {
+        assert_lossless(&src);
+    }
+}

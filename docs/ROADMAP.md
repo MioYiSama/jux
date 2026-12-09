@@ -79,7 +79,7 @@ flowchart LR
     - **用例 3（APT 外部配置敏感）**：只修改未知 APT 读取的外部配置文件，断言生成物必须更新（默认不复用缓存）。
     - **用例 4（平台 API 视图三对照，对齐 JEP 247）**：在 JDK 21 上分别以 ① `--release 8`（历史 release，读 `ct.sym`）、② `--release 21`（与当前 JDK 同版本，读当前 `lib/modules` 并约束可观察系统模块，**不得依赖 `ct.sym` 存在 21 签名**）、③ 不指定 bootclasspath 的 `-source 8 -target 8`（读当前 JDK `lib/modules`）编译测例，断言 `jux` 逻辑视图与三次真实 `javac` 结果分别一致。
     - **自检红测**：故意对搜索路径排序、移位/丢弃中间目录插槽，或错误共享 `--release 8`/`-target 8` 视图，断言对应测试必须变红。
-- [ ] **0.3 Java 8–25 LTS 容错词法与语法前端（可与 Spike B 并行推进）**
+- [x] **0.3 Java 8–25 LTS 容错词法与语法前端（可与 Spike B 并行推进）**
   - `jux_lexer`：手写 `[u8; 256]` 首字节查表 + `memchr` SIMD 零拷贝扫描（不上 `logos`）、`\uXXXX` 快慢双路径与偏移映射、上下文关键字、Text Blocks、Markdown Javadoc (`///`)、未闭合字面量容错恢复。
   - `jux_syntax`：手写递归下降 + Pratt 表达式解析 + 有界记忆化泛型/Lambda 前瞻；Rowan 风格 Full-Fidelity Red-Green CST（评估 `rowan` vs 自研 `triomphe::ThinArc` + 有界 `NodeCache`，严禁长驻进程全局无界驻留字符串；Leading/Trailing Trivia 精确附着）；Chameleon `LAZY_BLOCK`；强类型 AST 视图；JEP 512 紧凑源文件与 JEP 513 灵活构造器序言。
   - 建立 `cargo fuzz` 目标与 `proptest` 可逆测试。

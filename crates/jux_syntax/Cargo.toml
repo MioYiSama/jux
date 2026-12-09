@@ -1,0 +1,21 @@
+[package]
+name = "jux_syntax"
+description = "Fault-tolerant Java 8-25 parser, full-fidelity Red-Green CST, Chameleon lazy blocks, and typed AST views"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jux_base.workspace = true
+jux_diagnostics.workspace = true
+jux_lexer.workspace = true
+rustc-hash.workspace = true
+smol_str.workspace = true
+triomphe.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

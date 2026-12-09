@@ -1,0 +1,17 @@
+[package]
+name = "jux_lexer"
+description = "Zero-copy fault-tolerant Java 8-25 lexer with SIMD scanning and JLS 3.3 Unicode escape handling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jux_base.workspace = true
+memchr.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
