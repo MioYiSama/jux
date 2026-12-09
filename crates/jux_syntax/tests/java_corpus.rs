@@ -685,34 +685,18 @@ fn chameleon_lazy_block_inflation_reparse_and_structural_sharing() {
 }
 
 #[test]
+#[ignore = "requires JUX_CORPUS_DIR pointing to an external clean Java corpus"]
 fn external_corpus_directory_zero_panic_zero_error_and_lossless() {
-    let Ok(dir) = std::env::var("JUX_CORPUS_DIR") else {
-        return;
-    };
-    let mut files = Vec::new();
-    collect_java_files(std::path::Path::new(&dir), &mut files);
-    assert!(!files.is_empty(), "no .java files found in {dir}");
+    let dir = require_nonempty_env("JUX_CORPUS_DIR");
+    let files = collect_java_files_sorted(std::path::Path::new(&dir));
+    assert!(!files.is_empty(), "no regular .java files found in {dir}");
 
     let mut cache = jux_syntax::NodeCache::new();
+    let mut parsed_count = 0usize;
     let mut failures = Vec::new();
     for path in &files {
-        let Ok(src) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let full = jux_syntax::parse_with_cache(&src, ParseMode::Full, &mut cache);
-        assert_eq!(
-            full.syntax().to_full_string(),
-            src,
-            "Full round-trip failed on {}",
-            path.display()
-        );
-        let cham = jux_syntax::parse_with_cache(&src, ParseMode::Chameleon, &mut cache);
-        assert_eq!(
-            cham.syntax().to_full_string(),
-            src,
-            "Chameleon round-trip failed on {}",
-            path.display()
-        );
+        let src = read_java_source(path);
+        let full = assert_lossless_round_trip(path, &src, &mut cache);
         if !full.errors().is_empty() {
             failures.push(format!(
                 "{}: {} error(s), first: {:?}",
@@ -721,12 +705,13 @@ fn external_corpus_directory_zero_panic_zero_error_and_lossless() {
                 full.errors()[0]
             ));
         }
+        parsed_count += 1;
     }
 
+    report_parsed_count("external_corpus_directory", parsed_count, &dir);
     assert!(
         failures.is_empty(),
-        "parsed {} files, {} had errors (showing first 30):\n{}",
-        files.len(),
+        "parsed {parsed_count} files, {} had errors (showing first 30):\n{}",
         failures.len(),
         failures
             .iter()
@@ -737,15 +722,101 @@ fn external_corpus_directory_zero_panic_zero_error_and_lossless() {
     );
 }
 
+#[test]
+#[ignore = "requires JUX_CORPUS_DIR and JUX_EXPECTED_FILES for pinned external corpus gate"]
+fn pinned_external_corpus_round_trips() {
+    let dir = require_nonempty_env("JUX_CORPUS_DIR");
+    let expected_raw = require_nonempty_env("JUX_EXPECTED_FILES");
+    let expected_files: usize = expected_raw.parse().unwrap_or_else(|err| {
+        panic!("JUX_EXPECTED_FILES must be a positive integer, got {expected_raw:?}: {err}")
+    });
+    assert!(
+        expected_files > 0,
+        "JUX_EXPECTED_FILES must be positive, got {expected_files}"
+    );
+
+    let files = collect_java_files_sorted(std::path::Path::new(&dir));
+    let mut cache = jux_syntax::NodeCache::new();
+    let mut parsed_count = 0usize;
+    for path in &files {
+        let src = read_java_source(path);
+        let _full = assert_lossless_round_trip(path, &src, &mut cache);
+        parsed_count += 1;
+    }
+
+    report_parsed_count("pinned_external_corpus_round_trips", parsed_count, &dir);
+    assert_eq!(
+        parsed_count, expected_files,
+        "pinned corpus file count mismatch in {dir}: parsed {parsed_count}, expected {expected_files}"
+    );
+}
+
+fn require_nonempty_env(name: &str) -> String {
+    let value = std::env::var(name)
+        .unwrap_or_else(|err| panic!("missing required environment variable {name}: {err}"));
+    assert!(
+        !value.trim().is_empty(),
+        "environment variable {name} must not be empty"
+    );
+    value
+}
+
+fn read_java_source(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("failed to read {} as UTF-8: {err}", path.display()))
+}
+
+fn assert_lossless_round_trip(
+    path: &std::path::Path,
+    src: &str,
+    cache: &mut jux_syntax::NodeCache,
+) -> jux_syntax::Parse {
+    let full = jux_syntax::parse_with_cache(src, ParseMode::Full, cache);
+    assert_eq!(
+        full.syntax().to_full_string(),
+        src,
+        "Full round-trip failed on {}",
+        path.display()
+    );
+    let cham = jux_syntax::parse_with_cache(src, ParseMode::Chameleon, cache);
+    assert_eq!(
+        cham.syntax().to_full_string(),
+        src,
+        "Chameleon round-trip failed on {}",
+        path.display()
+    );
+    full
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "explicit ignored external corpus gate reports parsed count when run with --nocapture"
+)]
+fn report_parsed_count(gate: &str, parsed_count: usize, dir: &str) {
+    println!("{gate}: parsed {parsed_count} regular .java files from {dir} with 0 byte mismatches");
+}
+
+fn collect_java_files_sorted(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    collect_java_files(dir, &mut files);
+    files.sort();
+    files
+}
+
 fn collect_java_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("failed to read corpus directory {}: {err}", dir.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| {
+            panic!("failed to read directory entry in {}: {err}", dir.display())
+        });
         let path = entry.path();
-        if path.is_dir() {
+        let file_type = entry
+            .file_type()
+            .unwrap_or_else(|err| panic!("failed to inspect entry {}: {err}", path.display()));
+        if file_type.is_dir() {
             collect_java_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("java") {
+        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("java") {
             out.push(path);
         }
     }

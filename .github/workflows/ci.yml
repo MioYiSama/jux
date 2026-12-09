@@ -48,3 +48,45 @@ jobs:
       - name: Doc
         if: matrix.os == 'ubuntu-latest'
         run: cargo doc --workspace --all-features --no-deps
+
+  java-corpus:
+    name: Real Java Corpus (${{ matrix.name }} ${{ matrix.tag }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: guava
+            repo: google/guava
+            tag: v33.4.8
+            sha: f06690fa3e874f65515e8fd338a74d636e2c792f
+            expected_files: "3267"
+          - name: spring-framework
+            repo: spring-projects/spring-framework
+            tag: v6.2.8
+            sha: 502b31a7f2b9710571bf973249ccb90c413982d0
+            expected_files: "8884"
+          - name: kafka
+            repo: apache/kafka
+            tag: 4.0.0
+            sha: 985bc99521dd22bbf620591b8db8613c54f596b2
+            expected_files: "5177"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout ${{ matrix.repo }} (${{ matrix.tag }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: .corpus/input
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify pinned checkout and run corpus round-trip gate
+        env:
+          JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
+          JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
+        run: |
+          test "$(git -C .corpus/input rev-parse HEAD)" = "${{ matrix.sha }}"
+          cargo test --locked -p jux_syntax --test java_corpus pinned_external_corpus_round_trips -- --ignored --exact --nocapture
