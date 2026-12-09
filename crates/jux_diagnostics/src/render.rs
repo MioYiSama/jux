@@ -14,6 +14,9 @@ const DEFAULT_TAB_WIDTH: u32 = 4;
 /// eliding interior lines.
 const MAX_MULTILINE_SPAN_LINES: u32 = 5;
 
+/// Fixed display column width of an escaped control scalar formatted as `\xNN`.
+const CONTROL_ESCAPE_WIDTH: usize = 4;
+
 /// ANSI styling mode for TTY diagnostic rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
@@ -164,10 +167,10 @@ pub fn write_diagnostic(
         "{}{}[{}]{}: {}{}{}",
         palette.severity(diagnostic.severity),
         diagnostic.severity.as_str(),
-        diagnostic.code,
+        SingleLineText(diagnostic.code.as_str()),
         palette.reset,
         palette.bold,
-        diagnostic.message,
+        SingleLineText(&diagnostic.message),
         palette.reset,
     )?;
 
@@ -204,8 +207,12 @@ pub fn write_diagnostic(
     for note in &diagnostic.notes {
         writeln!(
             out,
-            "{:>gutter_width$} {}= {}note{}: {note}",
-            "", palette.blue, palette.bold, palette.reset,
+            "{:>gutter_width$} {}= {}note{}: {}",
+            "",
+            palette.blue,
+            palette.bold,
+            palette.reset,
+            SingleLineText(note),
         )?;
     }
 
@@ -214,7 +221,11 @@ pub fn write_diagnostic(
         writeln!(
             out,
             "{:>gutter_width$} {}= {}help{}: {}",
-            "", palette.blue, palette.green_bold, palette.reset, fix.title,
+            "",
+            palette.blue,
+            palette.green_bold,
+            palette.reset,
+            SingleLineText(&fix.title),
         )?;
     }
 
@@ -251,7 +262,11 @@ fn write_span_block(
         writeln!(
             out,
             "{:>gutter_width$}{}-->{} {} (invalid range {})",
-            "", palette.blue, palette.reset, source.path, file_span.range,
+            "",
+            palette.blue,
+            palette.reset,
+            SingleLineText(source.path),
+            file_span.range,
         )?;
         return Ok(());
     };
@@ -272,7 +287,7 @@ fn write_span_block(
         "",
         palette.blue,
         palette.reset,
-        source.path,
+        SingleLineText(source.path),
         start_line + 1,
         one_based_char_col,
     )?;
@@ -343,14 +358,14 @@ fn write_single_line_span(
         .line_range(line)
         .expect("line must exist in line_index");
     let line_text = line_range.slice(source.text).unwrap_or("");
-    let expanded_line = expand_tabs(line_text, tab_width);
 
     writeln!(
         out,
-        "{}{:>gutter_width$} |{} {expanded_line}",
+        "{}{:>gutter_width$} |{} {}",
         palette.blue,
         line + 1,
         palette.reset,
+        SnippetLine::new(line_text, tab_width),
     )?;
 
     let rel_start = start
@@ -375,7 +390,7 @@ fn write_single_line_span(
         out.write_char(underline_char)?;
     }
     if let Some(label_text) = label {
-        write!(out, " {label_text}")?;
+        write!(out, " {}", SingleLineText(label_text))?;
     }
     writeln!(out, "{}", palette.reset)
 }
@@ -418,14 +433,14 @@ fn write_multi_line_span(
             .line_range(line)
             .expect("line must exist in line_index");
         let line_text = line_range.slice(source.text).unwrap_or("");
-        let expanded_line = expand_tabs(line_text, tab_width);
 
         writeln!(
             out,
-            "{}{:>gutter_width$} |{} {expanded_line}",
+            "{}{:>gutter_width$} |{} {}",
             palette.blue,
             line + 1,
             palette.reset,
+            SnippetLine::new(line_text, tab_width),
         )?;
 
         let (start_col, end_col) = if line == start_line {
@@ -460,7 +475,7 @@ fn write_multi_line_span(
         if line == end_line
             && let Some(label_text) = label
         {
-            write!(out, " {label_text}")?;
+            write!(out, " {}", SingleLineText(label_text))?;
         }
         writeln!(out, "{}", palette.reset)?;
     }
@@ -514,26 +529,128 @@ fn decimal_digits(mut n: u32) -> usize {
     digits
 }
 
-fn expand_tabs(line: &str, tab_width: u32) -> String {
-    if !line.contains('\t') {
-        return line.to_owned();
-    }
-    let effective_tab = tab_width.max(1) as usize;
-    let mut out = String::with_capacity(line.len());
-    let mut col: usize = 0;
-    for ch in line.chars() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnippetChar {
+    Normal { width: usize },
+    Tab { spaces: usize },
+    Control(char),
+}
+
+impl SnippetChar {
+    #[inline]
+    fn classify(ch: char, col: usize, tab_width: usize) -> Self {
         if ch == '\t' {
-            let spaces = effective_tab - (col % effective_tab);
-            for _ in 0..spaces {
-                out.push(' ');
+            Self::Tab {
+                spaces: tab_width - (col % tab_width),
             }
-            col += spaces;
+        } else if ch.is_control() {
+            Self::Control(ch)
         } else {
-            out.push(ch);
-            col += ch.width().unwrap_or(0);
+            Self::Normal {
+                width: ch.width().unwrap_or(0),
+            }
         }
     }
-    out
+
+    #[inline]
+    const fn width(self) -> usize {
+        match self {
+            Self::Normal { width } => width,
+            Self::Tab { spaces } => spaces,
+            Self::Control(_) => CONTROL_ESCAPE_WIDTH,
+        }
+    }
+}
+
+struct SnippetLine<'a> {
+    line: &'a str,
+    tab_width: u32,
+}
+
+impl<'a> SnippetLine<'a> {
+    const fn new(line: &'a str, tab_width: u32) -> Self {
+        Self { line, tab_width }
+    }
+}
+
+impl fmt::Display for SnippetLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_snippet_line(f, self.line, self.tab_width)
+    }
+}
+
+struct SingleLineText<'a>(&'a str);
+
+impl fmt::Display for SingleLineText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_escaped_single_line(f, self.0)
+    }
+}
+
+fn write_control_escape(out: &mut impl fmt::Write, ch: char) -> fmt::Result {
+    debug_assert!(
+        ch.is_control() && u32::from(ch) <= 0xFF,
+        "only Unicode Cc control scalars (<= U+009F) may be formatted as \\xNN: {ch:?}"
+    );
+    write!(out, "\\x{:02X}", u32::from(ch))
+}
+
+fn write_escaped_single_line(out: &mut impl fmt::Write, text: &str) -> fmt::Result {
+    if !text.chars().any(char::is_control) {
+        return out.write_str(text);
+    }
+
+    let mut run_start = 0;
+    for (byte_idx, ch) in text.char_indices() {
+        if ch.is_control() {
+            if run_start < byte_idx {
+                out.write_str(&text[run_start..byte_idx])?;
+            }
+            write_control_escape(out, ch)?;
+            run_start = byte_idx + ch.len_utf8();
+        }
+    }
+    if run_start < text.len() {
+        out.write_str(&text[run_start..])?;
+    }
+    Ok(())
+}
+
+fn write_snippet_line(out: &mut impl fmt::Write, line: &str, tab_width: u32) -> fmt::Result {
+    if !line.chars().any(char::is_control) {
+        return out.write_str(line);
+    }
+
+    let effective_tab = tab_width.max(1) as usize;
+    let mut col: usize = 0;
+    let mut run_start = 0;
+    for (byte_idx, ch) in line.char_indices() {
+        let mapped = SnippetChar::classify(ch, col, effective_tab);
+        match mapped {
+            SnippetChar::Normal { .. } => {}
+            SnippetChar::Tab { spaces } => {
+                if run_start < byte_idx {
+                    out.write_str(&line[run_start..byte_idx])?;
+                }
+                for _ in 0..spaces {
+                    out.write_char(' ')?;
+                }
+                run_start = byte_idx + ch.len_utf8();
+            }
+            SnippetChar::Control(ctrl) => {
+                if run_start < byte_idx {
+                    out.write_str(&line[run_start..byte_idx])?;
+                }
+                write_control_escape(out, ctrl)?;
+                run_start = byte_idx + ch.len_utf8();
+            }
+        }
+        col += mapped.width();
+    }
+    if run_start < line.len() {
+        out.write_str(&line[run_start..])?;
+    }
+    Ok(())
 }
 
 fn display_width_prefix(line: &str, byte_offset: usize, tab_width: u32) -> usize {
@@ -541,11 +658,7 @@ fn display_width_prefix(line: &str, byte_offset: usize, tab_width: u32) -> usize
     let effective_tab = tab_width.max(1) as usize;
     let mut col: usize = 0;
     for ch in prefix.chars() {
-        if ch == '\t' {
-            col += effective_tab - (col % effective_tab);
-        } else {
-            col += ch.width().unwrap_or(0);
-        }
+        col += SnippetChar::classify(ch, col, effective_tab).width();
     }
     col
 }
