@@ -305,7 +305,7 @@ impl Jimage {
             return Ok(Vec::new());
         };
         let mut modules = Vec::new();
-        for chunk in raw.chunks_exact(8) {
+        for chunk in raw.as_chunks::<8>().0 {
             let flags = read_u32_slice(chunk, 0, self.endian);
             let name_offset = read_u32_slice(chunk, 4, self.endian) as usize;
             // `flags == 0` marks a non-empty package owner module in OpenJDK jimage.

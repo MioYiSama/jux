@@ -90,3 +90,19 @@ jobs:
         run: |
           test "$(git -C .corpus/input rev-parse HEAD)" = "${{ matrix.sha }}"
           cargo test --locked -p jux_syntax --test java_corpus pinned_external_corpus_round_trips -- --ignored --exact --nocapture
+
+  msrv:
+    name: MSRV 1.88.0 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust Version
+        run: rustc --version
+      - name: MSRV Check
+        run: cargo check --locked --workspace --all-targets --all-features

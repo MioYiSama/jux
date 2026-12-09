@@ -60,7 +60,7 @@ impl DecodedSource {
 
         while i < len {
             if bytes[i] == b'\\' {
-                let is_even_prefix = consecutive_backslashes % 2 == 0;
+                let is_even_prefix = consecutive_backslashes.is_multiple_of(2);
                 if is_even_prefix && bytes.get(i + 1) == Some(&b'u') {
                     // JLS §3.3: eligible Unicode escape sequence: `\` + one or more `u` + 4 hex digits.
                     if let Some((unit, end_pos)) = parse_unicode_escape_unit(bytes, i) {
