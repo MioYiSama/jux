@@ -1,6 +1,13 @@
-[package]
-name = "jux"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+[workspace.dependencies]
+
+[package]
+name = "jux"
+description = "The unified Java toolchain"
+version = { workspace = true }
+edition = { workspace = true }
 
 [dependencies]
