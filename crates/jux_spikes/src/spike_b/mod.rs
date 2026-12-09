@@ -5,7 +5,7 @@
 pub mod classfile;
 pub mod platform_view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -52,6 +52,20 @@ pub enum SpikeBError {
     /// Platform API view error.
     #[error("platform view error: {0}")]
     PlatformView(#[from] PlatformViewError),
+    /// Invalid `CompilationView` cache policy or declared-input manifest.
+    #[error("invalid compilation view cache configuration: {0}")]
+    InvalidCacheConfig(String),
+    /// Failed to read a declared generator input file while computing `ActionKey`.
+    #[error("failed to read declared input `{logical_name}` at `{path}`: {source}")]
+    DeclaredInputRead {
+        /// Stable logical name of the declared input entry.
+        logical_name: String,
+        /// Local filesystem path that could not be read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     /// `javac` or `java` exited with a non-zero exit code when success was required.
     #[error("command `{tool}` failed (status {status}):\nstdout: {stdout}\nstderr: {stderr}")]
     ToolFailed {
@@ -318,6 +332,29 @@ impl CachePolicy {
     }
 }
 
+/// One explicitly declared generator input file contributing to `ActionKey`
+/// under [`CachePolicy::CacheableWithDeclaredInputs`].
+///
+/// Mirrors source hashing by separating stable logical identity (`logical_name`)
+/// from the local filesystem path (`path`) read during key computation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredInput {
+    /// Stable logical name identifying this input in the cache key.
+    pub logical_name: String,
+    /// Local filesystem path read and hashed when computing `ActionKey`.
+    pub path: PathBuf,
+}
+
+impl DeclaredInput {
+    /// Creates a declared generator input entry from a logical name and local path.
+    pub fn new(logical_name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            logical_name: logical_name.into(),
+            path: path.into(),
+        }
+    }
+}
+
 /// Ordered, JSON-serializable compilation view consumed by Spike B.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompilationView {
@@ -339,6 +376,13 @@ pub struct CompilationView {
     pub processor_path: Vec<SearchPathEntry>,
     /// Caching policy for this compilation action.
     pub cache_policy: CachePolicy,
+    /// Optional ordered manifest of declared generator input files.
+    ///
+    /// Absent (`None`) in legacy views means no inputs were declared (not an
+    /// empty verified set). Required and non-empty when `cache_policy` is
+    /// [`CachePolicy::CacheableWithDeclaredInputs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_inputs: Option<Vec<DeclaredInput>>,
 }
 
 impl CompilationView {
@@ -369,21 +413,108 @@ impl CompilationView {
     }
 }
 
+enum ValidatedCachePolicy<'a> {
+    Pure,
+    DeclaredInputs(&'a [DeclaredInput]),
+    UncacheableByDefault,
+    OptInPureOnly,
+}
+
+fn validate_cache_policy(view: &CompilationView) -> Result<ValidatedCachePolicy<'_>, SpikeBError> {
+    match view.cache_policy {
+        CachePolicy::CacheablePure => {
+            if !view.processor_path.is_empty() {
+                return Err(SpikeBError::InvalidCacheConfig(format!(
+                    "cache policy `cacheable_pure` cannot be combined with a non-empty processor_path ({} entries)",
+                    view.processor_path.len()
+                )));
+            }
+            if let Some(inputs) = &view.declared_inputs
+                && !inputs.is_empty()
+            {
+                return Err(SpikeBError::InvalidCacheConfig(format!(
+                    "cache policy `cacheable_pure` cannot carry non-empty declared_inputs ({} entries)",
+                    inputs.len()
+                )));
+            }
+            Ok(ValidatedCachePolicy::Pure)
+        }
+        CachePolicy::CacheableWithDeclaredInputs => {
+            let Some(inputs) = view.declared_inputs.as_deref() else {
+                return Err(SpikeBError::InvalidCacheConfig(
+                    "cache policy `cacheable_with_declared_inputs` requires a declared_inputs manifest"
+                        .to_owned(),
+                ));
+            };
+            if inputs.is_empty() {
+                return Err(SpikeBError::InvalidCacheConfig(
+                    "cache policy `cacheable_with_declared_inputs` requires at least one declared input"
+                        .to_owned(),
+                ));
+            }
+            let mut seen_names = HashSet::with_capacity(inputs.len());
+            for (index, input) in inputs.iter().enumerate() {
+                if input.logical_name.trim().is_empty() {
+                    return Err(SpikeBError::InvalidCacheConfig(format!(
+                        "declared input at index {index} (path `{}`) has an empty logical_name",
+                        input.path.display()
+                    )));
+                }
+                if !seen_names.insert(input.logical_name.as_str()) {
+                    return Err(SpikeBError::InvalidCacheConfig(format!(
+                        "duplicate declared input logical_name `{}` at index {index}",
+                        input.logical_name
+                    )));
+                }
+            }
+            Ok(ValidatedCachePolicy::DeclaredInputs(inputs))
+        }
+        CachePolicy::UncacheableByDefault => {
+            if let Some(inputs) = &view.declared_inputs
+                && !inputs.is_empty()
+            {
+                return Err(SpikeBError::InvalidCacheConfig(format!(
+                    "cache policy `uncacheable_by_default` cannot carry non-empty declared_inputs ({} entries)",
+                    inputs.len()
+                )));
+            }
+            Ok(ValidatedCachePolicy::UncacheableByDefault)
+        }
+        CachePolicy::OptInPureOnly => {
+            if let Some(inputs) = &view.declared_inputs
+                && !inputs.is_empty()
+            {
+                return Err(SpikeBError::InvalidCacheConfig(format!(
+                    "cache policy `opt_in_pure_only` cannot carry non-empty declared_inputs ({} entries)",
+                    inputs.len()
+                )));
+            }
+            Ok(ValidatedCachePolicy::OptInPureOnly)
+        }
+    }
+}
+
 /// Computes the strictly ordered `ActionKey` for compiling `sources` under `view`.
 ///
 /// Source entries are sorted by relative path (paths within one source set are
-/// unique), while `view.class_path` and `view.processor_path` are hashed
-/// **strictly in order** without sorting (Contract 2).
+/// unique), while `view.class_path`, `view.processor_path`, and any
+/// `view.declared_inputs` are hashed **strictly in order** without sorting
+/// (Contract 2).
 ///
 /// # Errors
 ///
-/// Returns [`SpikeBError::Io`] if reading any source file fails.
+/// Returns [`SpikeBError::InvalidCacheConfig`] if the view's cache policy and
+/// processor/declared-input fields are inconsistent, [`SpikeBError::Io`] if
+/// reading any source file fails, or [`SpikeBError::DeclaredInputRead`] if
+/// reading any declared generator input file fails.
 pub fn compute_action_key(
     jdk: &JdkToolchain,
     view: &CompilationView,
     sources: &[(String, PathBuf)],
     extra_flags: &[String],
 ) -> Result<Digest, SpikeBError> {
+    let validated_policy = validate_cache_policy(view)?;
+
     let mut hasher = DigestHasher::new_domain("jux.action_key.v0");
     hasher.update_u32(view.schema_version);
     view.spec_channel.hash_into(&mut hasher);
@@ -419,6 +550,30 @@ pub fn compute_action_key(
     hasher.update_u32(u32::try_from(view.processor_path.len()).unwrap_or(u32::MAX));
     for entry in &view.processor_path {
         entry.hash_into(&mut hasher);
+    }
+
+    match validated_policy {
+        ValidatedCachePolicy::Pure => {}
+        ValidatedCachePolicy::DeclaredInputs(inputs) => {
+            hasher.update_str("jux.action_key.declared_inputs.v0");
+            hasher.update_u32(u32::try_from(inputs.len()).unwrap_or(u32::MAX));
+            for input in inputs {
+                let bytes =
+                    fs::read(&input.path).map_err(|source| SpikeBError::DeclaredInputRead {
+                        logical_name: input.logical_name.clone(),
+                        path: input.path.clone(),
+                        source,
+                    })?;
+                hasher.update_str(&input.logical_name);
+                hasher.update_digest(Digest::hash(&bytes));
+            }
+        }
+        ValidatedCachePolicy::UncacheableByDefault => {
+            hasher.update_str("jux.action_key.uncacheable_by_default.v0");
+        }
+        ValidatedCachePolicy::OptInPureOnly => {
+            hasher.update_str("jux.action_key.opt_in_pure_only.v0");
+        }
     }
 
     Ok(hasher.finalize())
@@ -516,13 +671,17 @@ impl SpikeBuildCache {
 ///
 /// # Errors
 ///
-/// Returns [`SpikeBError::Io`] if path joining fails.
+/// Returns [`SpikeBError::InvalidCacheConfig`] if the view's cache policy and
+/// processor/declared-input fields are inconsistent, or [`SpikeBError::Io`] if
+/// path joining fails.
 pub fn build_javac_args(
     view: &CompilationView,
     sources: &[(String, PathBuf)],
     output_dir: &Path,
     extra_flags: &[String],
 ) -> Result<Vec<OsString>, SpikeBError> {
+    let _ = validate_cache_policy(view)?;
+
     let mut args: Vec<OsString> = Vec::new();
 
     match view.platform_api {
