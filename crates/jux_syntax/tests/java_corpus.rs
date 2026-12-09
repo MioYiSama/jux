@@ -983,6 +983,355 @@ fn incremental_diagnostics_foreign_root_falls_back() {
     );
 }
 
+fn node_structure_kinds(root: &jux_syntax::SyntaxNode) -> Vec<SyntaxKind> {
+    root.descendants().map(|n| n.kind()).collect()
+}
+
+fn type_arg_gt_slices<'a>(root: &jux_syntax::SyntaxNode, src: &'a str) -> Vec<&'a str> {
+    root.descendants()
+        .filter(|n| n.kind() == SyntaxKind::TypeArgList)
+        .flat_map(|n| {
+            n.children_with_tokens()
+                .filter_map(jux_syntax::SyntaxElement::into_token)
+                .filter(|t| t.kind() == SyntaxKind::Gt)
+        })
+        .map(|t| t.text_range().slice(src).expect("valid Gt slice"))
+        .collect()
+}
+
+#[test]
+fn escaped_right_angle_nested_generics_match_plain_structure_and_preserve_slices() {
+    // 1. Two-level nested generic: plain vs mixed literal/escaped `>`.
+    let plain_two = r"class Box<T> { List<List<T>> field; }";
+    let escaped_two_right = r"class Box<T> { List<List<T>\u003e field; }";
+    let escaped_two_left = r"class Box<T> { List<List<T\u003e> field; }";
+
+    let plain_two_parse = assert_clean_parse("plain_two_level_generic", plain_two);
+    for (name, escaped_src, expected_gts) in [
+        ("escaped_two_right", escaped_two_right, vec![r"\u003e", ">"]),
+        ("escaped_two_left", escaped_two_left, vec![">", r"\u003e"]),
+    ] {
+        let escaped_parse = assert_clean_parse(name, escaped_src);
+        assert_eq!(
+            node_structure_kinds(&escaped_parse.syntax()),
+            node_structure_kinds(&plain_two_parse.syntax()),
+            "[{name}] CST node structure must match plain nested generic"
+        );
+        let type_arg_lists = escaped_parse
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::TypeArgList)
+            .count();
+        assert_eq!(type_arg_lists, 2, "[{name}] expected 2 TypeArgList nodes");
+        // Descendant order visits outer TypeArgList before inner TypeArgList.
+        assert_eq!(
+            type_arg_gt_slices(&escaped_parse.syntax(), escaped_src),
+            expected_gts,
+            "[{name}] each Gt leaf must point to its own original slice"
+        );
+    }
+
+    // 2. Three-level nested generic with all three `>` escaped.
+    let plain_three = r"class Deep<T> { List<Set<Map<String, T>>> field; }";
+    let escaped_three = r"class Deep<T> { List<Set<Map<String, T\u003e\u003e\u003e field; }";
+    let plain_three_parse = assert_clean_parse("plain_three_level_generic", plain_three);
+    let escaped_three_parse = assert_clean_parse("escaped_three_level_generic", escaped_three);
+    assert_eq!(
+        node_structure_kinds(&escaped_three_parse.syntax()),
+        node_structure_kinds(&plain_three_parse.syntax()),
+        "three-level all-escaped generic must match plain CST node structure"
+    );
+    assert_eq!(
+        escaped_three_parse
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::TypeArgList)
+            .count(),
+        3
+    );
+    assert_eq!(
+        type_arg_gt_slices(&escaped_three_parse.syntax(), escaped_three),
+        vec![r"\u003e", r"\u003e", r"\u003e"]
+    );
+
+    // 3. Multiple `u`s and preceding non-ASCII UTF-8 text (CJK + emoji).
+    let plain_non_ascii = r"// 中文注释 🚀
+class 容器<T> { List<Set<List<T>>> 值; }";
+    let escaped_non_ascii = r"// 中文注释 🚀
+class 容器<T> { List<Set<List<T>\uuuu003E\uu003e 值; }";
+    let plain_na_parse = assert_clean_parse("plain_non_ascii_generic", plain_non_ascii);
+    let escaped_na_parse = assert_clean_parse("escaped_non_ascii_generic", escaped_non_ascii);
+    assert_eq!(
+        node_structure_kinds(&escaped_na_parse.syntax()),
+        node_structure_kinds(&plain_na_parse.syntax()),
+        "multi-u escaped generic after non-ASCII text must match plain CST node structure"
+    );
+    assert_eq!(
+        escaped_na_parse
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::TypeArgList)
+            .count(),
+        3
+    );
+    // Outer `List<...>` closes with `\uu003e`, middle `Set<...>` with `\uuuu003E`, inner `List<T>` with `>`.
+    assert_eq!(
+        type_arg_gt_slices(&escaped_na_parse.syntax(), escaped_non_ascii),
+        vec![r"\uu003e", r"\uuuu003E", ">"]
+    );
+}
+
+fn assert_escaped_right_angle_operator_pair(
+    name: &str,
+    op_kind: SyntaxKind,
+    plain_src: &str,
+    escaped_src: &str,
+    expected_op_text: &str,
+) {
+    let plain_full = assert_clean_parse(name, plain_src);
+    let escaped_full = assert_clean_parse(name, escaped_src);
+
+    assert_eq!(
+        node_structure_kinds(&escaped_full.syntax()),
+        node_structure_kinds(&plain_full.syntax()),
+        "[{name}] Full CST node structure must match plain spelling"
+    );
+
+    let plain_ops: Vec<_> = plain_full
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(jux_syntax::SyntaxElement::into_token)
+        .filter(|t| t.kind() == op_kind)
+        .collect();
+    assert_eq!(
+        plain_ops.len(),
+        1,
+        "[{name}] expected 1 plain {op_kind:?} token"
+    );
+
+    let escaped_ops: Vec<_> = escaped_full
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(jux_syntax::SyntaxElement::into_token)
+        .filter(|t| t.kind() == op_kind)
+        .collect();
+    assert_eq!(
+        escaped_ops.len(),
+        1,
+        "[{name}] expected 1 escaped {op_kind:?} token"
+    );
+    assert_eq!(
+        escaped_ops[0].text_range().slice(escaped_src),
+        Some(expected_op_text),
+        "[{name}] Full CST operator leaf must preserve verbatim original text"
+    );
+
+    // Chameleon mode must be lossless and produce the same operator leaf after inflation.
+    let cham = parse(escaped_src, ParseMode::Chameleon);
+    assert!(cham.ok(), "[{name}] Chameleon errors: {:?}", cham.errors());
+    assert_eq!(cham.syntax().to_full_string(), escaped_src);
+    let methods = class_methods(&cham);
+    let BlockOrLazy::Lazy(lazy) = methods[0].body().expect("method body") else {
+        panic!("[{name}] expected LazyBlock in Chameleon mode");
+    };
+    let inflated = jux_syntax::inflate_lazy_block(lazy.syntax());
+    assert!(
+        inflated.ok(),
+        "[{name}] inflated block errors: {:?}",
+        inflated.errors()
+    );
+    let block_text = lazy.syntax().to_full_string();
+    assert_eq!(inflated.syntax().to_full_string(), block_text);
+    let inflated_ops: Vec<_> = inflated
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(jux_syntax::SyntaxElement::into_token)
+        .filter(|t| t.kind() == op_kind)
+        .collect();
+    assert_eq!(
+        inflated_ops.len(),
+        1,
+        "[{name}] expected 1 {op_kind:?} token after LazyBlock inflation"
+    );
+    assert_eq!(
+        inflated_ops[0].text_range().slice(&block_text),
+        Some(expected_op_text),
+        "[{name}] inflated operator leaf must preserve verbatim original text"
+    );
+}
+
+#[test]
+fn escaped_right_angle_expression_operators_match_plain_and_inflate_from_chameleon() {
+    let cases = [
+        (
+            "ge_escaped_eq",
+            SyntaxKind::GtEq,
+            r"class Ops { boolean f(int a, int b) { return a >= b; } }",
+            r"class Ops { boolean f(int a, int b) { return a >\u003d b; } }",
+            r">\u003d",
+        ),
+        (
+            "ge_escaped_gt_and_multi_u_eq",
+            SyntaxKind::GtEq,
+            r"class Ops { boolean f(int a, int b) { return a >= b; } }",
+            r"class Ops { boolean f(int a, int b) { return a \u003e\uuu003D b; } }",
+            r"\u003e\uuu003D",
+        ),
+        (
+            "shr_mixed",
+            SyntaxKind::Shr,
+            r"class Ops { int f(int a, int b) { return a >> b; } }",
+            r"class Ops { int f(int a, int b) { return a >\u003e b; } }",
+            r">\u003e",
+        ),
+        (
+            "ushr_mixed_multi_u",
+            SyntaxKind::Ushr,
+            r"class Ops { int f(int a, int b) { return a >>> b; } }",
+            r"class Ops { int f(int a, int b) { return a \u003e\uuuu003E> b; } }",
+            r"\u003e\uuuu003E>",
+        ),
+        (
+            "shr_eq_mixed",
+            SyntaxKind::ShrEq,
+            r"class Ops { int f(int a, int b) { a >>= b; return a; } }",
+            r"class Ops { int f(int a, int b) { a \u003e>\u003d b; return a; } }",
+            r"\u003e>\u003d",
+        ),
+        (
+            "ushr_eq_mixed_multi_u",
+            SyntaxKind::UshrEq,
+            r"class Ops { int f(int a, int b) { a >>>= b; return a; } }",
+            r"class Ops { int f(int a, int b) { a >\uuuu003e>\uuu003d b; return a; } }",
+            r">\uuuu003e>\uuu003d",
+        ),
+    ];
+
+    for (name, op_kind, plain_src, escaped_src, expected_op_text) in cases {
+        assert_escaped_right_angle_operator_pair(
+            name,
+            op_kind,
+            plain_src,
+            escaped_src,
+            expected_op_text,
+        );
+    }
+}
+
+#[test]
+fn escaped_right_angle_non_adjacent_generics_preserve_trivia_without_shift_tokens() {
+    let src = r"class Spaced<T> { List<List<T> \u003e a; List<List<T>/*keep*/\u003e b; }";
+    let parsed = assert_clean_parse("escaped_non_adjacent_generics", src);
+
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::TypeArgList)
+            .count(),
+        4
+    );
+
+    let compound_right_angle_tokens: Vec<_> = parsed
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(jux_syntax::SyntaxElement::into_token)
+        .filter(|t| {
+            matches!(
+                t.kind(),
+                SyntaxKind::Shr
+                    | SyntaxKind::Ushr
+                    | SyntaxKind::GtEq
+                    | SyntaxKind::ShrEq
+                    | SyntaxKind::UshrEq
+            )
+        })
+        .collect();
+    assert!(
+        compound_right_angle_tokens.is_empty(),
+        "non-adjacent generic closers must not create shift/comparison leaves: {compound_right_angle_tokens:?}"
+    );
+
+    let gt_tokens: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::TypeArgList)
+        .flat_map(|n| {
+            n.children_with_tokens()
+                .filter_map(jux_syntax::SyntaxElement::into_token)
+                .filter(|t| t.kind() == SyntaxKind::Gt)
+        })
+        .collect();
+    assert_eq!(
+        gt_tokens
+            .iter()
+            .map(|t| t.text_range().slice(src).expect("valid Gt slice"))
+            .collect::<Vec<_>>(),
+        vec![r"\u003e", ">", r"\u003e", ">"]
+    );
+    // Inner `List<T>` in `List<List<T> \u003e a;` attaches the separating space as trailing trivia.
+    assert!(
+        gt_tokens[1]
+            .trailing_trivia()
+            .into_iter()
+            .any(|tr| tr.kind() == SyntaxKind::Whitespace && tr.text() == " "),
+        "intervening whitespace trivia between generic closers must be preserved"
+    );
+    // Inner `List<T>` in `List<List<T>/*keep*/\u003e b;` attaches `/*keep*/` as trailing trivia.
+    assert!(
+        gt_tokens[3]
+            .trailing_trivia()
+            .into_iter()
+            .any(|tr| tr.kind() == SyntaxKind::BlockComment && tr.text() == "/*keep*/"),
+        "intervening block comment trivia between generic closers must be preserved"
+    );
+}
+
+#[test]
+fn escaped_right_angle_invalid_unicode_escapes_remain_errors() {
+    let malformed = r"class Bad<T> { List<List<T>\u003 field; }";
+    let malformed_parse = parse(malformed, ParseMode::Full);
+    assert_eq!(malformed_parse.syntax().to_full_string(), malformed);
+    assert!(
+        !malformed_parse.ok(),
+        "malformed unicode escape must report errors"
+    );
+    assert!(
+        malformed_parse
+            .errors()
+            .iter()
+            .any(|e| e.message == "malformed unicode escape sequence"
+                && e.range.slice(malformed) == Some(r"\")),
+        "expected malformed unicode escape diagnostic at `\\`, got {:?}",
+        malformed_parse.errors()
+    );
+    let malformed_cham = parse(malformed, ParseMode::Chameleon);
+    assert_eq!(malformed_cham.syntax().to_full_string(), malformed);
+    assert!(!malformed_cham.ok());
+
+    for (name, bad_src) in [
+        (
+            "even_backslash_not_escape",
+            r"class Bad<T> { List<List<T>\\u003e field; }",
+        ),
+        (
+            "translated_backslash_not_escape",
+            r"class Bad<T> { List<List<T>\u005cu003e field; }",
+        ),
+    ] {
+        let parsed = parse(bad_src, ParseMode::Full);
+        assert_eq!(
+            parsed.syntax().to_full_string(),
+            bad_src,
+            "[{name}] must stay lossless"
+        );
+        assert!(
+            !parsed.ok(),
+            "[{name}] ineligible escape must not become a valid generic closer"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires JUX_CORPUS_DIR pointing to an external clean Java corpus"]
 fn external_corpus_directory_zero_panic_zero_error_and_lossless() {

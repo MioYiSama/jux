@@ -9,7 +9,7 @@ mod ty;
 use std::borrow::Cow;
 
 use jux_base::{Utf8Offset, Utf8Range};
-use jux_lexer::{Token, TokenFlags, TokenKind, decode_unicode_escapes, tokenize};
+use jux_lexer::{Token, TokenKind, decode_unicode_escapes, tokenize, tokenize_for_parser};
 use rustc_hash::FxHashMap;
 
 use crate::event::{Event, TreeSink, process_events};
@@ -254,18 +254,17 @@ pub(super) struct NonTriviaToken {
     pub(super) has_unicode_escape: bool,
 }
 
-/// Tokenizes `src`, splits `>>` / `>>>` / `>=` / `>>=` / `>>>=` into atomic `>` and `=`
-/// tokens so nested generics (`Map<String, List<Integer>>`) close cleanly while
-/// expressions glue adjacent `>` / `=` back into shift/comparison operators, and
-/// records lexical diagnostics.
+/// Tokenizes `src` via [`tokenize_for_parser`] (so `>>`, `>>>`, `>=`, `>>=`, and `>>>=`
+/// are decomposed into atomic `>` / `=` tokens with exact original-source byte spans even
+/// under JLS §3.3 Unicode escapes), builds aligned `raw_tokens` and `non_trivia` streams,
+/// and records lexical diagnostics.
 fn prepare_tokens(src: &str) -> (Vec<Token>, Vec<NonTriviaToken>, Vec<SyntaxError>) {
-    let lexed = tokenize(src);
-    let mut raw_tokens = Vec::with_capacity(lexed.len() + 8);
-    let mut non_trivia = Vec::with_capacity(lexed.len() / 2 + 8);
+    let raw_tokens = tokenize_for_parser(src);
+    let mut non_trivia = Vec::with_capacity(raw_tokens.len() / 2 + 8);
     let mut errors = Vec::new();
     let mut byte_pos = 0u32;
 
-    for tok in lexed {
+    for (raw_idx, &tok) in raw_tokens.iter().enumerate() {
         let start = byte_pos;
         let end = byte_pos.saturating_add(tok.len);
         byte_pos = end;
@@ -288,42 +287,6 @@ fn prepare_tokens(src: &str) -> (Vec<Token>, Vec<NonTriviaToken>, Vec<SyntaxErro
             errors.push(SyntaxError::new("unexpected character", range));
         }
 
-        // Decompose right-angle compound operators when they are plain ASCII (no \u escapes)
-        // so nested generic closing brackets `>>` / `>>>` split cleanly without losing bytes.
-        let can_split = !tok.has_unicode_escape();
-        let split_kinds: &[TokenKind] = match tok.kind {
-            TokenKind::Shr if can_split && tok.len == 2 => &[TokenKind::Gt, TokenKind::Gt],
-            TokenKind::Ushr if can_split && tok.len == 3 => {
-                &[TokenKind::Gt, TokenKind::Gt, TokenKind::Gt]
-            }
-            TokenKind::GtEq if can_split && tok.len == 2 => &[TokenKind::Gt, TokenKind::Eq],
-            TokenKind::ShrEq if can_split && tok.len == 3 => {
-                &[TokenKind::Gt, TokenKind::Gt, TokenKind::Eq]
-            }
-            TokenKind::UshrEq if can_split && tok.len == 4 => {
-                &[TokenKind::Gt, TokenKind::Gt, TokenKind::Gt, TokenKind::Eq]
-            }
-            _ => &[],
-        };
-
-        if !split_kinds.is_empty() {
-            for (i, &sub_kind) in split_kinds.iter().enumerate() {
-                let raw_idx = raw_tokens.len();
-                let sub_start = start + u32::try_from(i).unwrap_or(0);
-                raw_tokens.push(Token::new(sub_kind, 1, TokenFlags::NONE));
-                non_trivia.push(NonTriviaToken {
-                    kind: SyntaxKind::from(sub_kind),
-                    raw_idx,
-                    start: sub_start,
-                    len: 1,
-                    has_unicode_escape: false,
-                });
-            }
-            continue;
-        }
-
-        let raw_idx = raw_tokens.len();
-        raw_tokens.push(tok);
         if !tok.kind.is_trivia() {
             non_trivia.push(NonTriviaToken {
                 kind: SyntaxKind::from(tok.kind),

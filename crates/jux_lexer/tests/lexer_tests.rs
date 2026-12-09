@@ -1,7 +1,8 @@
 //! Integration and property tests for `jux_lexer`.
 
 use jux_lexer::{
-    TokenKind, decode_unicode_escapes, has_unicode_escape_candidate, tokenize, tokenize_spanned,
+    TokenKind, decode_unicode_escapes, has_unicode_escape_candidate, tokenize, tokenize_for_parser,
+    tokenize_spanned,
 };
 use proptest::prelude::*;
 
@@ -335,6 +336,281 @@ fn unicode_identifiers_and_cjk_emoji_in_comments() {
         .collect();
     assert_eq!(non_ws[1], (TokenKind::Ident, "变量名"));
     assert_eq!(non_ws[6], (TokenKind::Ident, "名前"));
+}
+
+fn parser_token_details(src: &str) -> Vec<(TokenKind, &str, u32, bool)> {
+    let tokens = tokenize_for_parser(src);
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut offset = 0usize;
+    for tok in tokens {
+        let len = tok.len as usize;
+        assert!(
+            len > 0,
+            "zero-length parser token emitted for {src:?}: {tok:?}"
+        );
+        let slice = &src[offset..offset + len];
+        offset += len;
+        out.push((tok.kind, slice, tok.len, tok.has_unicode_escape()));
+    }
+    assert_eq!(
+        offset,
+        src.len(),
+        "parser token byte length mismatch for {src:?}"
+    );
+    out
+}
+
+type ExpectedAtom<'a> = (TokenKind, &'a str, u32, bool);
+
+fn assert_right_angle_split_case(
+    src: &str,
+    expected_std_kind: TokenKind,
+    expected_std_escaped: bool,
+    expected_atoms: &[ExpectedAtom<'_>],
+) {
+    assert_lossless(src);
+    let std_tokens = tokenize_spanned(src);
+    assert_eq!(
+        std_tokens.len(),
+        1,
+        "standard tokenize must keep longest-match single token for {src:?}, got {std_tokens:?}"
+    );
+    assert_eq!(std_tokens[0].token.kind, expected_std_kind, "input {src:?}");
+    assert_eq!(
+        std_tokens[0].range.slice(src),
+        Some(src),
+        "standard range mismatch for {src:?}"
+    );
+    assert_eq!(
+        std_tokens[0].token.len as usize,
+        src.len(),
+        "standard len mismatch for {src:?}"
+    );
+    assert_eq!(
+        std_tokens[0].token.has_unicode_escape(),
+        expected_std_escaped,
+        "standard escape flag mismatch for {src:?}"
+    );
+
+    let parser_tokens = parser_token_details(src);
+    assert_eq!(
+        parser_tokens, expected_atoms,
+        "parser atom mismatch for {src:?}"
+    );
+}
+
+#[test]
+fn escaped_right_angle_plain_compound_operators_split_in_parser_stream() {
+    assert_right_angle_split_case(
+        ">>",
+        TokenKind::Shr,
+        false,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, ">", 1, false),
+        ],
+    );
+    assert_right_angle_split_case(
+        ">>>",
+        TokenKind::Ushr,
+        false,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, ">", 1, false),
+        ],
+    );
+    assert_right_angle_split_case(
+        ">=",
+        TokenKind::GtEq,
+        false,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Eq, "=", 1, false),
+        ],
+    );
+    assert_right_angle_split_case(
+        ">>=",
+        TokenKind::ShrEq,
+        false,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Eq, "=", 1, false),
+        ],
+    );
+    assert_right_angle_split_case(
+        ">>>=",
+        TokenKind::UshrEq,
+        false,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Eq, "=", 1, false),
+        ],
+    );
+}
+
+#[test]
+fn escaped_right_angle_unicode_compound_operators_split_in_parser_stream() {
+    assert_right_angle_split_case(
+        r">\u003e",
+        TokenKind::Shr,
+        true,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, r"\u003e", 6, true),
+        ],
+    );
+    assert_right_angle_split_case(
+        r"\u003e>",
+        TokenKind::Shr,
+        true,
+        &[
+            (TokenKind::Gt, r"\u003e", 6, true),
+            (TokenKind::Gt, ">", 1, false),
+        ],
+    );
+    assert_right_angle_split_case(
+        r"\u003e\u003e\u003e",
+        TokenKind::Ushr,
+        true,
+        &[
+            (TokenKind::Gt, r"\u003e", 6, true),
+            (TokenKind::Gt, r"\u003e", 6, true),
+            (TokenKind::Gt, r"\u003e", 6, true),
+        ],
+    );
+    assert_right_angle_split_case(
+        r">\uuuu003E>",
+        TokenKind::Ushr,
+        true,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, r"\uuuu003E", 9, true),
+            (TokenKind::Gt, ">", 1, false),
+        ],
+    );
+    assert_right_angle_split_case(
+        r">\u003d",
+        TokenKind::GtEq,
+        true,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Eq, r"\u003d", 6, true),
+        ],
+    );
+    assert_right_angle_split_case(
+        r"\u003e=",
+        TokenKind::GtEq,
+        true,
+        &[
+            (TokenKind::Gt, r"\u003e", 6, true),
+            (TokenKind::Eq, "=", 1, false),
+        ],
+    );
+    assert_right_angle_split_case(
+        r"\u003e\uuu003D",
+        TokenKind::GtEq,
+        true,
+        &[
+            (TokenKind::Gt, r"\u003e", 6, true),
+            (TokenKind::Eq, r"\uuu003D", 8, true),
+        ],
+    );
+    assert_right_angle_split_case(
+        r"\u003e>\u003d",
+        TokenKind::ShrEq,
+        true,
+        &[
+            (TokenKind::Gt, r"\u003e", 6, true),
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Eq, r"\u003d", 6, true),
+        ],
+    );
+    assert_right_angle_split_case(
+        r">\uuuu003e>\uuu003d",
+        TokenKind::UshrEq,
+        true,
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, r"\uuuu003e", 9, true),
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Eq, r"\uuu003d", 8, true),
+        ],
+    );
+}
+
+#[test]
+fn escaped_right_angle_preceding_non_ascii_and_invalid_escapes() {
+    let generic_src = "// 中文🚀\nList<List<T>\\u003e";
+    assert_lossless(generic_src);
+
+    let std_non_trivia: Vec<_> = tokenize_spanned(generic_src)
+        .into_iter()
+        .filter(|st| !st.token.kind.is_trivia())
+        .map(|st| {
+            (
+                st.token.kind,
+                st.range.slice(generic_src).expect("valid slice"),
+                st.token.len,
+                st.token.has_unicode_escape(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        std_non_trivia.last(),
+        Some(&(TokenKind::Shr, r">\u003e", 7, true)),
+        "standard lexer must emit a single Shr token after non-ASCII trivia"
+    );
+
+    let parser_non_trivia: Vec<_> = parser_token_details(generic_src)
+        .into_iter()
+        .filter(|(k, _, _, _)| !k.is_trivia())
+        .collect();
+    assert_eq!(
+        &parser_non_trivia[parser_non_trivia.len() - 2..],
+        &[
+            (TokenKind::Gt, ">", 1, false),
+            (TokenKind::Gt, r"\u003e", 6, true),
+        ],
+        "parser lexer must emit exact per-atom slices and escape flags after non-ASCII trivia"
+    );
+
+    // Malformed escape after `>` must remain malformed and never turn into a valid second `>`.
+    let malformed = r">\u12";
+    let malformed_tokens = tokenize_for_parser(malformed);
+    assert_eq!(malformed_tokens[0].kind, TokenKind::Gt);
+    assert_eq!(malformed_tokens[0].len, 1);
+    assert!(!malformed_tokens[0].has_unicode_escape());
+    assert!(!malformed_tokens[0].has_malformed_unicode_escape());
+    assert!(
+        malformed_tokens[1..]
+            .iter()
+            .any(|t| t.has_malformed_unicode_escape()),
+        "malformed escape must stay flagged: {malformed_tokens:?}"
+    );
+    assert_eq!(
+        malformed_tokens
+            .iter()
+            .filter(|t| t.kind == TokenKind::Gt)
+            .count(),
+        1
+    );
+
+    // Even backslashes (`\\u003e`) and translated backslash (`\u005cu003e`) are not `>` per JLS §3.3.
+    for non_escape in [r">\\u003e", r">\u005cu003e"] {
+        let details = parser_token_details(non_escape);
+        assert_eq!(
+            details
+                .iter()
+                .filter(|(k, _, _, _)| *k == TokenKind::Gt)
+                .count(),
+            1,
+            "ineligible escape must not become Gt in {non_escape:?}: {details:?}"
+        );
+    }
 }
 
 proptest! {

@@ -16,7 +16,9 @@ mod scanner;
 mod token_kind;
 mod unicode_escape;
 
-pub use scanner::{SpannedToken, Token, TokenFlags, tokenize, tokenize_spanned};
+pub use scanner::{
+    SpannedToken, Token, TokenFlags, tokenize, tokenize_for_parser, tokenize_spanned,
+};
 pub use token_kind::TokenKind;
 pub use unicode_escape::{decode_unicode_escapes, has_unicode_escape_candidate};
 

@@ -90,6 +90,27 @@ pub struct SpannedToken {
     pub range: Utf8Range,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    /// Standard Java lexical longest-match (`>>`, `>>>`, `>=`, `>>=`, `>>>=` stay single tokens).
+    Standard,
+    /// Parser-oriented stream that splits `>>`, `>>>`, `>=`, `>>=`, and `>>>=` into atomic
+    /// `Gt` / `Eq` tokens with exact original-source lengths and per-atom escape flags.
+    SplitRightAngle,
+}
+
+#[inline]
+const fn split_right_angle_atoms(kind: TokenKind) -> Option<&'static [TokenKind]> {
+    match kind {
+        TokenKind::Shr => Some(&[TokenKind::Gt, TokenKind::Gt]),
+        TokenKind::Ushr => Some(&[TokenKind::Gt, TokenKind::Gt, TokenKind::Gt]),
+        TokenKind::GtEq => Some(&[TokenKind::Gt, TokenKind::Eq]),
+        TokenKind::ShrEq => Some(&[TokenKind::Gt, TokenKind::Gt, TokenKind::Eq]),
+        TokenKind::UshrEq => Some(&[TokenKind::Gt, TokenKind::Gt, TokenKind::Gt, TokenKind::Eq]),
+        _ => None,
+    }
+}
+
 /// Tokenizes `src` into a lossless sequence of [`Token`]s covering every byte
 /// of `src` (`tokens.iter().map(|t| t.len as usize).sum::<usize>() == src.len()`).
 ///
@@ -97,15 +118,21 @@ pub struct SpannedToken {
 /// and seamlessly switches to JLS §3.3 Unicode escape decoding with exact
 /// original-source byte mapping when `\u` is present.
 pub fn tokenize(src: &str) -> Vec<Token> {
-    if src.is_empty() {
-        return Vec::new();
-    }
+    tokenize_with_mode(src, ScanMode::Standard)
+}
 
-    if !has_unicode_escape_candidate(src) {
-        return scan_fast(src);
-    }
-
-    scan_with_unicode_escapes(src)
+/// Tokenizes `src` for `jux_syntax` with the same lossless invariant and lexical
+/// rules as [`tokenize`], except right-angle compound operators (`>>`, `>>>`, `>=`,
+/// `>>=`, `>>>=`) are emitted as atomic [`TokenKind::Gt`] and [`TokenKind::Eq`]
+/// tokens.
+///
+/// Each emitted atom preserves its exact UTF-8 byte length in `src` (even when
+/// spelled with JLS §3.3 Unicode escapes such as `\u003e` or `\uuuu003d`) and
+/// carries [`TokenFlags::HAS_UNICODE_ESCAPE`] only when that individual atom was
+/// written with an escape sequence.
+#[must_use]
+pub fn tokenize_for_parser(src: &str) -> Vec<Token> {
+    tokenize_with_mode(src, ScanMode::SplitRightAngle)
 }
 
 /// Tokenizes `src` and computes the absolute [`Utf8Range`] of every token.
@@ -125,17 +152,70 @@ pub fn tokenize_spanned(src: &str) -> Vec<SpannedToken> {
     out
 }
 
-fn scan_fast(src: &str) -> Vec<Token> {
+fn tokenize_with_mode(src: &str, mode: ScanMode) -> Vec<Token> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+
+    if !has_unicode_escape_candidate(src) {
+        return scan_fast(src, mode);
+    }
+
+    scan_with_unicode_escapes(src, mode)
+}
+
+fn scan_fast(src: &str, mode: ScanMode) -> Vec<Token> {
     // Heuristic: typical Java source averages ~4-5 bytes per token (including trivia).
     let mut tokens = Vec::with_capacity(src.len() / 4 + 8);
     let mut cursor = Cursor::new(src);
     while !cursor.is_eof() {
-        tokens.push(cursor.next_token());
+        let tok = cursor.next_token();
+        if mode == ScanMode::SplitRightAngle
+            && let Some(atoms) = split_right_angle_atoms(tok.kind)
+        {
+            debug_assert_eq!(tok.len as usize, atoms.len());
+            for &atom in atoms {
+                tokens.push(Token::new(atom, 1, tok.flags));
+            }
+        } else {
+            tokens.push(tok);
+        }
     }
     tokens
 }
 
-fn scan_with_unicode_escapes(src: &str) -> Vec<Token> {
+fn push_decoded_token(
+    tokens: &mut Vec<Token>,
+    src: &str,
+    decoded: &DecodedSource,
+    dec_start: usize,
+    dec_end: usize,
+    kind: TokenKind,
+    base_flags: TokenFlags,
+) {
+    let orig_start = decoded.map_offset(dec_start);
+    let orig_end = decoded.map_offset(dec_end);
+    let orig_len = orig_end - orig_start;
+
+    let mut flags = base_flags;
+    // Detect if the original source slice differs from decoded slice (contained `\uXXXX`).
+    let dec_slice = &decoded.text[dec_start..dec_end];
+    let orig_slice = &src[orig_start as usize..orig_end as usize];
+    if dec_slice != orig_slice {
+        flags = flags.union(TokenFlags::HAS_UNICODE_ESCAPE);
+    }
+    if decoded.has_malformed_in(dec_start, dec_end) {
+        flags = flags.union(TokenFlags::MALFORMED_UNICODE_ESCAPE);
+    }
+
+    // Guard against degenerate zero-length tokens (can only happen if a mapping
+    // collapsed, which cannot occur because every decoded char maps to >=1 orig byte).
+    if orig_len > 0 {
+        tokens.push(Token::new(kind, orig_len, flags));
+    }
+}
+
+fn scan_with_unicode_escapes(src: &str, mode: ScanMode) -> Vec<Token> {
     let decoded = DecodedSource::decode(src);
     let mut tokens = Vec::with_capacity(decoded.text.len() / 4 + 8);
     let mut cursor = Cursor::new(&decoded.text);
@@ -145,25 +225,32 @@ fn scan_with_unicode_escapes(src: &str) -> Vec<Token> {
         let tok = cursor.next_token();
         let dec_end = cursor.pos;
 
-        let orig_start = decoded.map_offset(dec_start);
-        let orig_end = decoded.map_offset(dec_end);
-        let orig_len = orig_end - orig_start;
-
-        let mut flags = tok.flags;
-        // Detect if the original source slice differs from decoded slice (contained `\uXXXX`).
-        let dec_slice = &decoded.text[dec_start..dec_end];
-        let orig_slice = &src[orig_start as usize..orig_end as usize];
-        if dec_slice != orig_slice {
-            flags = flags.union(TokenFlags::HAS_UNICODE_ESCAPE);
-        }
-        if decoded.has_malformed_in(dec_start, dec_end) {
-            flags = flags.union(TokenFlags::MALFORMED_UNICODE_ESCAPE);
-        }
-
-        // Guard against degenerate zero-length tokens (can only happen if a mapping
-        // collapsed, which cannot occur because every decoded char maps to >=1 orig byte).
-        if orig_len > 0 {
-            tokens.push(Token::new(tok.kind, orig_len, flags));
+        if mode == ScanMode::SplitRightAngle
+            && let Some(atoms) = split_right_angle_atoms(tok.kind)
+        {
+            debug_assert_eq!(dec_end - dec_start, atoms.len());
+            for (i, &atom) in atoms.iter().enumerate() {
+                let atom_start = dec_start + i;
+                push_decoded_token(
+                    &mut tokens,
+                    src,
+                    &decoded,
+                    atom_start,
+                    atom_start + 1,
+                    atom,
+                    tok.flags,
+                );
+            }
+        } else {
+            push_decoded_token(
+                &mut tokens,
+                src,
+                &decoded,
+                dec_start,
+                dec_end,
+                tok.kind,
+                tok.flags,
+            );
         }
     }
 
