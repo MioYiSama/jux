@@ -296,13 +296,33 @@ impl Parser<'_> {
 
     /// Parses `@Ann`, `@pkg.Ann(val)`, or `@Ann(k1 = v1, k2 = {a, b})`.
     pub(super) fn parse_annotation(&mut self) {
+        self.with_depth_or_else(Self::recover_exhausted_annotation, |p| {
+            let m = p.start();
+            p.expect(SyntaxKind::At);
+            p.parse_qualified_name();
+            if p.at(SyntaxKind::LParen) {
+                p.parse_annotation_arg_list();
+            }
+            m.complete(p, SyntaxKind::Annotation);
+        });
+    }
+
+    fn recover_exhausted_annotation(&mut self) {
         let m = self.start();
-        self.expect(SyntaxKind::At);
-        self.parse_qualified_name();
-        if self.at(SyntaxKind::LParen) {
-            self.parse_annotation_arg_list();
+        if !self.eat(SyntaxKind::At) && !self.is_eof() {
+            self.bump();
         }
-        m.complete(self, SyntaxKind::Annotation);
+        if self.at_ident() {
+            self.bump();
+            while self.at(SyntaxKind::Dot) && self.nth(1) == SyntaxKind::Ident {
+                self.bump();
+                self.bump();
+            }
+        }
+        if self.at(SyntaxKind::LParen) {
+            self.consume_balanced_group(SyntaxKind::LParen, SyntaxKind::RParen);
+        }
+        m.complete(self, SyntaxKind::Error);
     }
 
     fn parse_annotation_arg_list(&mut self) {
@@ -314,16 +334,28 @@ impl Parser<'_> {
                 let pm = self.start();
                 self.bump(); // key
                 self.bump(); // `=`
+                let before_val = self.pos();
                 self.parse_annotation_elem_value();
+                if self.pos() == before_val
+                    && !self.is_eof()
+                    && !matches!(self.current(), SyntaxKind::Comma | SyntaxKind::RParen)
+                {
+                    self.error_and_bump("expected annotation element value");
+                }
                 pm.complete(self, SyntaxKind::AnnotationElemPair);
             } else {
                 self.parse_annotation_elem_value();
+                if self.pos() == start
+                    && !self.is_eof()
+                    && !matches!(self.current(), SyntaxKind::Comma | SyntaxKind::RParen)
+                {
+                    self.error_and_bump("expected annotation argument");
+                }
             }
             if !self.eat(SyntaxKind::Comma) {
                 break;
             }
             if self.pos() == start {
-                self.error_and_bump("expected annotation argument");
                 break;
             }
         }
@@ -342,21 +374,33 @@ impl Parser<'_> {
     }
 
     fn parse_annotation_array_init(&mut self) {
-        let m = self.start();
-        self.expect(SyntaxKind::LBrace);
-        while !self.is_eof() && !self.at(SyntaxKind::RBrace) {
-            let start = self.pos();
-            self.parse_annotation_elem_value();
-            if !self.eat(SyntaxKind::Comma) {
-                break;
-            }
-            if self.pos() == start {
-                self.error_and_bump("expected annotation element value");
-                break;
-            }
-        }
-        self.expect(SyntaxKind::RBrace);
-        m.complete(self, SyntaxKind::AnnotationArrayInit);
+        self.with_depth_or_else(
+            |p| {
+                p.recover_balanced_group(SyntaxKind::LBrace, SyntaxKind::RBrace);
+            },
+            |p| {
+                let m = p.start();
+                p.expect(SyntaxKind::LBrace);
+                while !p.is_eof() && !p.at(SyntaxKind::RBrace) {
+                    let start = p.pos();
+                    p.parse_annotation_elem_value();
+                    if p.pos() == start
+                        && !p.is_eof()
+                        && !matches!(p.current(), SyntaxKind::Comma | SyntaxKind::RBrace)
+                    {
+                        p.error_and_bump("expected annotation element value");
+                    }
+                    if !p.eat(SyntaxKind::Comma) {
+                        break;
+                    }
+                    if p.pos() == start {
+                        break;
+                    }
+                }
+                p.expect(SyntaxKind::RBrace);
+                m.complete(p, SyntaxKind::AnnotationArrayInit);
+            },
+        );
     }
 
     // =========================================================================

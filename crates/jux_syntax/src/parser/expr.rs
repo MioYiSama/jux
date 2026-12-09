@@ -476,24 +476,29 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_array_init(&mut self) -> CompletedMarker {
-        let m = self.start();
-        self.expect(SyntaxKind::LBrace);
-        while !self.is_eof() && !self.at(SyntaxKind::RBrace) {
-            let start = self.pos();
-            if self.at(SyntaxKind::LBrace) {
-                self.parse_array_init();
-            } else if self.parse_expr().is_none() {
-                self.error_and_bump("expected array element expression");
-            }
-            if !self.eat(SyntaxKind::Comma) {
-                break;
-            }
-            if self.pos() == start {
-                break;
-            }
-        }
-        self.expect(SyntaxKind::RBrace);
-        m.complete(self, SyntaxKind::ArrayInit)
+        self.with_depth_or_else(
+            |p| p.recover_balanced_group(SyntaxKind::LBrace, SyntaxKind::RBrace),
+            |p| {
+                let m = p.start();
+                p.expect(SyntaxKind::LBrace);
+                while !p.is_eof() && !p.at(SyntaxKind::RBrace) {
+                    let start = p.pos();
+                    if p.at(SyntaxKind::LBrace) {
+                        p.parse_array_init();
+                    } else if p.parse_expr().is_none() {
+                        p.error_and_bump("expected array element expression");
+                    }
+                    if !p.eat(SyntaxKind::Comma) {
+                        break;
+                    }
+                    if p.pos() == start {
+                        break;
+                    }
+                }
+                p.expect(SyntaxKind::RBrace);
+                m.complete(p, SyntaxKind::ArrayInit)
+            },
+        )
     }
 
     fn parse_switch_expr(&mut self) -> CompletedMarker {

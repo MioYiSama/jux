@@ -629,14 +629,77 @@ impl<'src> Parser<'src> {
     /// exceeds [`MAX_PARSE_DEPTH`].
     #[inline]
     pub(super) fn with_depth<T>(&mut self, fallback: T, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.with_depth_or_else(|_| fallback, f)
+    }
+
+    /// Executes `f` with incremented recursion depth, or records the nesting error and
+    /// invokes `on_exhausted` lazily if depth exceeds [`MAX_PARSE_DEPTH`].
+    #[inline]
+    pub(super) fn with_depth_or_else<T>(
+        &mut self,
+        on_exhausted: impl FnOnce(&mut Self) -> T,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         if !self.can_recurse() {
             self.error("maximum nesting depth exceeded");
-            return fallback;
+            return on_exhausted(self);
         }
         self.depth += 1;
         let result = f(self);
         self.depth -= 1;
         result
+    }
+
+    /// Consumes a balanced `open`..`close` group iteratively using normal token events,
+    /// stopping at the matching `close`, EOF, or an unmatched outer closing delimiter.
+    pub(super) fn consume_balanced_group(&mut self, open: SyntaxKind, close: SyntaxKind) {
+        if !self.eat(open) {
+            if !self.is_eof() {
+                self.bump();
+            }
+            return;
+        }
+
+        let mut stack = vec![close];
+        while !self.is_eof() {
+            match self.current() {
+                SyntaxKind::LParen => {
+                    stack.push(SyntaxKind::RParen);
+                    self.bump();
+                }
+                SyntaxKind::LBrace => {
+                    stack.push(SyntaxKind::RBrace);
+                    self.bump();
+                }
+                SyntaxKind::LBracket => {
+                    stack.push(SyntaxKind::RBracket);
+                    self.bump();
+                }
+                tok @ (SyntaxKind::RParen | SyntaxKind::RBrace | SyntaxKind::RBracket) => {
+                    let Some(pos) = stack.iter().rposition(|&k| k == tok) else {
+                        // Leave unmatched outer closing delimiters for the enclosing caller.
+                        break;
+                    };
+                    stack.truncate(pos);
+                    self.bump();
+                    if stack.is_empty() {
+                        break;
+                    }
+                }
+                _ => self.bump(),
+            }
+        }
+    }
+
+    /// Wraps a balanced `open`..`close` group in an [`SyntaxKind::Error`] node.
+    pub(super) fn recover_balanced_group(
+        &mut self,
+        open: SyntaxKind,
+        close: SyntaxKind,
+    ) -> CompletedMarker {
+        let m = self.start();
+        self.consume_balanced_group(open, close);
+        m.complete(self, SyntaxKind::Error)
     }
 
     /// Emits a Chameleon `LazyBlockContent` event spanning from the current non-trivia
@@ -804,5 +867,184 @@ impl<'src> Parser<'src> {
                     | SyntaxKind::CaseKw
                     | SyntaxKind::DefaultKw
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{AstNode, MemberDecl, SourceFile, TypeDecl};
+
+    fn parse_with_budget(src: &str, remaining_budget: u16) -> (Parse, u16, u16) {
+        let initial_depth = MAX_PARSE_DEPTH - remaining_budget;
+        let (raw_tokens, non_trivia, mut errors) = prepare_tokens(src);
+        let mut parser = Parser::new(src, &raw_tokens, &non_trivia, ParseMode::Full);
+        parser.depth = initial_depth;
+        parser.parse_source_file();
+        let exit_depth = parser.depth;
+        let events = parser.finish();
+
+        let mut node_balance = 0isize;
+        for event in &events {
+            match event {
+                Event::StartNode { .. } => node_balance += 1,
+                Event::FinishNode => {
+                    node_balance -= 1;
+                    assert!(node_balance >= 0, "unbalanced FinishNode in event stream");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(node_balance, 0, "unclosed StartNode in event stream");
+
+        let mut cache = NodeCache::new();
+        let mut sink = RedGreenSink::new(src, &raw_tokens, &mut cache);
+        process_events(events, &mut sink);
+        let (green, parse_errors) = sink.finish();
+        errors.extend(parse_errors);
+        (Parse { green, errors }, initial_depth, exit_depth)
+    }
+
+    fn assert_has_nesting_error(parsed: &Parse, src: &str) {
+        assert!(
+            parsed
+                .errors()
+                .iter()
+                .any(|err| err.message == "maximum nesting depth exceeded"),
+            "expected nesting depth diagnostic for {src:?}, got {:?}",
+            parsed.errors()
+        );
+    }
+
+    fn first_class_member_names(parsed: &Parse) -> (Option<String>, Vec<String>) {
+        let Some(SourceFile::CompilationUnit(cu)) = parsed.tree() else {
+            return (None, Vec::new());
+        };
+        let Some(TypeDecl::Class(cls)) = cu.type_decls().next() else {
+            return (None, Vec::new());
+        };
+        let class_name = cls.name().map(|t| t.text().to_owned());
+        let Some(body) = cls.body() else {
+            return (class_name, Vec::new());
+        };
+        let member_names = body
+            .members()
+            .filter_map(|member| match member {
+                MemberDecl::Method(md) => md.name().map(|t| t.text().to_owned()),
+                MemberDecl::Field(fd) => fd
+                    .syntax()
+                    .descendants()
+                    .find(|n| n.kind() == SyntaxKind::VarDeclarator)
+                    .and_then(|n| n.first_token())
+                    .map(|t| t.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        (class_name, member_names)
+    }
+
+    #[test]
+    fn initializer_budget_exhausts_nested_array_initializer() {
+        let src =
+            "class C {\n    int[][] a = { { 1, 2 }, { 3, 4 } };\n    int afterRecovery = 5;\n}\n";
+        let (parsed, initial_depth, exit_depth) = parse_with_budget(src, 2);
+
+        assert_eq!(exit_depth, initial_depth);
+        assert_eq!(parsed.syntax().to_full_string(), src);
+        assert_has_nesting_error(&parsed, src);
+
+        let (class_name, member_names) = first_class_member_names(&parsed);
+        assert_eq!(class_name.as_deref(), Some("C"));
+        assert!(
+            member_names.contains(&"afterRecovery".to_owned()),
+            "expected member after exhausted initializer, got {member_names:?}"
+        );
+    }
+
+    #[test]
+    fn initializer_budget_exhausts_nested_annotation() {
+        let member_src = "class C {\n    @Outer(@Inner(1))\n    int annotated = 1;\n    int afterRecovery = 2;\n}\n";
+        let (parsed_member, init_m, exit_m) = parse_with_budget(member_src, 2);
+        assert_eq!(exit_m, init_m);
+        assert_eq!(parsed_member.syntax().to_full_string(), member_src);
+        assert_has_nesting_error(&parsed_member, member_src);
+        let (_, member_names) = first_class_member_names(&parsed_member);
+        assert!(
+            member_names.contains(&"annotated".to_owned())
+                && member_names.contains(&"afterRecovery".to_owned()),
+            "expected members after exhausted annotation, got {member_names:?}"
+        );
+
+        let top_src =
+            "@pkg.Outer(@pkg.Inner(\"x\"))\nclass AfterTopAnn {\n    int afterMember;\n}\n";
+        let (parsed_top, init_t, exit_t) = parse_with_budget(top_src, 1);
+        assert_eq!(exit_t, init_t);
+        assert_eq!(parsed_top.syntax().to_full_string(), top_src);
+        assert_has_nesting_error(&parsed_top, top_src);
+        let (class_name, _) = first_class_member_names(&parsed_top);
+        assert_eq!(class_name.as_deref(), Some("AfterTopAnn"));
+    }
+
+    #[test]
+    fn initializer_budget_exhausts_annotation_array_value() {
+        let ann_elem_src =
+            "@Outer({ @Inner(1), @Inner(2) })\nclass AfterAnnArray {\n    int afterMember;\n}\n";
+        let (parsed_ann, init_a, exit_a) = parse_with_budget(ann_elem_src, 2);
+        assert_eq!(exit_a, init_a);
+        assert_eq!(parsed_ann.syntax().to_full_string(), ann_elem_src);
+        assert_has_nesting_error(&parsed_ann, ann_elem_src);
+        let (class_a, members_a) = first_class_member_names(&parsed_ann);
+        assert_eq!(class_a.as_deref(), Some("AfterAnnArray"));
+        assert!(
+            members_a.contains(&"afterMember".to_owned()),
+            "expected member after annotation array recovery, got {members_a:?}"
+        );
+
+        let nested_array_src =
+            "@Outer({ { 1, 2 }, { 3 } })\nclass AfterNestedAnnArray {\n    int afterMember;\n}\n";
+        let (parsed_arr, init_n, exit_n) = parse_with_budget(nested_array_src, 2);
+        assert_eq!(exit_n, init_n);
+        assert_eq!(parsed_arr.syntax().to_full_string(), nested_array_src);
+        assert_has_nesting_error(&parsed_arr, nested_array_src);
+        let (class_n, members_n) = first_class_member_names(&parsed_arr);
+        assert_eq!(class_n.as_deref(), Some("AfterNestedAnnArray"));
+        assert!(
+            members_n.contains(&"afterMember".to_owned()),
+            "expected member after nested annotation array recovery, got {members_n:?}"
+        );
+    }
+
+    #[test]
+    fn initializer_budget_exhausts_unfinished_group_at_eof() {
+        let cases = [
+            ("class C { int[][] a = { { 1, 2", 2u16),
+            ("class C { @Outer(@Inner(1, 2", 2u16),
+            ("class C { @Outer({ 1, 2", 2u16),
+            ("class C { int[][] a = { { 1, 2 }; int m = 0;", 2u16),
+        ];
+
+        for (src, budget) in cases {
+            let (parsed, initial_depth, exit_depth) = parse_with_budget(src, budget);
+            assert_eq!(exit_depth, initial_depth, "depth leaked on {src:?}");
+            assert_eq!(parsed.syntax().to_full_string(), src);
+            assert_has_nesting_error(&parsed, src);
+        }
+    }
+
+    #[test]
+    fn initializer_budget_preserves_enclosing_delimiters_on_malformed_inner_group() {
+        let src = "class C {\n    @Outer({ 1, 2 )\n    int afterMember = 1;\n}\n";
+        let (parsed, initial_depth, exit_depth) = parse_with_budget(src, 2);
+
+        assert_eq!(exit_depth, initial_depth);
+        assert_eq!(parsed.syntax().to_full_string(), src);
+        assert_has_nesting_error(&parsed, src);
+
+        let (class_name, member_names) = first_class_member_names(&parsed);
+        assert_eq!(class_name.as_deref(), Some("C"));
+        assert!(
+            member_names.contains(&"afterMember".to_owned()),
+            "expected member after delimiter-preserving recovery, got {member_names:?}"
+        );
     }
 }

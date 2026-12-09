@@ -211,6 +211,179 @@ fn decoupled_event_stream_supports_custom_tree_sink() {
     );
 }
 
+fn extract_class_and_members(
+    src: &str,
+    mode: ParseMode,
+) -> (jux_syntax::Parse, jux_syntax::ast::ClassDecl, Vec<String>) {
+    let parsed = parse(src, mode);
+    assert!(
+        parsed.ok(),
+        "unexpected errors in {mode:?}: {:?}",
+        parsed.errors()
+    );
+    assert_eq!(parsed.syntax().to_full_string(), src);
+
+    let Some(SourceFile::CompilationUnit(cu)) = parsed.tree() else {
+        panic!("expected CompilationUnit");
+    };
+    let TypeDecl::Class(cls) = cu.type_decls().next().expect("class") else {
+        panic!("expected ClassDecl");
+    };
+    let member_names: Vec<String> = cls
+        .body()
+        .expect("class body")
+        .members()
+        .filter_map(|m| match m {
+            MemberDecl::Method(md) => md.name().map(|t| t.text().to_owned()),
+            MemberDecl::Field(fd) => fd
+                .syntax()
+                .descendants()
+                .find(|n| n.kind() == SyntaxKind::VarDeclarator)
+                .and_then(|n| n.first_token())
+                .map(|t| t.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    (parsed, cls, member_names)
+}
+
+#[test]
+fn initializer_budget_characterizes_nested_array_initializers() {
+    let src = r"
+public class NestedArrayInits {
+    private int[][] fieldMatrix = { { 1, 2 }, { 3, 4 } };
+
+    public int[][] buildMatrix() {
+        int[][] local = new int[][] { { 5, 6 }, { 7 } };
+        return local;
+    }
+
+    public int subsequentMember() {
+        return 42;
+    }
+}
+";
+
+    let (_full, full_cls, full_members) = extract_class_and_members(src, ParseMode::Full);
+    let full_array_inits = full_cls
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::ArrayInit)
+        .count();
+    assert!(
+        full_array_inits >= 6,
+        "expected nested ArrayInit nodes in Full mode, got {full_array_inits}"
+    );
+    assert!(full_members.contains(&"fieldMatrix".to_owned()));
+    assert!(full_members.contains(&"buildMatrix".to_owned()));
+    assert!(full_members.contains(&"subsequentMember".to_owned()));
+
+    let (_cham, cham_cls, cham_members) = extract_class_and_members(src, ParseMode::Chameleon);
+    let cham_field = cham_cls
+        .body()
+        .expect("class body")
+        .members()
+        .next()
+        .expect("field member");
+    assert!(
+        cham_field
+            .syntax()
+            .descendants()
+            .any(|n| n.kind() == SyntaxKind::ArrayInit),
+        "field initializer should keep ArrayInit in Chameleon mode"
+    );
+    assert!(
+        cham_cls
+            .syntax()
+            .descendants()
+            .any(|n| n.kind() == SyntaxKind::LazyBlock),
+        "method body should be deferred into LazyBlock in Chameleon mode"
+    );
+    assert!(cham_members.contains(&"subsequentMember".to_owned()));
+}
+
+#[test]
+fn initializer_budget_characterizes_nested_annotation_values() {
+    let src = r#"
+@Outer(@Inner("top"))
+public class NestedAnnotationValues {
+    @Outer(value = @Inner(name = "field"))
+    private int annotatedField = 1;
+
+    @Outer(@Inner("method"))
+    public void annotatedMethod() {}
+
+    public int subsequentMember() {
+        return 7;
+    }
+}
+"#;
+
+    for mode in [ParseMode::Full, ParseMode::Chameleon] {
+        let (_parsed, cls, members) = extract_class_and_members(src, mode);
+        let ann_count = cls
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::Annotation)
+            .count();
+        assert!(
+            ann_count >= 6,
+            "expected nested Annotation nodes in {mode:?}, got {ann_count}"
+        );
+        assert!(
+            cls.syntax()
+                .descendants()
+                .any(|n| n.kind() == SyntaxKind::AnnotationArgList),
+            "expected AnnotationArgList in {mode:?}"
+        );
+        assert!(
+            cls.syntax()
+                .descendants()
+                .any(|n| n.kind() == SyntaxKind::AnnotationElemPair),
+            "expected AnnotationElemPair in {mode:?}"
+        );
+        assert!(members.contains(&"annotatedField".to_owned()));
+        assert!(members.contains(&"annotatedMethod".to_owned()));
+        assert!(members.contains(&"subsequentMember".to_owned()));
+    }
+}
+
+#[test]
+fn initializer_budget_characterizes_annotation_array_values() {
+    let src = r#"
+@Tags({ @Tag("alpha"), @Tag("beta") })
+public class AnnotationArrayValues {
+    @Matrix(rows = { @Row({ 1, 2 }), @Row({ 3, 4 }) })
+    private int matrixField = 0;
+
+    public String subsequentMember() {
+        return "ok";
+    }
+}
+"#;
+
+    for mode in [ParseMode::Full, ParseMode::Chameleon] {
+        let (_parsed, cls, members) = extract_class_and_members(src, mode);
+        let arr_init_count = cls
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::AnnotationArrayInit)
+            .count();
+        assert!(
+            arr_init_count >= 4,
+            "expected AnnotationArrayInit nodes in {mode:?}, got {arr_init_count}"
+        );
+        assert!(
+            cls.syntax()
+                .descendants()
+                .any(|n| n.kind() == SyntaxKind::AnnotationElemPair),
+            "expected AnnotationElemPair in {mode:?}"
+        );
+        assert!(members.contains(&"matrixField".to_owned()));
+        assert!(members.contains(&"subsequentMember".to_owned()));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
