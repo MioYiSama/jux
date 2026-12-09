@@ -590,21 +590,7 @@ fn chameleon_lazy_block_inflation_reparse_and_structural_sharing() {
     assert!(cham.ok());
     assert_eq!(cham.syntax().to_full_string(), src);
 
-    let Some(SourceFile::CompilationUnit(cu)) = cham.tree() else {
-        panic!("expected CompilationUnit");
-    };
-    let TypeDecl::Class(cls) = cu.type_decls().next().expect("class") else {
-        panic!("expected ClassDecl");
-    };
-    let methods: Vec<_> = cls
-        .body()
-        .expect("body")
-        .members()
-        .filter_map(|m| match m {
-            MemberDecl::Method(md) => Some(md),
-            _ => None,
-        })
-        .collect();
+    let methods = class_methods(&cham);
     assert_eq!(methods.len(), 3);
 
     // Every method body must be a LazyBlock in Chameleon mode (zero ReturnStmt inside).
@@ -642,7 +628,8 @@ fn chameleon_lazy_block_inflation_reparse_and_structural_sharing() {
     let sub_green_before = methods[2].syntax().green().clone();
 
     let new_mul_block = "{\n        return a * b * 2;\n    }\n";
-    let reparsed = jux_syntax::reparse_block(mul_lazy.syntax(), new_mul_block, &mut cache)
+    let reparsed = cham
+        .reparse_block(mul_lazy.syntax(), new_mul_block, &mut cache)
         .expect("balanced block must support incremental reparse");
     assert!(reparsed.ok());
     let expected_src = src.replace(
@@ -652,21 +639,7 @@ fn chameleon_lazy_block_inflation_reparse_and_structural_sharing() {
     assert_eq!(reparsed.syntax().to_full_string(), expected_src);
 
     // Verify structural sharing: untouched sibling methods keep identical Arc allocations!
-    let Some(SourceFile::CompilationUnit(cu_after)) = reparsed.tree() else {
-        panic!("expected CompilationUnit");
-    };
-    let TypeDecl::Class(cls_after) = cu_after.type_decls().next().expect("class") else {
-        panic!("expected ClassDecl");
-    };
-    let methods_after: Vec<_> = cls_after
-        .body()
-        .expect("body")
-        .members()
-        .filter_map(|m| match m {
-            MemberDecl::Method(md) => Some(md),
-            _ => None,
-        })
-        .collect();
+    let methods_after = class_methods(&reparsed);
     assert!(
         add_green_before.ptr_eq(methods_after[0].syntax().green()),
         "untouched `add` GreenNode must be structurally shared"
@@ -681,7 +654,333 @@ fn chameleon_lazy_block_inflation_reparse_and_structural_sharing() {
     ));
 
     // Unbalanced edit forces `reparse_block` to return `None` (full reparse fallback).
-    assert!(jux_syntax::reparse_block(mul_lazy.syntax(), "{ return a;", &mut cache).is_none());
+    assert!(
+        cham.reparse_block(mul_lazy.syntax(), "{ return a;", &mut cache)
+            .is_none()
+    );
+}
+
+fn class_methods(parse: &jux_syntax::Parse) -> Vec<jux_syntax::ast::MethodDecl> {
+    let Some(SourceFile::CompilationUnit(cu)) = parse.tree() else {
+        panic!("expected CompilationUnit");
+    };
+    let TypeDecl::Class(cls) = cu.type_decls().next().expect("expected ClassDecl") else {
+        panic!("expected ClassDecl");
+    };
+    cls.body()
+        .expect("expected class body")
+        .members()
+        .filter_map(|m| match m {
+            MemberDecl::Method(md) => Some(md),
+            _ => None,
+        })
+        .collect()
+}
+
+fn error_signatures(parse: &jux_syntax::Parse) -> Vec<(&str, u32, u32)> {
+    parse
+        .errors()
+        .iter()
+        .map(|err| {
+            (
+                err.message.as_str(),
+                err.range.start().as_u32(),
+                err.range.end().as_u32(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn incremental_diagnostics_syntax_error_rebases_with_multibyte_and_leading_trivia() {
+    let src = concat!(
+        "public class Calc {\n",
+        "    // 注释 🎉\n",
+        "    public String greet() {\n",
+        "        return \"你好🚀\";\n",
+        "    }\n",
+        "\n",
+        "    public int mul(int a, int b)\n",
+        "    {\n",
+        "        return a * b;\n",
+        "    }\n",
+        "\n",
+        "    public int sub(int a, int b) {\n",
+        "        return a - b;\n",
+        "    }\n",
+        "}\n",
+    );
+    let mut cache = jux_syntax::NodeCache::new();
+    let parsed = jux_syntax::parse_with_cache(src, ParseMode::Full, &mut cache);
+    assert!(parsed.ok(), "initial errors: {:?}", parsed.errors());
+
+    let methods = class_methods(&parsed);
+    assert_eq!(methods.len(), 3);
+    let BlockOrLazy::Block(mul_block) = methods[1].body().expect("mul body") else {
+        panic!("expected Full Block for mul");
+    };
+    assert_ne!(
+        mul_block.syntax().full_range().start(),
+        mul_block.syntax().text_range().start(),
+        "test fixture must have leading trivia before `{{` so full_range != text_range"
+    );
+
+    let greet_green_before = methods[0].syntax().green().clone();
+    let sub_green_before = methods[2].syntax().green().clone();
+
+    let edited_block = "    {\n        int broken = ;\n        return a;\n    }\n";
+    let expected_src = src.replace(&mul_block.syntax().to_full_string(), edited_block);
+
+    let reparsed = parsed
+        .reparse_block(mul_block.syntax(), edited_block, &mut cache)
+        .expect("balanced block edit on clean Full tree must reparse incrementally");
+    assert_eq!(reparsed.syntax().to_full_string(), expected_src);
+    assert!(!reparsed.ok(), "edited block must report syntax error");
+
+    let oracle = jux_syntax::parse_with_cache(&expected_src, ParseMode::Full, &mut cache);
+    assert!(!oracle.ok());
+    assert_eq!(
+        error_signatures(&reparsed),
+        error_signatures(&oracle),
+        "rebased incremental diagnostics must match fresh Full parse"
+    );
+
+    let err = &reparsed.errors()[0];
+    assert_eq!(
+        &expected_src[err.range.start().as_usize()..err.range.end().as_usize()],
+        ";",
+        "diagnostic span must point directly at the `;` token in the edited source"
+    );
+
+    let methods_after = class_methods(&reparsed);
+    assert!(greet_green_before.ptr_eq(methods_after[0].syntax().green()));
+    assert!(sub_green_before.ptr_eq(methods_after[2].syntax().green()));
+}
+
+#[test]
+fn incremental_diagnostics_lexical_error_rebases_to_file_coordinates() {
+    let src = concat!(
+        "public class LexCase {\n",
+        "    public String prefix() {\n",
+        "        return \"文字✨\";\n",
+        "    }\n",
+        "\n",
+        "    public int target(int a)\n",
+        "    {\n",
+        "        return a;\n",
+        "    }\n",
+        "}\n",
+    );
+    let mut cache = jux_syntax::NodeCache::new();
+    let parsed = jux_syntax::parse_with_cache(src, ParseMode::Full, &mut cache);
+    assert!(parsed.ok(), "initial errors: {:?}", parsed.errors());
+
+    let methods = class_methods(&parsed);
+    let BlockOrLazy::Block(target_block) = methods[1].body().expect("target body") else {
+        panic!("expected Full Block for target");
+    };
+
+    let edited_block = "    {\n        String s = \"unterminated\n        int ok = 1;\n        return a + #;\n    }\n";
+    let expected_src = src.replace(&target_block.syntax().to_full_string(), edited_block);
+
+    let reparsed = parsed
+        .reparse_block(target_block.syntax(), edited_block, &mut cache)
+        .expect("balanced block with lexical diagnostics must reparse incrementally");
+    assert_eq!(reparsed.syntax().to_full_string(), expected_src);
+    assert!(!reparsed.ok());
+
+    let oracle = jux_syntax::parse_with_cache(&expected_src, ParseMode::Full, &mut cache);
+    assert_eq!(
+        error_signatures(&reparsed),
+        error_signatures(&oracle),
+        "rebased lexical and syntax diagnostics must match fresh Full parse"
+    );
+    assert!(
+        reparsed
+            .errors()
+            .iter()
+            .any(|e| e.message == "unterminated string literal"),
+        "expected unterminated string literal diagnostic, got {:?}",
+        reparsed.errors()
+    );
+    assert!(
+        reparsed
+            .errors()
+            .iter()
+            .any(|e| e.message == "unexpected character"
+                && &expected_src[e.range.start().as_usize()..e.range.end().as_usize()] == "#"),
+        "expected unexpected character diagnostic at `#`, got {:?}",
+        reparsed.errors()
+    );
+}
+
+#[test]
+fn incremental_diagnostics_standalone_inflation_remains_local() {
+    let src = concat!(
+        "public class InflateLocal {\n",
+        "    public int first() { return 1; }\n",
+        "    public int second() {\n",
+        "        int broken = ;\n",
+        "        return 2;\n",
+        "    }\n",
+        "}\n",
+    );
+    let mut cache = jux_syntax::NodeCache::new();
+    let cham = jux_syntax::parse_with_cache(src, ParseMode::Chameleon, &mut cache);
+    assert!(cham.ok());
+
+    let methods = class_methods(&cham);
+    let BlockOrLazy::Lazy(second_lazy) = methods[1].body().expect("second body") else {
+        panic!("expected LazyBlock for second");
+    };
+    let block_offset = second_lazy.syntax().full_range().start().as_u32();
+    assert!(
+        block_offset > 20,
+        "second block must start well past offset 0"
+    );
+
+    let inflated = jux_syntax::inflate_lazy_block_with_cache(second_lazy.syntax(), &mut cache);
+    assert!(!inflated.ok());
+
+    let block_text = second_lazy.syntax().to_full_string();
+    let standalone = jux_syntax::parse_block_text_with_cache(&block_text, &mut cache);
+    assert_eq!(error_signatures(&inflated), error_signatures(&standalone));
+
+    let err = &inflated.errors()[0];
+    assert!(
+        err.range.end().as_u32() < block_offset,
+        "standalone inflation range {:?} must remain block-local, not rebased by {block_offset}",
+        err.range
+    );
+    assert_eq!(
+        &block_text[err.range.start().as_usize()..err.range.end().as_usize()],
+        ";"
+    );
+}
+
+#[test]
+fn incremental_diagnostics_existing_error_elsewhere_falls_back() {
+    let src = concat!(
+        "public class BrokenFirst {\n",
+        "    public int first() {\n",
+        "        int broken = ;\n",
+        "        return 1;\n",
+        "    }\n",
+        "    public int second() {\n",
+        "        return 2;\n",
+        "    }\n",
+        "}\n",
+    );
+    let mut cache = jux_syntax::NodeCache::new();
+    let parsed = jux_syntax::parse_with_cache(src, ParseMode::Full, &mut cache);
+    assert!(!parsed.ok());
+
+    let methods = class_methods(&parsed);
+    let first_range = methods[0].syntax().full_range();
+    assert!(
+        parsed
+            .errors()
+            .iter()
+            .any(|e| first_range.contains_range(e.range)),
+        "first method must already contain an error: {:?}",
+        parsed.errors()
+    );
+
+    let BlockOrLazy::Block(second_block) = methods[1].body().expect("second body") else {
+        panic!("expected Full Block for second");
+    };
+    let edited_second = "{\n        return 42;\n    }\n";
+    assert!(
+        parsed
+            .reparse_block(second_block.syntax(), edited_second, &mut cache)
+            .is_none(),
+        "clean edit in another member must fall back to full reparse when parse already has errors"
+    );
+
+    let edited_src = src.replace(&second_block.syntax().to_full_string(), edited_second);
+    let full = jux_syntax::parse_with_cache(&edited_src, ParseMode::Full, &mut cache);
+    assert!(
+        !full.ok(),
+        "fresh full parse must still report the first method's error"
+    );
+    assert!(
+        full.errors()
+            .iter()
+            .any(|e| first_range.contains_range(e.range)),
+        "fresh full parse errors {:?} must still include first method range {first_range:?}",
+        full.errors()
+    );
+}
+
+#[test]
+fn incremental_diagnostics_fixing_erroneous_block_falls_back() {
+    let src = concat!(
+        "public class FixSecond {\n",
+        "    public int first() { return 1; }\n",
+        "    public int second() {\n",
+        "        int broken = ;\n",
+        "        return 2;\n",
+        "    }\n",
+        "}\n",
+    );
+    let mut cache = jux_syntax::NodeCache::new();
+    let parsed = jux_syntax::parse_with_cache(src, ParseMode::Full, &mut cache);
+    assert!(!parsed.ok());
+
+    let methods = class_methods(&parsed);
+    let BlockOrLazy::Block(second_block) = methods[1].body().expect("second body") else {
+        panic!("expected Full Block for second");
+    };
+    let fixed_second = "{\n        int fixed = 2;\n        return fixed;\n    }\n";
+    assert!(
+        parsed
+            .reparse_block(second_block.syntax(), fixed_second, &mut cache)
+            .is_none(),
+        "edit fixing an erroneous block must fall back to full reparse"
+    );
+
+    let edited_src = src.replace(&second_block.syntax().to_full_string(), fixed_second);
+    let full = jux_syntax::parse_with_cache(&edited_src, ParseMode::Full, &mut cache);
+    assert!(
+        full.ok(),
+        "fresh full parse after fix must be clean, got {:?}",
+        full.errors()
+    );
+}
+
+#[test]
+fn incremental_diagnostics_foreign_root_falls_back() {
+    let src = "public class Foreign {\n    public int m() {\n        return 1;\n    }\n}\n";
+    let mut cache = jux_syntax::NodeCache::new();
+    let p1 = jux_syntax::parse_with_cache(src, ParseMode::Full, &mut cache);
+    let p2 = jux_syntax::parse_with_cache(src, ParseMode::Full, &mut cache);
+    assert!(p1.ok());
+    assert!(p2.ok());
+
+    let p2_methods = class_methods(&p2);
+    let BlockOrLazy::Block(p2_block) = p2_methods[0].body().expect("p2 body") else {
+        panic!("expected Full Block");
+    };
+    assert!(
+        p1.reparse_block(
+            p2_block.syntax(),
+            "{\n        return 2;\n    }\n",
+            &mut cache
+        )
+        .is_none(),
+        "target block from a different parse root must return None even for identical text"
+    );
+
+    let p1_methods = class_methods(&p1);
+    assert!(
+        p1.reparse_block(
+            p1_methods[0].syntax(),
+            "{\n        return 2;\n    }\n",
+            &mut cache
+        )
+        .is_none(),
+        "non-block node from the same parse root must return None"
+    );
 }
 
 #[test]

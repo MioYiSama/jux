@@ -80,6 +80,64 @@ impl Parse {
     pub fn tree(&self) -> Option<crate::ast::SourceFile> {
         crate::ast::AstNode::cast(self.syntax())
     }
+
+    /// Incrementally reparses a single method, constructor, or initializer block in `O(depth)` time.
+    ///
+    /// Returns `Some(Parse)` with file-relative [`SyntaxError`] coordinates when:
+    /// - `self` has no prior errors (already-broken inputs fall back to a full reparse),
+    /// - `target_block` is a [`SyntaxKind::Block`] or [`SyntaxKind::LazyBlock`] whose root
+    ///   [`GreenNode`] matches `self.green()` by pointer identity,
+    /// - `new_block_text` (including leading/trailing trivia matching `target_block`) forms a
+    ///   single balanced `{ ... }` block, and
+    /// - rebased error byte offsets do not overflow `u32`.
+    ///
+    /// Returns `None` when incremental reparsing does not apply. Callers must treat `None` as a
+    /// request to reparse the updated **whole** source using the caller's [`ParseMode`]; `None`
+    /// never means the edit has no diagnostics.
+    #[must_use]
+    pub fn reparse_block(
+        &self,
+        target_block: &SyntaxNode,
+        new_block_text: &str,
+        cache: &mut NodeCache,
+    ) -> Option<Parse> {
+        if !self.errors.is_empty() {
+            return None;
+        }
+        if !matches!(
+            target_block.kind(),
+            SyntaxKind::Block | SyntaxKind::LazyBlock
+        ) {
+            return None;
+        }
+        let target_root = target_block.ancestors().last()?;
+        if !target_root.green().ptr_eq(&self.green) {
+            return None;
+        }
+        if !is_single_balanced_block(new_block_text) {
+            return None;
+        }
+
+        let block_start = target_block.full_range().start();
+        let block_parse = parse_block_text_with_cache(new_block_text, cache);
+        let errors = rebase_errors(block_parse.errors, block_start)?;
+        let new_root_green = target_block.replace_with(block_parse.green);
+        Some(Parse {
+            green: new_root_green,
+            errors,
+        })
+    }
+}
+
+fn rebase_errors(errors: Vec<SyntaxError>, base: Utf8Offset) -> Option<Vec<SyntaxError>> {
+    let mut rebased = Vec::with_capacity(errors.len());
+    for err in errors {
+        let start = base.checked_add(err.range.start())?;
+        let end = base.checked_add(err.range.end())?;
+        let range = Utf8Range::try_new(start, end).ok()?;
+        rebased.push(SyntaxError::new(err.message, range));
+    }
+    Some(rebased)
 }
 
 /// Parses Java 8–25 source text into a full-fidelity CST using a fresh bounded [`NodeCache`].
@@ -141,35 +199,6 @@ pub fn parse_block_text_with_cache(block_text: &str, cache: &mut NodeCache) -> P
     let green = strip_empty_eof_from_block(green);
     errors.extend(parse_errors);
     Parse { green, errors }
-}
-
-/// Incrementally reparses a single method/constructor/initializer block when its
-/// edited text still has balanced outer `{ ... }` braces, splicing the new block
-/// [`GreenNode`] along the ancestor spine up to the root in `O(depth)` time.
-///
-/// Returns `None` if `new_block_text` does not form a single balanced `{ ... }`
-/// block (in which case callers should fall back to a full file reparse).
-pub fn reparse_block(
-    target_block: &SyntaxNode,
-    new_block_text: &str,
-    cache: &mut NodeCache,
-) -> Option<Parse> {
-    if !matches!(
-        target_block.kind(),
-        SyntaxKind::Block | SyntaxKind::LazyBlock
-    ) {
-        return None;
-    }
-    if !is_single_balanced_block(new_block_text) {
-        return None;
-    }
-
-    let block_parse = parse_block_text_with_cache(new_block_text, cache);
-    let new_root_green = target_block.replace_with(block_parse.green);
-    Some(Parse {
-        green: new_root_green,
-        errors: block_parse.errors,
-    })
 }
 
 fn strip_empty_eof_from_block(green: GreenNode) -> GreenNode {
@@ -1046,5 +1075,14 @@ mod tests {
             member_names.contains(&"afterMember".to_owned()),
             "expected member after delimiter-preserving recovery, got {member_names:?}"
         );
+    }
+
+    #[test]
+    fn rebase_errors_returns_none_on_offset_overflow() {
+        let local = vec![SyntaxError::new(
+            "expected Semi",
+            Utf8Range::new(Utf8Offset::new(1), Utf8Offset::new(2)),
+        )];
+        assert!(rebase_errors(local, Utf8Offset::new(u32::MAX - 1)).is_none());
     }
 }

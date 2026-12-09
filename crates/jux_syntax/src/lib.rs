@@ -13,7 +13,7 @@
 //!   comments, and Javadoc attach to the next token's leading trivia.
 //! - **Chameleon `LAZY_BLOCK` & Block Reparse**: [`ParseMode::Chameleon`] skips
 //!   method/constructor/initializer bodies via fast brace matching, supports
-//!   on-demand [`inflate_lazy_block`], and enables O(depth) [`reparse_block`].
+//!   on-demand [`inflate_lazy_block`], and enables O(depth) [`Parse::reparse_block`].
 //! - **Lossless Round-Trip Invariant**: For every valid UTF-8 string `src`,
 //!   `parse(src, mode).syntax().to_full_string() == src`.
 
@@ -30,7 +30,7 @@ pub use green::{GreenChild, GreenNode, GreenToken, GreenTrivia, NodeCache};
 pub use kind::SyntaxKind;
 pub use parser::{
     Parse, ParseMode, inflate_lazy_block, inflate_lazy_block_with_cache, parse,
-    parse_block_text_with_cache, parse_into_sink, parse_with_cache, reparse_block,
+    parse_block_text_with_cache, parse_into_sink, parse_with_cache,
 };
 pub use red::{
     DescendantsWithTokens, SyntaxElement, SyntaxElementChildren, SyntaxNode, SyntaxToken,
