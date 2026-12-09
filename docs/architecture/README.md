@@ -20,6 +20,7 @@
 | **04** | [04-jdk-pkg-and-build.md](./04-jdk-pkg-and-build.md) | JDK 稀疏索引与自动供给、PubGrub 求解器与 Maven POM/Gradle Metadata 解析、全局 CAS 缓存与零拷贝 Classpath、ABI 指纹与增量构建、`jux-javacd` 常驻编译服务、APT 隔离与增量代码生成 |
 | **05** | [05-formatter-linter-lsp.md](./05-formatter-linter-lsp.md) | Wadler–Lindig Doc IR Formatter、双层 Linter（Tier 1 语法 + Tier 2 Single-Pass 类型感知）与统一 CodeFix、WASM 沙箱扩展、无锁毫秒级 LSP 与存量 Maven/Gradle 渐进接管 |
 | **06** | [06-engineering-and-roadmap.md](./06-engineering-and-roadmap.md) | Rust Edition 2024 工程规范、内存/并发/错误模型、可证伪工作量基准与测试体系 |
+| **选型** | [high-perf-lib.md](../high-perf-lib.md) | **高性能 Rust 依赖选型审慎评估**：全局分配器、`rkyv` 校验缓存、无锁并发 JAR 读取、按里程碑引入矩阵与避坑红线 |
 | **路线图** | [ROADMAP.md](../ROADMAP.md) | **完整工程路线图**：M0 → M4 (`v0.1`–`v1.0`) 细粒度任务清单、Crate 诞生矩阵、Go/No-Go 验收门禁、Non-Goals 与风险登记册 |
 
 ---
@@ -147,8 +148,8 @@ jux/
 ├── Cargo.toml                      # Workspace 根配置 ([workspace.package/dependencies/lints])
 ├── Cargo.lock                      # 二进制确定性锁文件
 ├── crates/
-│   ├── jux_cli/                    # 主二进制入口 (bin: jux), Proxy 分发, CLI UX, mimalloc
-│   ├── jux_base/                   # 基础原语: TextSize/TextRange, InternedStr, Idx<T>, Digest, Edition
+│   ├── jux_cli/                    # 主二进制入口 (bin: jux), Proxy 分发, CLI UX, jemalloc(Unix)/mimalloc(Win)
+│   ├── jux_base/                   # 基础原语: Utf8Offset/Utf16Offset, LineIndex(memchr), Arena/Idx/IdxRange, Digest, SpecChannel
 │   ├── jux_diagnostics/            # 统一诊断模型 (Diagnostic, Fix, TextEdit, SARIF/TTY/JSON 渲染)
 │   ├── jux_vfs/                    # 虚拟文件系统, 内存覆盖层 (LSP overlay), 内容哈希, FileId
 │   ├── jux_manifest/               # jux.toml 解析/校验/序列化, jux.lock 读写
@@ -180,6 +181,8 @@ jux/
 │   └── benchmarks/                 # 大型开源 Java 仓库 (Spring/Guava/Kafka) 性能回归基准
 └── docs/
     ├── unified-toolchain-study.md  # 前期调研报告
+    ├── high-perf-lib.md            # 高性能 Rust 依赖选型评估与分阶段引入矩阵
+    ├── ROADMAP.md                  # 完整工程路线图
     └── architecture/               # 本架构设计文档集
 ```
 

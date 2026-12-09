@@ -13,6 +13,7 @@
 直接实时查询上游多厂商 API（Foojay Disco / Adoptium / Zulu / Corretto / GraalVM / OpenJDK EA）易受限流与网络抖动影响。`jux_jdk` 采用类 Cargo Sparse Index 的**静态分片索引架构**：
 
 - 官方维护定时同步任务（GitHub Actions / CDN），将各主流发行商的 JDK 元数据按 `(os, arch, major)` 分片生成精简 JSON 索引（单文件 `< 15KB`，含版本号、下载镜像 URL、精确 SHA-256、LTS/EA 标记、是否含 Valhalla 预览支持），支持 HTTP `ETag` 缓存与企业内网私有镜像覆盖（`JUX_JDK_INDEX_URL`）。
+- **区域自适应镜像路由（中国大陆默认 CERNET 加速）**：按优先级 `显式镜像配置（JUX_JDK_MIRROR / config.toml）` → `自动区域检测（中国大陆）` → `上游官方源` 决策下载地址；当自动检测到用户位于中国大陆且目标发行包在镜像站存在时，优先通过 `https://mirrors.cernet.edu.cn/list/openjdk` 下载；若镜像站未收录（如特定 EA/冷门发行商）或请求失败，自动回退上游官方源，**无论来源如何均严格校验同一份上游 SHA-256**。
 - 支持全生命周期通道：LTS（17 / 21 / 25 / 29）、最新 GA、以及 Early-Access / Project Valhalla 构建通道（如 `java = "29-ea+valhalla"`）。
 
 ### 1.2 安全下载、原子安装与目录布局
@@ -28,8 +29,8 @@ $JUX_HOME/
 └── cache/                          # 全局 CAS 与构建缓存 (见第 3 节)
 ```
 
-- **下载与校验流水线**：流式分片下载 → 实时计算 SHA-256 摘要（零二次磁盘读取） → 校验不匹配直接删除拒绝 → 解压至 `.tmp-<ulid>`（自动剥离 macOS `.tar.gz` 中的 `Contents/Home` 顶层包装差异） → 写入 `.jux-jdk-meta.json` → 原子 `rename` 到目标目录。
-- **并发安全**：对同一目标 JDK 坐标加跨进程建议锁（`fs4` advisory lock），确保并发启动的多个 `jux` / IDE 进程不会互相覆盖解压目录。
+- **下载与校验流水线**：HTTP 客户端强制使用 `reqwest` + **`rustls`**（零 OpenSSL 链接依赖，仅在网络命令中惰性初始化 Tokio Runtime）；流式分片下载 → 实时计算 SHA-256 摘要（零二次磁盘读取） → 校验不匹配直接删除拒绝 → `flate2`（`zlib-rs`）+ `tar` 解压至 `.tmp-<ulid>`（自动剥离 macOS `.tar.gz` 中的 `Contents/Home` 顶层包装差异） → 写入 `.jux-jdk-meta.json` → 原子 `rename` 到目标目录。
+- **并发安全**：对同一目标 JDK 坐标加跨进程建议锁（`fs4` advisory lock；若未来 MSRV 升至 Rust 1.89+ 可直接切换至标准库 `std::fs::File::lock`），确保并发启动的多个 `jux` / IDE 进程不会互相覆盖解压目录。
 - **自动发现存量 JDK**：支持 `jux jdk adopt` 或只读探测系统已有 JDK（macOS `/Library/Java/JavaVirtualMachines`、Linux `/usr/lib/jvm`、SDKMAN `~/.sdkman/candidates/java`），但项目默认隔离优先，避免系统升级暗中破坏构建。
 
 ---
@@ -51,7 +52,7 @@ Maven 生态真正的复杂度不在下载 JAR，而在 **`pom.xml` 的继承、
    - 在原生 `jux.toml`（`ResolutionProfile::PubGrub`）模式下，仓库存在 `.module` 文件时优先读取，精确识别 `apiElements`（编译期可见）与 `runtimeElements`（仅运行期可见）变体区分、能力冲突（Capabilities）与多平台原生库变体；
    - 在 `ResolutionProfile::MavenCompat` 兼容模式下，**严格只读 POM、忽略 `.module`**，确保元数据来源、依赖边与 Maven 行为完全一致。
 3. **高并发 HTTP/2 管线与离线缓存**：
-   - 所有 POM / `.module` 与 `.sha256`/`.sha1` 请求走复用连接池的并发异步管线，已解析的不可变 Release POM 永久存入本地索引缓存。
+   - 所有 POM / `.module` 与 `.sha256`/`.sha1` 请求走复用连接池（`reqwest` + `rustls`）的并发异步管线，已解析的不可变 Release POM 归一化后通过 `rkyv`（带 `bytecheck` 校验与版本头）永久存入 `$JUX_CACHE/metadata/` 本地缓存，冷启动零分配快速加载。
 
 ### 2.2 双模式依赖求解器（`jux_resolver`）
 
@@ -84,8 +85,8 @@ $JUX_CACHE/
 │   └── sha256/
 │       └── 02/
 │           └── 024279a8...jar      # 全局唯一只读物理 JAR (写时原子 rename, 权限 0444)
-├── metadata/                       # 归一化 POM / .module 二进制缓存
-├── stubs/                          # 持久化源码 DeclShape 索引缓存 (按 spec_channel 隔离)
+├── metadata/                       # 归一化 POM / .module 二进制缓存 (rkyv + bytecheck 校验)
+├── stubs/                          # 持久化源码 DeclShape 索引缓存 (rkyv + bytecheck, 按 spec_channel 隔离)
 ├── build/                          # 编译产物与增量缓存 (ActionKey -> Output)
 └── runtime/
     └── javacd-<sha256>.jar         # 内嵌释放的常驻编译器服务端 JAR
@@ -93,7 +94,7 @@ $JUX_CACHE/
 
 - **零拷贝 `@argfile` 装配与自动模块名保真**：
   - 对于 `--class-path`：直接在 `target/jux/compile.args` / `runtime.args` 中按 `CompilationView` 顺序引用 `$JUX_CACHE/cas/sha256/...` 物理路径，0 字节复制且规避 OS `ARG_MAX` 限制；
-  - 对于 `--module-path`：若某 JAR 既不含 `module-info.class` 也在 `MANIFEST.MF` 中缺失 `Automatic-Module-Name`，JPMS `ModuleFinder` 会从文件名推导自动模块名。此时 `jux` 在 `target/jux/modulepath/<logical_filename>` 创建指向 CAS 只读文件的**零拷贝硬链接/符号链接**，既不复制字节，又保证放入 CAS 前后自动模块名 100% 不变。
+  - 对于 `--module-path`：若某 JAR 既不含 `module-info.class` 也在 `MANIFEST.MF` 中缺失 `Automatic-Module-Name`，JPMS `ModuleFinder` 会从文件名推导自动模块名。此时 `jux` 在 `target/jux/modulepath/<logical_filename>` 创建指向 CAS 只读文件的**零拷贝硬链接**（失败时依次降级为符号链接 → `reflink-copy` APFS/Btrfs/XFS CoW 克隆 → 受控复制），既不复制多余字节，又保证放入 CAS 前后自动模块名 100% 不变。
 - **缓存垃圾回收（`jux cache prune`）**：记录 LRU 访问时间戳，安全回收长期未被引用的旧构建缓存与孤立 JAR。
 
 ---
@@ -121,7 +122,7 @@ sequenceDiagram
         Daemon-->>Sock: 绑定 Socket 并就绪 (~180ms 一次性)
     end
     Build->>Sock: CompileRequest (源列表, CAS Classpath, 输出目录, Flags, APT 配置)
-    Sock->>Daemon: 反序列化请求 (Length-Prefixed Binary Frame)
+    Sock->>Daemon: 反序列化请求 (手写大端定长 Length-Prefixed Binary Frame + UTF-8, 零 Java 外部依赖)
     Daemon->>Javac: 复用已 JIT 预热编译器 + 持久化 JAR/jimage ZipFileSystem 缓存
     Javac-->>Daemon: 写入 .class + 结构化 Diagnostic 列表
     Daemon-->>Build: CompileResponse (退出码, 结构化诊断含行列与错误码, 耗时指标)

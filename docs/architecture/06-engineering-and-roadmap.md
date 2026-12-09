@@ -11,24 +11,31 @@
 ### 1.1 Workspace 与依赖治理
 
 - **Rust Edition & MSRV**：全 Workspace 统一采用 **Rust Edition 2024**；在根 `Cargo.toml` 明确声明 `workspace.package.rust-version`（MSRV），仅使用稳定版特性（严禁在 stable 工具链上启用 nightly 特性）。
-- **依赖集中管理**：**每一个第三方依赖与内部 Crate 版本均在根 `Cargo.toml` 的 `[workspace.dependencies]` 中统一声明**，子 Crate 仅通过 `{ workspace = true }` 引用；CI 定期运行 `cargo tree --duplicates`、`cargo deny` 与 `cargo audit` 控制编译时间、二进制体积与供应链风险。
+- **发布构建 Profile 与 Salsa Unwind 铁律**：根 `Cargo.toml` 除默认 `[profile.release]` 外提供正式分发用的 `[profile.dist]`（`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`）；**严禁对含 `salsa` 的二进制设置 `panic = "abort"`**（Salsa 协作式取消 `salsa::Cancelled` 依赖 `panic = "unwind"` 在工作线程边界安全捕获）。
+- **依赖集中管理**：**每一个第三方依赖与内部 Crate 版本均在根 `Cargo.toml` 的 `[workspace.dependencies]` 中统一声明**，子 Crate 仅通过 `{ workspace = true }` 引用，按里程碑按需引入（不为尚未诞生的 Crate 提前添加未使用依赖）；CI 定期运行 `cargo tree --duplicates`、`cargo deny` 与 `cargo audit` 控制编译时间、二进制体积与供应链风险。
 - **集中 Lint 策略**：在根 `Cargo.toml` 的 `[workspace.lints.rust]` 与 `[workspace.lints.clippy]` 统一配置严格规则（开启 `unsafe_op_in_unsafe_fn`、Clippy `pedantic` 核心子集）；源码中严禁 `#![deny(warnings)]`，统一在 CI 使用 `cargo clippy --all-targets --all-features -- -D warnings` 门禁，极少数例外使用最窄粒度的 `#[expect(clippy::..., reason = "...")]`。
 
 ### 1.2 关键核心依赖选型建议
 
-| 领域 | 推荐 Crate | 选型理由 |
+> 逐项审慎评估（含采纳/调整/延后/避坑理由与按里程碑引入矩阵）详见 [high-perf-lib.md](../high-perf-lib.md)。
+
+| 领域 | 推荐 Crate | 选型理由与约束边界 |
 | :--- | :--- | :--- |
-| **内存分配器** | `mimalloc`（仅在 `jux_cli` / `jux_lsp` 二进制启用） | 显著降低多线程解析与 Salsa 场景下的分配器锁竞争与内存碎片 |
-| **增量计算框架** | `salsa` | `rust-analyzer` 与 Astral `ty` 生产验证的增量查询框架 |
+| **内存分配器** | Linux/macOS：`tikv-jemallocator`；Windows/兜底：`mimalloc`（仅限 `jux_cli` / `jux_lsp` 二进制） | 兼顾短命 CLI 与长驻 LSP 跨线程释放；`jemalloc` 可通过 `dirty_decay_ms` 稳定归还空闲内存给 OS（守住 `< 200 MB` RSS）并支持堆剖析；`snmalloc-rs` 因 C++20/CMake 交叉编译成本仅留作 M3B/M4 可选压测候选 |
+| **增量计算框架** | `salsa` | `rust-analyzer` 与 Astral `ty` 生产验证的增量查询框架（要求二进制保持 `panic = "unwind"`） |
 | **并行调度** | `rayon` + `crossbeam-channel` | Work-Stealing 数据并行与 LSP 主循环消息通信 |
-| **异步网络 I/O** | `tokio` + `reqwest`（仅限 `jux_jdk`/`jux_maven`/`jux_cache`） | 高并发 HTTP/2 连接池，严格与纯计算核心 Crate（L0/L1/L3）隔离 |
+| **异步网络 I/O** | `tokio` + `reqwest`（`rustls`，仅限 `jux_jdk`/`jux_maven`/`jux_cache` 且惰性初始化） | 高并发 HTTP/2 连接池，零 OpenSSL 依赖；严格与纯计算核心 Crate（L0/L1/L3/L4/LSP）隔离，CLI 热路径零初始化开销 |
+| **L0 原语与 SIMD 扫描** | `memchr` + `jux_base` 自研 `Utf8Offset`/`Utf16Offset`/`Arena<T>`/`Idx<T>`/`IdxRange<T>` | `memchr` SIMD 加速 `LineIndex`（`memchr2` + ASCII 快路径）与 `jux_lexer`；自研零依赖契约原语替代 `text-size`/`la-arena`，避免第三方类型泄漏 |
+| **短字符串与驻留** | `smol_str`（不可变短串）+ L3 `salsa::interned`（语义驻留） | `smol_str` ≤23B 内联零分配、>23B `O(1)` 克隆且 Drop 即释放；**严禁在长驻 LSP 中使用永不释放的进程级全局 `lasso::ThreadedRodeo`** |
+| **语法树与内部集合** | `rowan` 或自研 `triomphe::ThinArc` CST；不可变 IR 优先 `IdxRange<T>`/`Box<[T]>`，可变小集合按需 `smallvec`/`thin-vec` | `triomphe::Arc` 省去 8 字节 `Weak` 计数；有界 `NodeCache` 仅驻留关键字/高频短 Token；`jux_diagnostics` 公共 API 保持标准 `Vec` |
+| **持久化零拷贝缓存** | `rkyv`（强制 `bytecheck` 校验）+ `memmap2` | 用于 `$JUX_CACHE/stubs/` 与 `$JUX_CACHE/metadata/` 冷启动零分配加载；带 `magic + schema + spec_channel + blake3` 头与自愈重建；`< 64 KB` 零散文件直接 `fs::read` 至对齐缓冲防 `SIGBUS`/TLB 开销 |
 | **依赖求解器** | `pubgrub` | Rust 原生 CDCL 冲突学习求解器，与 `uv` 同源 |
-| **哈希与集合** | `blake3`、`sha2`、`rustc-hash` (`FxHashMap`) / `foldhash`、`indexmap` | 确定性内容寻址 + 受控键极速哈希 + 确定性遍历顺序（防输出漂移） |
-| **序列化与解析** | `serde`、`toml`、`serde_json`、`quick-xml` | 零拷贝流式 XML 解析 POM + 标准 TOML/JSON 契约 |
-| **零拷贝映射与压缩** | `memmap2`、`flate2`、`tar`、`zip` | 高性能只读 `.class`/JAR/`jimage` 读取与 JDK 归档解压 |
-| **CLI 与诊断** | `clap`、`miette` 或自研轻量渲染器、`tracing` | 工业级 CLI 参数体验与结构化性能追踪 |
-| **测试与基准** | `insta`（快照）、`proptest`（属性）、`divan` / `criterion`（基准） | 全面覆盖 CST、Formatter、诊断输出与吞吐回归 |
-| **插件沙箱** | `wasmtime`（Phase 3 可选 feature） | 支持 Fuel 计费与内存硬上限的工业级 WASM 运行时 |
+| **哈希、集合与无锁缓存** | `blake3`、`sha2`、`rustc-hash`、`foldhash`、`indexmap`、`arc-swap`、`papaya` | 整型键用 `FxHashMap`，字符串/外部键用 `foldhash`；影响 `ActionKey`/ABI/锁文件/诊断顺序的一律 `IndexMap`/`BTreeMap`；`arc-swap`/`papaya` 仅用于不可变内容寻址物理档案缓存 |
+| **序列化、目录与压缩** | `serde`、`toml`、`serde_json`、`quick-xml`、`flate2`（`zlib-rs`）、`tar`、`zip`（仅写入）、`ignore`、`bumpalo` | `jux_classfile` 用 `memmap2` + 自研只读 ZIP/ZIP64 Central Directory + 无锁并行 `flate2(zlib-rs)` 绕开 `zip::ZipArchive` `&mut self` 串行锁；`bumpalo` 用于 `jux_fmt` 单文件 Doc IR Arena；`ignore` 用于 `fmt`/`lint` 并发遍历 |
+| **文件系统与协议** | `fs4`（或 MSRV 1.89+ `std::fs::File::lock`）、`reflink-copy`、`lsp-server` + `lsp-types`、`notify` | 跨进程安装单飞锁、CoW 零拷贝兜底、纯 `crossbeam-channel` 零 Tokio LSP（`sonic-rs` 仅待 M4 火焰图证实后评估） |
+| **CLI 与诊断** | `clap`、自研轻量 TTY/SARIF 渲染器（`jux_diagnostics`）、`tracing` | 工业级 CLI 参数体验、非 ASCII 精准渲染与 `JUX_TRACE_CHROME` 结构化火焰图 |
+| **测试与基准** | `insta`（快照）、`proptest`（属性）、`divan`（含 `AllocProfiler`） / `criterion`（基准） | 全面覆盖 CST、Formatter、诊断输出、精确分配计数与吞吐回归 |
+| **插件沙箱** | `wasmtime`（独立可选轨道 feature） | 支持 Fuel 计费与内存硬上限的工业级 WASM 运行时 |
 
 ### 1.3 类型、错误、并发与 Unsafe 铁律
 

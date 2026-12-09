@@ -1,0 +1,600 @@
+//! TTY terminal renderer for [`Diagnostic`]s using Unicode display column widths.
+
+use std::fmt;
+
+use jux_base::{FileId, LineIndex, Utf8Offset, Utf8Range};
+use unicode_width::UnicodeWidthChar;
+
+use crate::diagnostic::{Diagnostic, FileSpan, Severity};
+
+/// Default number of columns per horizontal tab stop when expanding `\t`.
+const DEFAULT_TAB_WIDTH: u32 = 4;
+
+/// Maximum number of lines printed verbatim for a single multi-line span before
+/// eliding interior lines.
+const MAX_MULTILINE_SPAN_LINES: u32 = 5;
+
+/// ANSI styling mode for TTY diagnostic rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ColorMode {
+    /// Emit plain text without ANSI escape sequences.
+    #[default]
+    Never,
+    /// Emit standard ANSI SGR escape sequences for terminal colors.
+    Ansi,
+}
+
+/// Configuration options for TTY diagnostic rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RenderOptions {
+    /// Whether to emit ANSI color escape codes.
+    pub color: ColorMode,
+    /// Tab stop width used when expanding `\t` characters for display alignment.
+    pub tab_width: u32,
+}
+
+impl RenderOptions {
+    /// Creates plain-text rendering options without ANSI colors.
+    #[inline]
+    pub const fn plain() -> Self {
+        Self {
+            color: ColorMode::Never,
+            tab_width: DEFAULT_TAB_WIDTH,
+        }
+    }
+
+    /// Creates ANSI-colored rendering options.
+    #[inline]
+    pub const fn ansi() -> Self {
+        Self {
+            color: ColorMode::Ansi,
+            tab_width: DEFAULT_TAB_WIDTH,
+        }
+    }
+
+    /// Overrides the tab stop width (clamped to at least 1).
+    #[inline]
+    #[must_use]
+    pub const fn with_tab_width(mut self, tab_width: u32) -> Self {
+        self.tab_width = if tab_width == 0 { 1 } else { tab_width };
+        self
+    }
+}
+
+impl Default for RenderOptions {
+    #[inline]
+    fn default() -> Self {
+        Self::plain()
+    }
+}
+
+/// Borrowed view of a source file needed for rendering diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceFileView<'a> {
+    /// Display path of the source file (for example `"src/Main.java"`).
+    pub path: &'a str,
+    /// Full UTF-8 source text.
+    pub text: &'a str,
+    /// Precomputed [`LineIndex`] for `text`.
+    pub line_index: &'a LineIndex,
+}
+
+impl<'a> SourceFileView<'a> {
+    /// Creates a new `SourceFileView`.
+    #[inline]
+    pub const fn new(path: &'a str, text: &'a str, line_index: &'a LineIndex) -> Self {
+        Self {
+            path,
+            text,
+            line_index,
+        }
+    }
+}
+
+/// Lookup table mapping [`FileId`]s to [`SourceFileView`]s during rendering.
+pub trait SourceLookup {
+    /// Returns the source file view for `file_id`, if available.
+    fn source(&self, file_id: FileId) -> Option<SourceFileView<'_>>;
+}
+
+/// Convenience [`SourceLookup`] adapter for rendering diagnostics from a single
+/// source file.
+#[derive(Debug, Clone, Copy)]
+pub struct SingleFileSource<'a> {
+    file_id: FileId,
+    view: SourceFileView<'a>,
+}
+
+impl<'a> SingleFileSource<'a> {
+    /// Creates a single-file lookup table.
+    #[inline]
+    pub const fn new(
+        file_id: FileId,
+        path: &'a str,
+        text: &'a str,
+        line_index: &'a LineIndex,
+    ) -> Self {
+        Self {
+            file_id,
+            view: SourceFileView::new(path, text, line_index),
+        }
+    }
+}
+
+impl SourceLookup for SingleFileSource<'_> {
+    fn source(&self, file_id: FileId) -> Option<SourceFileView<'_>> {
+        (file_id == self.file_id).then_some(self.view)
+    }
+}
+
+/// Renders a single [`Diagnostic`] into a formatted TTY string.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "fmt::Write implementation for String is infallible"
+)]
+pub fn render_diagnostic(
+    diagnostic: &Diagnostic,
+    sources: &dyn SourceLookup,
+    options: RenderOptions,
+) -> String {
+    let mut out = String::new();
+    write_diagnostic(&mut out, diagnostic, sources, options)
+        .expect("writing to String cannot fail");
+    out
+}
+
+/// Writes a formatted TTY representation of `diagnostic` into `out`.
+///
+/// # Errors
+///
+/// Returns `fmt::Error` if writing to `out` fails.
+pub fn write_diagnostic(
+    out: &mut impl fmt::Write,
+    diagnostic: &Diagnostic,
+    sources: &dyn SourceLookup,
+    options: RenderOptions,
+) -> fmt::Result {
+    let palette = Palette::for_mode(options.color);
+    let tab_width = options.tab_width.max(1);
+
+    // Header: `error[code]: message`
+    writeln!(
+        out,
+        "{}{}[{}]{}: {}{}{}",
+        palette.severity(diagnostic.severity),
+        diagnostic.severity.as_str(),
+        diagnostic.code,
+        palette.reset,
+        palette.bold,
+        diagnostic.message,
+        palette.reset,
+    )?;
+
+    // Primary snippet
+    let gutter_width = compute_gutter_width(diagnostic, sources);
+    write_span_block(
+        out,
+        diagnostic.primary_span,
+        diagnostic.primary_label.as_deref(),
+        '^',
+        palette.severity(diagnostic.severity),
+        palette,
+        gutter_width,
+        tab_width,
+        sources,
+    )?;
+
+    // Related spans
+    for related in &diagnostic.related {
+        write_span_block(
+            out,
+            related.span,
+            Some(related.message.as_str()),
+            '-',
+            palette.blue,
+            palette,
+            gutter_width,
+            tab_width,
+            sources,
+        )?;
+    }
+
+    // Notes
+    for note in &diagnostic.notes {
+        writeln!(
+            out,
+            "{:>gutter_width$} {}= {}note{}: {note}",
+            "", palette.blue, palette.bold, palette.reset,
+        )?;
+    }
+
+    // Fixes (help lines)
+    for fix in &diagnostic.fixes {
+        writeln!(
+            out,
+            "{:>gutter_width$} {}= {}help{}: {}",
+            "", palette.blue, palette.green_bold, palette.reset, fix.title,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading renderer styling and layout state"
+)]
+fn write_span_block(
+    out: &mut impl fmt::Write,
+    file_span: FileSpan,
+    label: Option<&str>,
+    underline_char: char,
+    underline_color: &'static str,
+    palette: Palette,
+    gutter_width: usize,
+    tab_width: u32,
+    sources: &dyn SourceLookup,
+) -> fmt::Result {
+    let Some(source) = sources.source(file_span.file_id) else {
+        writeln!(
+            out,
+            "{:>gutter_width$}{}-->{} {} (bytes {})",
+            "", palette.blue, palette.reset, file_span.file_id, file_span.range,
+        )?;
+        return Ok(());
+    };
+
+    let Some((start_line, end_line, clamped_start, clamped_end)) =
+        resolve_span_lines(source, file_span.range)
+    else {
+        writeln!(
+            out,
+            "{:>gutter_width$}{}-->{} {} (invalid range {})",
+            "", palette.blue, palette.reset, source.path, file_span.range,
+        )?;
+        return Ok(());
+    };
+
+    let start_line_range = source
+        .line_index
+        .line_range(start_line)
+        .expect("resolved start_line must exist in line_index");
+    let start_prefix = source
+        .text
+        .get(start_line_range.start().as_usize()..clamped_start.as_usize())
+        .unwrap_or("");
+    let one_based_char_col = start_prefix.chars().count() + 1;
+
+    writeln!(
+        out,
+        "{:>gutter_width$}{}-->{} {}:{}:{}",
+        "",
+        palette.blue,
+        palette.reset,
+        source.path,
+        start_line + 1,
+        one_based_char_col,
+    )?;
+    writeln!(
+        out,
+        "{:>gutter_width$} {}|{}",
+        "", palette.blue, palette.reset,
+    )?;
+
+    if start_line == end_line {
+        write_single_line_span(
+            out,
+            source,
+            start_line,
+            clamped_start,
+            clamped_end,
+            label,
+            underline_char,
+            underline_color,
+            palette,
+            gutter_width,
+            tab_width,
+        )?;
+    } else {
+        write_multi_line_span(
+            out,
+            source,
+            start_line,
+            end_line,
+            clamped_start,
+            clamped_end,
+            label,
+            underline_char,
+            underline_color,
+            palette,
+            gutter_width,
+            tab_width,
+        )?;
+    }
+
+    writeln!(
+        out,
+        "{:>gutter_width$} {}|{}",
+        "", palette.blue, palette.reset,
+    )?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-line snippet renderer"
+)]
+fn write_single_line_span(
+    out: &mut impl fmt::Write,
+    source: SourceFileView<'_>,
+    line: u32,
+    start: Utf8Offset,
+    end: Utf8Offset,
+    label: Option<&str>,
+    underline_char: char,
+    underline_color: &'static str,
+    palette: Palette,
+    gutter_width: usize,
+    tab_width: u32,
+) -> fmt::Result {
+    let line_range = source
+        .line_index
+        .line_range(line)
+        .expect("line must exist in line_index");
+    let line_text = line_range.slice(source.text).unwrap_or("");
+    let expanded_line = expand_tabs(line_text, tab_width);
+
+    writeln!(
+        out,
+        "{}{:>gutter_width$} |{} {expanded_line}",
+        palette.blue,
+        line + 1,
+        palette.reset,
+    )?;
+
+    let rel_start = start
+        .as_usize()
+        .saturating_sub(line_range.start().as_usize())
+        .min(line_text.len());
+    let rel_end = end
+        .as_usize()
+        .saturating_sub(line_range.start().as_usize())
+        .min(line_text.len());
+
+    let start_col = display_width_prefix(line_text, rel_start, tab_width);
+    let end_col = display_width_prefix(line_text, rel_end, tab_width);
+    let caret_len = end_col.saturating_sub(start_col).max(1);
+
+    write!(
+        out,
+        "{:>gutter_width$} {}|{} {:start_col$}{underline_color}",
+        "", palette.blue, palette.reset, "",
+    )?;
+    for _ in 0..caret_len {
+        out.write_char(underline_char)?;
+    }
+    if let Some(label_text) = label {
+        write!(out, " {label_text}")?;
+    }
+    writeln!(out, "{}", palette.reset)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal multi-line snippet renderer"
+)]
+fn write_multi_line_span(
+    out: &mut impl fmt::Write,
+    source: SourceFileView<'_>,
+    start_line: u32,
+    end_line: u32,
+    start: Utf8Offset,
+    end: Utf8Offset,
+    label: Option<&str>,
+    underline_char: char,
+    underline_color: &'static str,
+    palette: Palette,
+    gutter_width: usize,
+    tab_width: u32,
+) -> fmt::Result {
+    let total_lines = end_line - start_line + 1;
+    let elide_middle = total_lines > MAX_MULTILINE_SPAN_LINES;
+
+    for line in start_line..=end_line {
+        if elide_middle && line > start_line + 1 && line < end_line - 1 {
+            if line == start_line + 2 {
+                writeln!(
+                    out,
+                    "{}{:>gutter_width$} |{} ...",
+                    palette.blue, "...", palette.reset,
+                )?;
+            }
+            continue;
+        }
+
+        let line_range = source
+            .line_index
+            .line_range(line)
+            .expect("line must exist in line_index");
+        let line_text = line_range.slice(source.text).unwrap_or("");
+        let expanded_line = expand_tabs(line_text, tab_width);
+
+        writeln!(
+            out,
+            "{}{:>gutter_width$} |{} {expanded_line}",
+            palette.blue,
+            line + 1,
+            palette.reset,
+        )?;
+
+        let (start_col, end_col) = if line == start_line {
+            let rel_start = start
+                .as_usize()
+                .saturating_sub(line_range.start().as_usize())
+                .min(line_text.len());
+            let sc = display_width_prefix(line_text, rel_start, tab_width);
+            let ec = display_width_prefix(line_text, line_text.len(), tab_width);
+            (sc, ec)
+        } else if line == end_line {
+            let rel_end = end
+                .as_usize()
+                .saturating_sub(line_range.start().as_usize())
+                .min(line_text.len());
+            let ec = display_width_prefix(line_text, rel_end, tab_width);
+            (0, ec)
+        } else {
+            let ec = display_width_prefix(line_text, line_text.len(), tab_width);
+            (0, ec)
+        };
+
+        let caret_len = end_col.saturating_sub(start_col).max(1);
+        write!(
+            out,
+            "{:>gutter_width$} {}|{} {:start_col$}{underline_color}",
+            "", palette.blue, palette.reset, "",
+        )?;
+        for _ in 0..caret_len {
+            out.write_char(underline_char)?;
+        }
+        if line == end_line
+            && let Some(label_text) = label
+        {
+            write!(out, " {label_text}")?;
+        }
+        writeln!(out, "{}", palette.reset)?;
+    }
+
+    Ok(())
+}
+
+fn resolve_span_lines(
+    source: SourceFileView<'_>,
+    range: Utf8Range,
+) -> Option<(u32, u32, Utf8Offset, Utf8Offset)> {
+    let start = range.start();
+    let end = range.end();
+    let start_lc = source.line_index.line_col(start)?;
+    let end_lc = source.line_index.line_col(end)?;
+
+    // If a non-empty multi-line span ends exactly at column 0 of a later line
+    // (i.e. right after the previous line's newline), clamp its visual end to
+    // the end of the previous line.
+    if end > start && end_lc.line > start_lc.line && end_lc.col == 0 {
+        let prev_line = end_lc.line - 1;
+        let prev_range = source.line_index.line_range(prev_line)?;
+        return Some((start_lc.line, prev_line, start, prev_range.end()));
+    }
+
+    Some((start_lc.line, end_lc.line, start, end))
+}
+
+fn compute_gutter_width(diagnostic: &Diagnostic, sources: &dyn SourceLookup) -> usize {
+    let mut max_line: u32 = 1;
+    let spans = std::iter::once(diagnostic.primary_span)
+        .chain(diagnostic.related.iter().map(|rel| rel.span));
+
+    for file_span in spans {
+        if let Some(source) = sources.source(file_span.file_id)
+            && let Some((_start_line, end_line, _, _)) = resolve_span_lines(source, file_span.range)
+        {
+            max_line = max_line.max(end_line + 1);
+        }
+    }
+
+    decimal_digits(max_line)
+}
+
+fn decimal_digits(mut n: u32) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn expand_tabs(line: &str, tab_width: u32) -> String {
+    if !line.contains('\t') {
+        return line.to_owned();
+    }
+    let effective_tab = tab_width.max(1) as usize;
+    let mut out = String::with_capacity(line.len());
+    let mut col: usize = 0;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let spaces = effective_tab - (col % effective_tab);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push(ch);
+            col += ch.width().unwrap_or(0);
+        }
+    }
+    out
+}
+
+fn display_width_prefix(line: &str, byte_offset: usize, tab_width: u32) -> usize {
+    let prefix = line.get(..byte_offset).unwrap_or(line);
+    let effective_tab = tab_width.max(1) as usize;
+    let mut col: usize = 0;
+    for ch in prefix.chars() {
+        if ch == '\t' {
+            col += effective_tab - (col % effective_tab);
+        } else {
+            col += ch.width().unwrap_or(0);
+        }
+    }
+    col
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Palette {
+    reset: &'static str,
+    bold: &'static str,
+    red_bold: &'static str,
+    yellow_bold: &'static str,
+    cyan_bold: &'static str,
+    green_bold: &'static str,
+    blue: &'static str,
+}
+
+impl Palette {
+    const PLAIN: Self = Self {
+        reset: "",
+        bold: "",
+        red_bold: "",
+        yellow_bold: "",
+        cyan_bold: "",
+        green_bold: "",
+        blue: "",
+    };
+
+    const ANSI: Self = Self {
+        reset: "\x1b[0m",
+        bold: "\x1b[1m",
+        red_bold: "\x1b[1;31m",
+        yellow_bold: "\x1b[1;33m",
+        cyan_bold: "\x1b[1;36m",
+        green_bold: "\x1b[1;32m",
+        blue: "\x1b[1;34m",
+    };
+
+    const fn for_mode(mode: ColorMode) -> Self {
+        match mode {
+            ColorMode::Never => Self::PLAIN,
+            ColorMode::Ansi => Self::ANSI,
+        }
+    }
+
+    const fn severity(self, severity: Severity) -> &'static str {
+        match severity {
+            Severity::Error => self.red_bold,
+            Severity::Warning => self.yellow_bold,
+            Severity::Info => self.cyan_bold,
+            Severity::Hint => self.green_bold,
+        }
+    }
+}

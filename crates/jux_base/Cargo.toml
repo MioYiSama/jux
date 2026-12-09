@@ -1,0 +1,22 @@
+[package]
+name = "jux_base"
+description = "Core primitive types and contract invariants for the jux Java toolchain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+blake3.workspace = true
+memchr.workspace = true
+serde = { workspace = true, optional = true }
+sha2.workspace = true
+thiserror.workspace = true
+unicode-width.workspace = true

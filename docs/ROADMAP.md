@@ -62,11 +62,11 @@ flowchart LR
 - `jux_base`、`jux_diagnostics`、`jux_spikes`（显式 Workspace 成员 Crate，确保 `cargo test --workspace` 自动发现并由 CI 指定运行）、`jux_lexer`、`jux_syntax`
 
 #### 严格执行顺序与任务拆解
-- [ ] **0.1 Workspace 骨架与核心契约原语（最小启动）**
-  - 配置根 `Cargo.toml`（Rust Edition 2024、`[workspace.dependencies]`、`[workspace.lints]`、CI `fmt` + `clippy -D warnings` + `test`）。
-  - 在 `jux_base` 中落地：`Utf8Offset` / `Utf8Range`、`Utf16Offset`、`LineIndex`（含代理对双向转换）、`Idx<T>`、`SpecChannel`、`ReleaseTarget`、`PlatformApiMode`、`Digest`。
+- [x] **0.1 Workspace 骨架与核心契约原语（最小启动）**
+  - 配置根 `Cargo.toml`（Rust Edition 2024、`[workspace.dependencies]`、`[workspace.lints]`、`[profile.dist]`（保留 `panic = "unwind"` 保障 Salsa 取消）、CI `fmt` + `clippy -D warnings` + `test`）。
+  - 在 `jux_base` 中落地：`Utf8Offset` / `Utf8Range`、`Utf16Offset`、`LineIndex`（`memchr` SIMD 换行扫描 + 纯 ASCII 快路径 + 代理对双向转换）、`Idx<T>` / `IdxRange<T>` / `Arena<T>`、`SpecChannel`、`ReleaseTarget`、`PlatformApiMode`、`Digest`。
   - 在 `jux_diagnostics` 中落地 `Diagnostic` / `CodeFix` / `Applicability` 与 TTY 基础渲染（含中文 + 4 字节 Emoji 定位测试）。
-- [ ] **0.2 并行优先运行 Spike A 与 Spike B（不等待完整 Java Parser！）**
+- [x] **0.2 并行优先运行 Spike A 与 Spike B（不等待完整 Java Parser！）**
   - **Spike A（早停、位置分离与快照一致性，仅用能识别两个真实方法声明的最小前端）**：
     - 落地 Salsa `file_decl_shape`（无位置，标准 `derive(Eq)`）与 `file_source_map`（`DeclIdx -> Utf8Range`）分离。
     - **用例 1（早停 + 位置更新）**：在文件 A 方法 1 插入 500 行，断言文件 B `infer_body` 重算 **= 0**，文件 A 方法 2 跳转落在最新行号。
@@ -80,8 +80,8 @@ flowchart LR
     - **用例 4（平台 API 视图三对照，对齐 JEP 247）**：在 JDK 21 上分别以 ① `--release 8`（历史 release，读 `ct.sym`）、② `--release 21`（与当前 JDK 同版本，读当前 `lib/modules` 并约束可观察系统模块，**不得依赖 `ct.sym` 存在 21 签名**）、③ 不指定 bootclasspath 的 `-source 8 -target 8`（读当前 JDK `lib/modules`）编译测例，断言 `jux` 逻辑视图与三次真实 `javac` 结果分别一致。
     - **自检红测**：故意对搜索路径排序、移位/丢弃中间目录插槽，或错误共享 `--release 8`/`-target 8` 视图，断言对应测试必须变红。
 - [ ] **0.3 Java 8–25 LTS 容错词法与语法前端（可与 Spike B 并行推进）**
-  - `jux_lexer`：零拷贝扫描、`\uXXXX` 快慢双路径与偏移映射、上下文关键字、Text Blocks、Markdown Javadoc (`///`)、未闭合字面量容错恢复。
-  - `jux_syntax`：手写递归下降 + Pratt 表达式解析 + 有界记忆化泛型/Lambda 前瞻；Rowan 风格 Full-Fidelity Red-Green CST（Leading/Trailing Trivia 精确附着）；Chameleon `LAZY_BLOCK`；强类型 AST 视图；JEP 512 紧凑源文件与 JEP 513 灵活构造器序言。
+  - `jux_lexer`：手写 `[u8; 256]` 首字节查表 + `memchr` SIMD 零拷贝扫描（不上 `logos`）、`\uXXXX` 快慢双路径与偏移映射、上下文关键字、Text Blocks、Markdown Javadoc (`///`)、未闭合字面量容错恢复。
+  - `jux_syntax`：手写递归下降 + Pratt 表达式解析 + 有界记忆化泛型/Lambda 前瞻；Rowan 风格 Full-Fidelity Red-Green CST（评估 `rowan` vs 自研 `triomphe::ThinArc` + 有界 `NodeCache`，严禁长驻进程全局无界驻留字符串；Leading/Trailing Trivia 精确附着）；Chameleon `LAZY_BLOCK`；强类型 AST 视图；JEP 512 紧凑源文件与 JEP 513 灵活构造器序言。
   - 建立 `cargo fuzz` 目标与 `proptest` 可逆测试。
 
 #### 显式 Non-Goals（M0 严禁涉足）
@@ -107,7 +107,7 @@ flowchart LR
 
 #### 任务拆解
 - [ ] **1A.1 Wadler–Lindig Doc IR 与注释零丢失引擎**
-  - 实现 Doc IR 原语（`Group`, `Indent`, `SoftLine`, `HardLine`, `Fill`, `BestFitting`）与线性布局引擎。
+  - 实现 Doc IR 原语（`Group`, `Indent`, `SoftLine`, `HardLine`, `Fill`, `BestFitting`）与线性布局引擎，采用每线程 `bumpalo::Bump` Arena 分配临时 Doc 节点并按文件 `reset()` 复用。
   - 实现 `CommentsTracker`（Leading/Trailing/Dangling 注释、`// @formatter:off` 保护区、Markdown Javadoc），Debug/Test 断言零注释丢失。
 - [ ] **1A.2 Java 8–25 全语法排版、Text Block 语义保真与容错保持**
   - 覆盖全量声明、泛型、注解、流式调用链、Lambda、Switch 模式匹配、Text Blocks、Record 与模块声明。
@@ -115,7 +115,7 @@ flowchart LR
   - 遇到 `ERROR` 节点原样保留错误子树字节；仅做纯语法 **Import 分组排序**与**修饰符顺序规范化**（绝不默认删除疑似未使用导入）。
 - [ ] **1A.3 风格预设、CLI UX 与并发执行**
   - 内置 `google` / `palantir` / `standard` 预设，支持 `jux.toml [fmt]` 与 `.editorconfig` 基础读取。
-  - 支持 `jux fmt`、`jux fmt --check`、`jux fmt --diff`、`--stdin-filename`，Rayon 多核并发。
+  - 支持 `jux fmt`、`jux fmt --check`、`jux fmt --diff`、`--stdin-filename`，基于 `ignore::WalkParallel`（自动尊重 `.gitignore`/`.juxignore`）并发遍历执行；在 `jux_cli` 二进制启用平台默认全局分配器（Unix `tikv-jemallocator` / Windows `mimalloc`），严守零 Tokio 初始化。
 
 #### 显式 Non-Goals
 - ❌ 严禁默认删除未使用导入（留待 M3A 带语义证明的 `jux check --fix`）
@@ -143,7 +143,8 @@ flowchart LR
   - `jux_diagnostics` 补齐 JSON、SARIF 2.1.0、Checkstyle XML 输出；`jux migrate --from checkstyle`。
 - [ ] **1B.2 JDK 管理器与 Hardlink Proxy（`jux jdk`）**
   - 稀疏静态 JDK 索引（Temurin / Corretto / Zulu / GraalVM / OpenJDK LTS 及隔离 EA 通道，支持企业镜像覆写）。
-  - 流式下载 + SHA-256 实时校验 + 临时目录解压 + 原子 `rename` 发布 + 跨进程文件锁单飞协调（自动归一化 macOS `Contents/Home`）。
+  - **中国大陆自动检测与镜像加速**：自动检测用户是否位于中国大陆（遵循显式配置 `JUX_JDK_MIRROR` / `config.toml` 优先，其次结合本地环境与轻量网络探测）；命中时优先通过 `https://mirrors.cernet.edu.cn/list/openjdk` 下载对应 OpenJDK/Temurin 发行包，镜像缺失（如冷门发行商/EA 版本）或异常时自动回退上游官方源，全程强制执行一致的 SHA-256 校验。
+  - 流式下载（`reqwest` + `rustls`，仅网络命令惰性初始化 Tokio）+ SHA-256 实时校验 + `flate2(zlib-rs)`/`tar` 临时目录解压 + 原子 `rename` 发布 + 跨进程文件锁单飞协调（`fs4` 或 MSRV 1.89+ `std::fs::File::lock`，自动归一化 macOS `Contents/Home`）。
   - `jux_cli` 入口最前端实现 `argv[0]` Hardlink Proxy 路由（`+spec` → `JUX_JDK` → `jux.toml`/`.java-version`/`.sdkmanrc` → 全局默认；Unix `execve` 零开销替换）。
 
 #### 显式 Non-Goals
@@ -152,7 +153,7 @@ flowchart LR
 
 #### Go/No-Go 验收门禁
 1. 非 ASCII（中文 + 4 字节 Emoji）黄金测例下，TTY 下划线、SARIF 范围与 `--fix` 替换 100% 精准对齐。
-2. **并发安装可观测语义**：多进程同时触发同一 JDK 安装时，**最终只发布一份完整目录，所有等待者获得同一有效路径；中途强杀或校验失败不留下任何可被误认为成功的半成品目录**。
+2. **并发安装与镜像路由可观测语义**：多进程同时触发同一 JDK 安装时，**最终只发布一份完整目录，所有等待者获得同一有效路径；中途强杀或校验失败不留下任何可被误认为成功的半成品目录**；在 Mock 区域检测下验证中国大陆自动路由至 `https://mirrors.cernet.edu.cn/list/openjdk`、镜像缺失时回退上游、显式配置可覆写，且 SHA-256 不匹配一律拒绝。
 3. macOS / Linux / Windows 三平台单二进制发布，Proxy 额外转发开销 `< 5 ms`。
 
 ---
@@ -167,9 +168,9 @@ flowchart LR
 #### 任务拆解
 - [ ] **2A.1 零拷贝二进制字节码与 ABI 引擎（`jux_classfile`）**
   - 安全封装只读 `mmap`（仅用于不可变 CAS JAR 与 JDK 文件；本地输出目录 `.class` 一律 `fs::read`）。
-  - `lib/modules`（`jimage`）目录表索引与按需单类解压。
+  - `lib/modules`（`jimage`）只读 `mmap` 目录表索引与按需单类读取/解压（兼容 `jlink --compress` 压缩资源）。
   - **`lib/ct.sym`（JEP 247）与运行时映像路由**：按目标与宿主机 JDK 精确区分三种平台 API 视图——受支持历史 `--release N`（`N < jdk.major`）读 `ct.sym`；同版本 `--release N`（`N == jdk.major`）读当前 `lib/modules` 并约束可观察系统模块；无 bootclasspath 的 `-source/-target` 读当前 JDK 映像（`lib/modules`）。同时明确承诺边界：**支持以 Java 8–25 LTS 作为编译目标（`--release 8..25`），但运行 `jux-javacd` 与构建宿主机最低要求 JDK 17+**（原生 JDK 8 `rt.jar` 仅在 Proxy 运行旧程序时透传，不为在 JDK 8 上启动构建提前造兼容层）。
-  - **JAR / Multi-Release JAR（JEP 238）** Central Directory 索引与 `(ArchiveId, ReleaseTarget, Fqn)` 视图选择。
+  - **无锁并发 JAR / Multi-Release JAR（JEP 238）读取器**：绕开 `zip::ZipArchive` 的 `&mut self` 串行锁瓶颈，对只读 `mmap` 的 CAS JAR 与 `ct.sym` 自研只读 **ZIP / ZIP64 Central Directory** 索引与 `(ArchiveId, ReleaseTarget, Fqn)` 视图选择，按需条目由各线程用 **`flate2`（`zlib-rs` 纯 Rust SIMD）无锁并行解压**；只读物理档案句柄通过 `arc-swap`/`papaya` 无锁缓存共享（`zip` 仅用于写入打包）。
   - Java 8–25 LTS 完整 `.class` 解码（Lazy Constant Pool、`Signature`、可见/不可见注解与类型注解、`Record`、`PermittedSubclasses`、`NestHost/Members`、`Module`、`MethodParameters`、`ConstantValue`）；未知高版本或实验标志位返回可解释的 `UnsupportedClassVersion`。
   - 确定性 `PublicAbiFingerprint`（BLAKE3，含 `ConstantValue` 与 `SpecChannel` 命名空间）。
   - 分别建立三个独立基准：`jimage` 目录索引、单 `.class` 按需解码、全量签名解码。
@@ -203,12 +204,12 @@ flowchart LR
   - JEP 512 紧凑源文件 `/// jux` 内联依赖头（`jux run Script.java`）。
   - 基于完整传递依赖求解器落地通用 **`jux x <coord>`（`juxx`）**，支持 thin JAR 及其完整传递依赖的隔离执行。
 - [ ] **2B.2 并发仓库协议、双模式求解器与自动模块名保真**
-  - `jux_maven`：完整 Effective POM（`<parent>`、BOM `import`、属性插值、`<relocation>`、`<exclusions>`、OS/Arch Profile）、Gradle `.module`（仅 `PubGrub` 模式读取）、HTTP/2 并发连接池、凭证与 `~/.m2/settings.xml` 只读回退。
+  - `jux_maven`：完整 Effective POM（`<parent>`、BOM `import`、属性插值、`<relocation>`、`<exclusions>`、OS/Arch Profile）、Gradle `.module`（仅 `PubGrub` 模式读取）、`reqwest(rustls)` HTTP/2 并发连接池、归一化元数据 `rkyv`（`bytecheck` 校验）本地缓存、凭证与 `~/.m2/settings.xml` 只读回退。
   - `jux_resolver`：`ResolutionProfile::PubGrub` 与 **`ResolutionProfile::MavenCompat`**（全链路兼容：纯 POM 忽略 `.module` + Maven scope/排除 + BFS 最近优先声明序）。
-  - `jux_cache`：全局 CAS 零拷贝 `@argfile` + `--module-path` 无显式模块名 JAR 的零拷贝硬链接/符号链接 `logical_filename` 映射（放进 CAS 前后自动模块名 100% 不变）。
+  - `jux_cache`：全局 CAS 零拷贝 `@argfile` + `--module-path` 无显式模块名 JAR 的零拷贝硬链接/符号链接/`reflink-copy` CoW `logical_filename` 映射（放进 CAS 前后自动模块名 100% 不变）。
 - [ ] **2B.3 `jux-javacd` 常驻编译服务、产物清理与保守缓存构建**
-  - `runtime/javacd/` + `jux_javacd`：按 JDK 隔离的守护进程、`ForwardingJavaFileManager` 元数据缓存、**`javax.tools.Diagnostic` UTF-16 → UTF-8 显式边界转换**、空闲退出与直连 `javac` 回退。
-  - `jux_build`：Workspace DAG 并发调度、严格保序 `ActionKey`、Public ABI Compile Avoidance（含 `ConstantValue`）、四级保守 `CachePolicy`（未知 APT 默认不缓存且严禁上传共享缓存）、**精确陈旧产物清理（Stale Output Pruning）**。
+  - `runtime/javacd/` + `jux_javacd`：按 JDK 隔离的守护进程、手写大端长度前缀二进制帧 IPC（零 Java 外部依赖）、`ForwardingJavaFileManager` 元数据缓存、**`javax.tools.Diagnostic` UTF-16 → UTF-8 显式边界转换**、空闲退出与直连 `javac` 回退。
+  - `jux_build`：Workspace DAG 并发调度、Stat-First（`mtime + size`）+ BLAKE3 增量扫描（显式包含受管生成源码根而不被 `.gitignore` 误过滤）、严格保序 `ActionKey`、Public ABI Compile Avoidance（含 `ConstantValue`）、四级保守 `CachePolicy`（未知 APT 默认不缓存且严禁上传共享缓存）、**精确陈旧产物清理（Stale Output Pruning）**。
   - `jux test`：内嵌 JUnit Platform 启动器并发跑测（默认真实执行不假绿，仅显式标记纯单元测试 + `--cache` 允许复用），输出结构化测试发现与执行清单。
   - `jux task` 与 `jux migrate --from maven`。
 
@@ -235,7 +236,7 @@ flowchart LR
 #### 任务拆解
 - [ ] **3A.1 持久化 `DeclShape` 索引与 Salsa 数据库**
   - `jux_vfs`：统一磁盘文件与内存覆盖层。
-  - `jux_stub`：紧凑二进制 `DeclShape`（无位置信息，按 `spec_channel` 隔离缓存）+ 无锁 `StubIndex`（`ShortNameIndex`/`FqnIndex`/`SuperTypeIndex`/`AnnotationIndex`）。
+  - `jux_stub`：紧凑二进制 `DeclShape`（无位置信息，基于 `rkyv` + `bytecheck` 校验持久化与自愈重建，按 `spec_channel` 隔离缓存，合并包 `mmap` / `< 64 KB` 零散文件 `fs::read`）+ 无锁 `StubIndex`（`ShortNameIndex`/`FqnIndex`/`SuperTypeIndex`/`AnnotationIndex`）。
   - `jux_db`：接入 `CompilationViewInput`（含 `PlatformApiMode` 与 `ModelCompleteness`）、`PhysicalArchiveInput`，完整落地 `file_decl_shape` / `file_source_map` 分离、快照一致性与抢占式取消。
 - [ ] **3A.2 统一符号层与 JLS 8–25 LTS 类型引擎**
   - `jux_hir`：源码与字节码统一符号模型（安全 `u32` `Idx<T>` 句柄）、方法体 HIR 降级与 `SourceMap`。
@@ -264,7 +265,7 @@ flowchart LR
 
 #### 任务拆解
 - [ ] **3B.1 无锁并发主循环、分级就绪与全局改写安全闸门（`v0.6.0`）**
-  - `jux_lsp`：单线程 `MainLoop` 唯一写者 + 只读 `AnalysisSnapshot` Worker Pool + 双优先级队列 + 抢占式取消 + 边界 UTF-16/UTF-8 坐标转换。
+  - `jux_lsp`：基于 `lsp-server` + `lsp-types`（纯 `crossbeam-channel`、零 Tokio 侵入）构建单线程 `MainLoop` 唯一写者 + 只读 `AnalysisSnapshot` Worker Pool + 双优先级队列 + 抢占式取消 + 边界 UTF-16/UTF-8 坐标转换；Unix 下调优 `tikv-jemallocator` 的 `dirty_decay_ms` 稳守 `< 200 MB` RSS 红线。
   - 三级渐进就绪（语法即刻 → 局部语义按需 → 全局反向索引后台预热）。
   - **全局改写（`Rename` / 跨文件重构）强制三重前置校验与未打开文件 TOCTOU 防护**：
     1. **相关项目模型完整（`ModelCompleteness::Complete`）**；
@@ -294,7 +295,7 @@ flowchart LR
 **阶段目标**：聚焦稳定性、实测性能调优与协议冻结，按时交付可信的 `v1.0.0`；**不将外部不可控特性绑进 `v1.0.0` 阻塞路径**。
 
 #### `v1.0.0` 核心收口项
-- [ ] **Profile 驱动的性能调优**：基于真实百万行仓库（Spring / Kafka / Elasticsearch）的工作量计数器与火焰图数据，针对真实瓶颈做定点优化（仅当 Profile 证明必要时才评估额外树表示或底层内存压缩）。
+- [ ] **Profile 驱动的性能调优**：基于真实百万行仓库（Spring / Kafka / Elasticsearch）的工作量计数器、`divan` 分配计数与火焰图数据，针对真实瓶颈做定点优化（仅当实测 Profile 证明必要时，才按需评估 `snmalloc-rs` 对照、`libdeflater`、`sonic-rs`、PGO/BOLT、额外批处理树表示或底层内存压缩）。
 - [ ] **协议 v1 正式冻结**：经过 M2A–M3B 期间与 Maven/Gradle/Bazel 外部导出器的往返实战检验后，正式冻结 `jux.toml` v1、`jux.lock` v1 与 `jux-project.json` v1 长期兼容承诺。
 - [ ] **长时稳定性与文档站**：7×24 连续编辑压力与内存泄漏检测、全平台安装器与完整用户/迁移文档站。
 

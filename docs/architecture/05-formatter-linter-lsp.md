@@ -32,9 +32,9 @@ flowchart LR
 3. **纯排版边界与渐进迁移（绝不因缺 Classpath 改坏代码）**：
    - `jux fmt` 严格限定为**纯语法排版**：支持 `google` / `palantir` / `standard` 预设与 Import 分组排序，但**绝不默认删除“未使用导入”**（在缺乏完整 Classpath 与语义模型时，无法安全证明某 Import 未被 Javadoc `{@link}`、静态导入或通配符遮蔽所依赖；移除未使用导入归口于带语义证明的 `jux check --fix`）；
    - **务实兼容原则**（借鉴 `oxfmt`）：高度兼容主流风格且可通过 `jux migrate` 读取 `.editorconfig` / Checkstyle / Spotless 配置，但不盲目复刻 `google-java-format` 依赖旧版 `javac` 导致的历史排版怪癖。
-4. **数学幂等性与并发吞吐**：
-   - 通过属性测试强制保障 `fmt(fmt(src)) == fmt(src)`；
-   - CLI 批处理（`jux fmt`）使用 Rayon Work-Stealing 按文件并行，仅在字节内容发生变化时才执行写盘（并可配合文件 mtime + BLAKE3 缓存跳过未修改文件）。
+- **单文件 Arena 分配（`bumpalo`）**：格式化单个文件时会生成数万个临时 `DocIR` 节点，采用每线程 `bumpalo::Bump` 指针碰撞分配（`DocIR` 节点仅含 `Copy` 数据与借用切片，无 `Drop` 开销），单文件排版结束直接 `reset()` 复用内存块，彻底消除海量小 `Box`/`Vec` 释放。
+- **并发仓库遍历（`ignore::WalkParallel`）**：CLI 批处理（`jux fmt` / `jux lint`）采用 `ignore`（`ripgrep` 同款）原生多线程遍历 `.java` 并自动尊重 `.gitignore` / `.juxignore`，仅在字节内容发生变化时才执行写盘（并可配合文件 `mtime + size` + BLAKE3 缓存跳过未修改文件）。
+- **数学幂等性**：通过属性测试强制保障 `fmt(fmt(src)) == fmt(src)`。
 
 ---
 
@@ -93,7 +93,7 @@ pub struct CodeFix {
 
 ### 3.1 无锁并发主循环架构
 
-借鉴 `rust-analyzer` 与 Roslyn 不可变快照模型，`jux_lsp` 将状态修改与耗时计算严格拆分为两个执行域：
+借鉴 `rust-analyzer` 与 Roslyn 不可变快照模型，`jux_lsp` 基于 **`lsp-server` + `lsp-types`（纯 `crossbeam-channel`、零 Tokio 侵入）** 与 `serde_json` 构建协议层，并将状态修改与耗时计算严格拆分为两个执行域（Unix 下配合 `tikv-jemallocator` 的 `dirty_decay_ms` 主动将空闲内存归还 OS，稳守 `< 200 MB` RSS 红线；仅当 M4 真实火焰图证明 JSON 序列化成为瓶颈时再按需评估 `RawValue` 或 SIMD JSON 优化）：
 
 ```mermaid
 flowchart TD

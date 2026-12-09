@@ -10,9 +10,9 @@
 
 ### 1.1 设计原则
 
-- **零拷贝流式扫描**：直接操作 `&str`（UTF-8 字节切片），不分配 `String`，仅产出紧凑的 `(SyntaxKind, TextSize)` 长度流。
+- **手写零拷贝流式扫描（`[u8; 256]` 查表 + `memchr`）**：直接操作 `&str`（UTF-8 字节切片），不分配 `String`，仅产出紧凑的 `(SyntaxKind, Utf8Len)` 长度流。优先采用手写状态机 + 首字节查表 + `memchr` SIMD 扫长串/注释（不盲目引入 `logos`），兼顾与生成式词法器同级的吞吐与 `\uXXXX`/Text Blocks/容错截断的精细控制。
 - **全量覆盖 Java 8–29 + Valhalla 词法特性**：
-  - Unicode 转义预处理（`\uXXXX`）：在快路径（无 `\u` 出现，占真实源码 99.9%+）下零开销直接切片；检测到 `\u` 时按 JLS §3.3 规范平滑切换至解码光标，同时保留原始字节偏移映射表，确保报错位置与 Formatter 偏移 100% 精准。
+  - Unicode 转义预处理（`\uXXXX`）：用 `memchr` 做快路径探测（无 `\u` 出现，占真实源码 99.9%+）下零开销直接切片；检测到 `\u` 时按 JLS §3.3 规范平滑切换至解码光标，同时保留原始字节偏移映射表，确保报错位置与 Formatter 偏移 100% 精准。
   - **上下文关键字（Contextual Keywords）**：Java 从 9 到 29 新增大量上下文关键字（`var`, `yield`, `record`, `sealed`, `non-sealed`, `permits`, `when`, `module`, `open`, `requires`, `exports`, `opens`, `uses`, `provides`, `to`, `with`, `transitive`, `value`）。Lexer 统一产出 `IDENT`（或在 `non-sealed` 场景下按需识别），由 Parser 根据语法位置升级为对应关键字节点，避免在旧版代码中误伤变量名（如命名为 `value` 或 `record` 的字段）。
   - **现代字面量与注释**：Text Blocks（`"""..."""`）、Markdown 文档注释（`/// ...`，JEP 467）、嵌套传统注释边界恢复、未闭合字符串/字符字面量的容错截断（遇到换行立即优雅恢复，不吞噬后续代码）。
   - **Valhalla 空标记 Token**：精确区分类型后缀 `!` / `?` 与逻辑非 `!` / 三元运算符 `?`（词法层统一产出 `BANG` / `QUESTION`，由语法层按上下文消歧，不破坏现有表达式语法）。
@@ -84,8 +84,9 @@ flowchart TB
 ```
 
 - **Green Tree（共享不可变底座）**：
-  - 仅存储 `SyntaxKind`、字节长度 `TextSize` 与子节点列表；**不含父指针、不含绝对行号/偏移**。
-  - 常见短 Token（关键字、标点、高频标识符与空白）在 `NodeCache` 中驻留去重（Hash-Consing），显著压缩常驻内存。
+  - 仅存储 `SyntaxKind`、字节长度与子节点列表；**不含父指针、不含绝对行号/偏移**。
+  - 底层在 M0.3 评估 `rowan` 与自研 `triomphe::ThinArc` 实现（`triomphe::Arc` 去掉 `Weak` 计数，每个节点省 8 字节且天然对齐 `jux_base::Utf8Offset`）。
+  - **有界 Token 去重（警惕 LSP 内存泄漏）**：常见短 Token（关键字、标点、高频短标识符与常规空白）在有界/局部 `NodeCache` 中驻留去重（Hash-Consing），而大字符串字面量、Text Block 与长注释随 `GreenToken` 生命周期自然释放——**严禁**在长驻 LSP 中使用永不释放的进程级全局字符串 Interner。
 - **Red Tree（强类型 AST 视图外壳）**：
   - 围绕无类型 `SyntaxNode` 生成零成本强类型包装器（如 `ast::ClassDecl`、`ast::MethodDecl`、`ast::CallExpr`），通过 `cast(node) -> Option<Self>` 提供安全访问，供 Formatter、Linter 与 HIR 降级使用。
 - **Trivia 精确附着规则（面向 Formatter 与重构）**：
@@ -132,8 +133,11 @@ flowchart TB
 ### 3.2 分离设计带来的三大架构收益
 
 1. **正确且彻底的 Early Cutoff**：在同一文件第一个方法体内插入 500 行代码后，`DeclShape` 按完整值比较（标准 `Eq`）完全相等，跨文件调用方的 `infer_body` 重算次数 **严格为 0**；同时，用户跳转到第二个方法时查询当前 `DeclSourceMap`，精准落在 +500 行后的新位置。
-2. **极低内存与磁盘持久化缓存**：按 `(file_content_blake3, spec_channel)` 缓存紧凑二进制 `DeclShape` 到 `$JUX_CACHE/stubs/`，冷启动大仓库时快速恢复声明索引。
-3. **全局 `StubIndex` 倒排索引**：基于所有源码 `DeclShape` 与按 `CompilationView` 派生的字节码索引建立无锁倒排映射：
+2. **极低内存与磁盘持久化缓存（`rkyv` + `bytecheck` 校验零拷贝）**：
+   - 按 `(file_content_blake3, spec_channel)` 将紧凑二进制 `DeclShape` 缓存到 `$JUX_CACHE/stubs/`；
+   - 文件头强制写入 `magic + format_version + target_endian_tag + schema_hash + spec_channel + blake3_payload_digest`，读取时强制执行 **`rkyv::access`（`bytecheck`）校验**（严禁 `access_unchecked`），校验失败或版本不匹配时静默删除并重建；
+   - 合并后的大体量只读 Stub Pack 通过原子 `rename` 落盘后以 `memmap2` 零拷贝访问，而单个 `< 64 KB` 零散缓存文件直接 `fs::read` 读入对齐缓冲（避免 `SIGBUS` 与 TLB shootdown 开销）。
+3. **全局 `StubIndex` 倒排索引**：基于所有源码 `DeclShape` 与按 `CompilationView` 派生的字节码索引建立无锁倒排映射（不可变快照切换用 `arc-swap`，物理档案句柄缓存用 `papaya`/`arc-swap`，绝不存放依赖 Revision 的语义可变状态）：
    - `ShortNameIndex`: 简单类名 → 全限定名候选列表（Auto-Import 与 `Go to Class`）
    - `FqnIndex`: 全限定名 → 来源定位（`(FileId, DeclIdx)` 或逻辑 `BytecodeEntry`）
    - `SuperTypeIndex`: 父类/接口短名 → 子类候选集合（Type Hierarchy 与重写方法查找）
@@ -184,11 +188,12 @@ flowchart TD
 #### 核心工程细节
 
 1. **JDK 平台 API 双源路由（`jimage` + `ct.sym`，JEP 247）**：
-   - 当未指定跨版本 `--release`（或 `release == jdk.major`）时，直接读取 `lib/modules`（`jimage` 格式，Magic `0xCAFEDADA`），仅解析目录表即可完成包/类定位，按需解压单个 `.class`；
-   - 当指定 `--release N`（如 JDK 25 上编译 `--release 17` 或 JDK 21 上 `--release 8`）时，自动切换至 `$JDK_HOME/lib/ct.sym`（ZIP 归档，按版本符号编码目录存放历史 JDK 精确公开 API `.sig` 字节码），确保类型检查与补全看到的平台 API 与 `javac --release N` 100% 一致！
-2. **Multi-Release JAR 视图隔离（JEP 238）**：
-   - 打开依赖 JAR 时仅解析末尾 **ZIP Central Directory**，检查 `META-INF/MANIFEST.MF` 是否含 `Multi-Release: true`，同时索引根目录与 `META-INF/versions/<N>/` 条目；
-   - **绝不一次性解压所有 `.class`！** 查询 `(ArchiveId, ReleaseTarget, Fqn)` 时，动态选择 `<= ReleaseTarget` 的最高版本条目按需解压，共享底层物理 `mmap` 缓冲。
+   - 当未指定跨版本 `--release`（或 `release == jdk.major`）时，直接通过只读 `mmap` 读取 `lib/modules`（`jimage` 格式，Magic `0xCAFEDADA`），仅解析目录表即可完成包/类定位，按需读取或通过 `flate2`（`zlib-rs` 纯 Rust SIMD 后端）解压单个 `.class`（同时兼容 `jlink --compress` 产出的压缩 `jimage` 资源）；
+   - 当指定 `--release N`（如 JDK 25 上编译 `--release 17` 或 JDK 21 上 `--release 8`）时，自动切换至 `$JDK_HOME/lib/ct.sym`（ZIP 归档，按版本符号编码目录存放历史 JDK 精确公开 API `.sig` 字节码），采用下述无锁 Central Directory 读取器并发访问，确保类型检查与补全看到的平台 API 与 `javac --release N` 100% 一致！
+2. **无锁并发 JAR / Multi-Release JAR 读取器（JEP 238，绕开 `zip::ZipArchive` `&mut self` 瓶颈）**：
+   - `zip::ZipArchive` 读取需要 `&mut self`（内部 `Seek`），多 Rayon 线程同时从同一大型 JAR（如 `spring-core.jar`、`guava.jar`）解压不同 `.class` 会被迫串行。因此 `jux_classfile` 对只读 `mmap` 的 CAS JAR 与 `ct.sym` **自研只读 ZIP / ZIP64 Central Directory 解析器**，一次建表索引根目录与 `META-INF/versions/<N>/`（检测到 `Multi-Release: true` 时）全部条目偏移；
+   - **绝不一次性解压所有 `.class`！** 查询 `(ArchiveId, ReleaseTarget, Fqn)` 时，动态选择 `<= ReleaseTarget` 的最高版本条目，校验 Local File Header 边界后直接对 `&mmap[data_start..data_end]` 使用 **`flate2`（`zlib-rs` 纯 Rust SIMD 后端）完全无锁并行解压**（`zip` Crate 仅用于打包/写入 JAR）。
+   - 物理档案映射句柄按只读内容摘要缓存于 `arc-swap` / `papaya` 无锁缓存中，全局仅映射一次。
 3. **Mmap 安全封装边界**：
    - 仅对严格不可变的只读文件（CAS 中原子 `rename` 落盘的只读 JAR 与 JDK 安装目录内的 `lib/modules`/`ct.sym`）使用 `mmap`；对可能被并发覆盖的本地编译输出 `.class` 一律采用 `fs::read`，确保 100% 内存安全。
 
