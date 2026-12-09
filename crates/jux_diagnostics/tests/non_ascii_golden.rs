@@ -304,3 +304,119 @@ fn apply_text_edits_supports_unsorted_adjacent_and_rejects_invalid() {
     assert_eq!(unsafe_fix.applicability, Applicability::Unsafe);
     assert_eq!(display.applicability, Applicability::DisplayOnly);
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_text_range_valid_wire_format_roundtrip() {
+    let utf8_cases = [
+        (3_u32, 11_u32),
+        (0_u32, 0_u32),
+        (7_u32, 7_u32),
+        (u32::MAX, u32::MAX),
+    ];
+    for (start, end) in utf8_cases {
+        let range = Utf8Range::new(Utf8Offset::new(start), Utf8Offset::new(end));
+        let value = serde_json::to_value(range).expect("Utf8Range serializes to JSON value");
+        assert_eq!(
+            value,
+            serde_json::json!({ "start": start, "end": end }),
+            "Utf8Range wire format for ({start}, {end})"
+        );
+
+        let encoded = serde_json::to_string(&range).expect("Utf8Range serializes to JSON string");
+        let decoded: Utf8Range =
+            serde_json::from_str(&encoded).expect("Utf8Range round-trips from JSON");
+        assert_eq!(decoded, range);
+
+        let reversed_fields = format!(r#"{{"end":{end},"start":{start}}}"#);
+        let from_reversed: Utf8Range = serde_json::from_str(&reversed_fields)
+            .expect("Utf8Range deserializes regardless of JSON field order");
+        assert_eq!(from_reversed, range);
+    }
+
+    let utf16_cases = [
+        (38_u32, 46_u32),
+        (0_u32, 0_u32),
+        (7_u32, 7_u32),
+        (u32::MAX, u32::MAX),
+    ];
+    for (start, end) in utf16_cases {
+        let range = Utf16Range::new(Utf16Offset::new(start), Utf16Offset::new(end));
+        let value = serde_json::to_value(range).expect("Utf16Range serializes to JSON value");
+        assert_eq!(
+            value,
+            serde_json::json!({ "start": start, "end": end }),
+            "Utf16Range wire format for ({start}, {end})"
+        );
+
+        let encoded = serde_json::to_string(&range).expect("Utf16Range serializes to JSON string");
+        let decoded: Utf16Range =
+            serde_json::from_str(&encoded).expect("Utf16Range round-trips from JSON");
+        assert_eq!(decoded, range);
+
+        let reversed_fields = format!(r#"{{"end":{end},"start":{start}}}"#);
+        let from_reversed: Utf16Range = serde_json::from_str(&reversed_fields)
+            .expect("Utf16Range deserializes regardless of JSON field order");
+        assert_eq!(from_reversed, range);
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_text_range_rejects_reversed_and_malformed_ranges() {
+    let invalid_inputs = [
+        r#"{"start":10,"end":5}"#,
+        r#"{"end":5,"start":10}"#,
+        r#"{"start":1,"end":0}"#,
+        r#"{"start":1}"#,
+        r#"{"end":1}"#,
+        r#"{"start":1,"start":2,"end":3}"#,
+    ];
+
+    for input in invalid_inputs {
+        assert!(
+            serde_json::from_str::<Utf8Range>(input).is_err(),
+            "Utf8Range should reject invalid payload: {input}"
+        );
+        assert!(
+            serde_json::from_str::<Utf16Range>(input).is_err(),
+            "Utf16Range should reject invalid payload: {input}"
+        );
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_text_range_text_edit_rejects_reversed_and_applies_valid_non_ascii() {
+    let reversed_edit_json = r#"{"range":{"start":10,"end":5},"replacement":"goodToken"}"#;
+    assert!(
+        serde_json::from_str::<TextEdit>(reversed_edit_json).is_err(),
+        "TextEdit deserialization must fail before edit application when range is reversed"
+    );
+
+    let source = concat!(
+        "class Demo {\n",
+        "    String msg = \"你好🚀\"; badToken();\n",
+        "}\n",
+    );
+    let token = "badToken";
+    let start = source.find(token).expect("token exists");
+    let end = start + token.len();
+
+    let valid_edit_json = serde_json::json!({
+        "range": { "start": start, "end": end },
+        "replacement": "goodToken",
+    })
+    .to_string();
+    let edit: TextEdit =
+        serde_json::from_str(&valid_edit_json).expect("valid TextEdit deserializes cleanly");
+    let updated = apply_text_edits(source, &[edit]).expect("deserialized edit applies cleanly");
+    assert_eq!(
+        updated,
+        concat!(
+            "class Demo {\n",
+            "    String msg = \"你好🚀\"; goodToken();\n",
+            "}\n",
+        )
+    );
+}

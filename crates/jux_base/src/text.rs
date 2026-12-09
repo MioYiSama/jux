@@ -123,10 +123,29 @@ impl fmt::Display for Utf8Offset {
 
 /// A half-open `[start, end)` range of UTF-8 byte offsets with `start <= end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Utf8Range {
     start: Utf8Offset,
     end: Utf8Offset,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "Utf8Range")]
+struct Utf8RangeWire {
+    start: Utf8Offset,
+    end: Utf8Offset,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Utf8Range {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Utf8RangeWire::deserialize(deserializer)?;
+        Self::try_new(raw.start, raw.end).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Utf8Range {
@@ -367,10 +386,29 @@ impl fmt::Display for Utf16Offset {
 
 /// A half-open `[start, end)` range of UTF-16 code unit offsets with `start <= end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Utf16Range {
     start: Utf16Offset,
     end: Utf16Offset,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "Utf16Range")]
+struct Utf16RangeWire {
+    start: Utf16Offset,
+    end: Utf16Offset,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Utf16Range {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Utf16RangeWire::deserialize(deserializer)?;
+        Self::try_new(raw.start, raw.end).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Utf16Range {
