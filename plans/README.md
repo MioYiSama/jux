@@ -4,15 +4,15 @@
 
 | 计划 | 实施目标 | 优先级 | 工作量 | 发布验收依赖 | 状态 |
 |---|---|---|---|---|---|
-| [001](001-protected-ranges.md) | 保护区跨越声明边界时，保留每个源码片段且只输出一次 | P1 | M | — | TODO |
-| [002](002-prefix-token-boundaries.md) | 相邻一元运算符不得合并成自增或自减 | P1 | S | — | TODO |
-| [003](003-call-chain-order.md) | 链式调用按原顺序输出接收者、方法及实参 | P1 | S | — | TODO |
-| [004](004-text-block-unicode.md) | 含 Unicode 转义候选的 Text Block 按原字节输出 | P1 | S | — | TODO |
-| [005](005-comment-output-boundaries.md) | 保持行注释的词法边界，不让注释吞掉后续代码 | P1 | M | — | TODO |
-| [006](006-field-idempotence.md) | 连续字段的间距不依赖排版前的物理行数 | P2 | S | — | TODO |
-| [007](007-safe-file-replacement.md) | 只写入显式允许的 Java 文件，失败不截断原件 | P1 | M | — | TODO |
-| [008](008-absolute-config-search.md) | 让相对、绝对及虚拟输入路径发现同一份祖先配置 | P2 | S | — | TODO |
-| [009](009-native-corpus-gate.md) | 让三份固定版本语料在格式化之后通过上游原生编译和测试 | P1 | L | 001–008 | TODO |
+| [001](001-protected-ranges.md) | 保护区跨越声明边界时，保留每个源码片段且只输出一次 | P1 | M | — | DONE (`94bec19`, `advisor/001-protected-ranges`) |
+| [002](002-prefix-token-boundaries.md) | 相邻一元运算符不得合并成自增或自减 | P1 | S | — | DONE (`af442cc`, `advisor/002-prefix-token-boundaries`) |
+| [003](003-call-chain-order.md) | 链式调用按原顺序输出接收者、方法及实参 | P1 | S | — | DONE (`4cc8ce1`, `advisor/003-call-chain-order`) |
+| [004](004-text-block-unicode.md) | 含 Unicode 转义候选的 Text Block 按原字节输出 | P1 | S | — | DONE (`4b6f9e3`, `advisor/004-text-block-unicode`) |
+| [005](005-comment-output-boundaries.md) | 保持行注释的词法边界，不让注释吞掉后续代码 | P1 | M | — | DONE (`b924904`, `advisor/005-comment-output-boundaries`) |
+| [006](006-field-idempotence.md) | 连续字段的间距不依赖排版前的物理行数 | P2 | S | — | DONE (`0ffd548`, `advisor/006-field-idempotence`) |
+| [007](007-safe-file-replacement.md) | 只写入显式允许的 Java 文件，失败不截断原件 | P1 | M | — | DONE (`ceedc06`, `advisor/007-safe-file-replacement`) |
+| [008](008-absolute-config-search.md) | 让相对、绝对及虚拟输入路径发现同一份祖先配置 | P2 | S | — | DONE (`740cb53`, `advisor/008-absolute-config-search`) |
+| [009](009-native-corpus-gate.md) | 让三份固定版本语料在格式化之后通过上游原生编译和测试 | P1 | L | 001–008 | IN PROGRESS（Steps 1–2 已并入 `9d695ad`；Step 3 待在 CI Linux runner 实跑三语料原生测试） |
 
 ## 执行顺序与并行边界
 
