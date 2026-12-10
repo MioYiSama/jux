@@ -10,6 +10,7 @@ use jux_fmt::{
     FormatOptions, FormatSession, ImportGroup, IndentStyle, LineEnding, StylePreset, format_source,
     format_source_checked,
 };
+use jux_syntax::{ParseMode, SyntaxElement, SyntaxKind, parse};
 use proptest::prelude::*;
 use tempfile::TempDir;
 
@@ -1178,6 +1179,209 @@ public abstract class GenericShowcase<K extends Comparable<? super K> & java.io.
         "formatted Java 8 showcase had syntax errors: {:?}\n{formatted}",
         reparsed.errors()
     );
+}
+
+fn return_expr_token_kinds(src: &str) -> Vec<SyntaxKind> {
+    let parsed = parse(src, ParseMode::Full);
+    assert!(
+        parsed.errors().is_empty(),
+        "source had unexpected syntax errors: {:?}\n{src}",
+        parsed.errors()
+    );
+    let return_stmt = parsed
+        .syntax()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::ReturnStmt)
+        .unwrap_or_else(|| panic!("expected a ReturnStmt in:\n{src}"));
+    let expr = return_stmt
+        .children()
+        .next()
+        .unwrap_or_else(|| panic!("expected return expression in:\n{src}"));
+    expr.descendants_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .map(|t| t.kind())
+        .collect()
+}
+
+fn return_expr_prefix_op_kinds(src: &str) -> Vec<SyntaxKind> {
+    let parsed = parse(src, ParseMode::Full);
+    assert!(
+        parsed.errors().is_empty(),
+        "source had unexpected syntax errors: {:?}\n{src}",
+        parsed.errors()
+    );
+    let return_stmt = parsed
+        .syntax()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::ReturnStmt)
+        .unwrap_or_else(|| panic!("expected a ReturnStmt in:\n{src}"));
+    let expr = return_stmt
+        .children()
+        .next()
+        .unwrap_or_else(|| panic!("expected return expression in:\n{src}"));
+    expr.descendants()
+        .filter(|n| n.kind() == SyntaxKind::PrefixExpr)
+        .filter_map(|n| n.child_tokens().next().map(|t| t.kind()))
+        .collect()
+}
+
+struct PrefixBoundaryCase {
+    name: &'static str,
+    src: &'static str,
+    expected_ops: &'static [SyntaxKind],
+    expected_tokens: &'static [SyntaxKind],
+    expected_snippet: &'static str,
+}
+
+fn assert_prefix_boundary_cases(cases: &[PrefixBoundaryCase]) {
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    for case in cases {
+        let before_ops = return_expr_prefix_op_kinds(case.src);
+        let before_tokens = return_expr_token_kinds(case.src);
+        assert_eq!(
+            before_ops, case.expected_ops,
+            "[{}] parser unexpectedly split original prefix operators",
+            case.name
+        );
+        assert_eq!(
+            before_tokens, case.expected_tokens,
+            "[{}] parser unexpectedly split original return tokens",
+            case.name
+        );
+
+        let formatted = format_and_verify_idempotent(case.src, &opts);
+        let after_ops = return_expr_prefix_op_kinds(&formatted);
+        let after_tokens = return_expr_token_kinds(&formatted);
+        assert_eq!(
+            after_ops, before_ops,
+            "[{}] formatting altered prefix operator sequence:\n{formatted}",
+            case.name
+        );
+        assert_eq!(
+            after_tokens, before_tokens,
+            "[{}] formatting altered return token sequence:\n{formatted}",
+            case.name
+        );
+        assert!(
+            formatted.contains(case.expected_snippet),
+            "[{}] expected `{}` in:\n{formatted}",
+            case.name,
+            case.expected_snippet
+        );
+    }
+}
+
+#[test]
+fn prefix_token_boundary_preserves_adjacent_unary_operators() {
+    let cases = [
+        PrefixBoundaryCase {
+            name: "double_minus_ident",
+            src: "class T {\n  int m(int x) {\n    return - -x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Minus, SyntaxKind::Minus],
+            expected_tokens: &[SyntaxKind::Minus, SyntaxKind::Minus, SyntaxKind::Ident],
+            expected_snippet: "return - -x;",
+        },
+        PrefixBoundaryCase {
+            name: "double_plus_ident",
+            src: "class T {\n  int m(int x) {\n    return + +x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Plus, SyntaxKind::Plus],
+            expected_tokens: &[SyntaxKind::Plus, SyntaxKind::Plus, SyntaxKind::Ident],
+            expected_snippet: "return + +x;",
+        },
+        PrefixBoundaryCase {
+            name: "double_minus_literal",
+            src: "class T {\n  int m() {\n    return - -1;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Minus, SyntaxKind::Minus],
+            expected_tokens: &[SyntaxKind::Minus, SyntaxKind::Minus, SyntaxKind::IntLiteral],
+            expected_snippet: "return - -1;",
+        },
+        PrefixBoundaryCase {
+            name: "minus_then_decrement",
+            src: "class T {\n  int m(int x) {\n    return - --x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Minus, SyntaxKind::MinusMinus],
+            expected_tokens: &[SyntaxKind::Minus, SyntaxKind::MinusMinus, SyntaxKind::Ident],
+            expected_snippet: "return - --x;",
+        },
+        PrefixBoundaryCase {
+            name: "plus_then_increment",
+            src: "class T {\n  int m(int x) {\n    return + ++x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Plus, SyntaxKind::PlusPlus],
+            expected_tokens: &[SyntaxKind::Plus, SyntaxKind::PlusPlus, SyntaxKind::Ident],
+            expected_snippet: "return + ++x;",
+        },
+        PrefixBoundaryCase {
+            name: "unicode_escaped_double_minus",
+            src: "class T {\n  int m(int x) {\n    return - \\u002dx;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Minus, SyntaxKind::Minus],
+            expected_tokens: &[SyntaxKind::Minus, SyntaxKind::Minus, SyntaxKind::Ident],
+            expected_snippet: "return - \\u002dx;",
+        },
+        PrefixBoundaryCase {
+            name: "unicode_escaped_first_minus",
+            src: "class T {\n  int m(int x) {\n    return \\u002d -x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Minus, SyntaxKind::Minus],
+            expected_tokens: &[SyntaxKind::Minus, SyntaxKind::Minus, SyntaxKind::Ident],
+            expected_snippet: "return \\u002d -x;",
+        },
+        PrefixBoundaryCase {
+            name: "unicode_escaped_plus_increment",
+            src: "class T {\n  int m(int x) {\n    return + \\u002b\\u002bx;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Plus, SyntaxKind::PlusPlus],
+            expected_tokens: &[SyntaxKind::Plus, SyntaxKind::PlusPlus, SyntaxKind::Ident],
+            expected_snippet: "return + \\u002b\\u002bx;",
+        },
+    ];
+
+    assert_prefix_boundary_cases(&cases);
+}
+
+#[test]
+fn prefix_token_boundary_control_cases_stay_compact_and_stable() {
+    let cases = [
+        PrefixBoundaryCase {
+            name: "prefix_decrement",
+            src: "class T {\n  int m(int x) {\n    return --x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::MinusMinus],
+            expected_tokens: &[SyntaxKind::MinusMinus, SyntaxKind::Ident],
+            expected_snippet: "return --x;",
+        },
+        PrefixBoundaryCase {
+            name: "prefix_increment",
+            src: "class T {\n  int m(int x) {\n    return ++x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::PlusPlus],
+            expected_tokens: &[SyntaxKind::PlusPlus, SyntaxKind::Ident],
+            expected_snippet: "return ++x;",
+        },
+        PrefixBoundaryCase {
+            name: "bang_minus",
+            src: "class T {\n  boolean m(int x) {\n    return !-x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Bang, SyntaxKind::Minus],
+            expected_tokens: &[SyntaxKind::Bang, SyntaxKind::Minus, SyntaxKind::Ident],
+            expected_snippet: "return !-x;",
+        },
+        PrefixBoundaryCase {
+            name: "minus_parenthesized_minus",
+            src: "class T {\n  int m(int x) {\n    return -( -x );\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Minus, SyntaxKind::Minus],
+            expected_tokens: &[
+                SyntaxKind::Minus,
+                SyntaxKind::LParen,
+                SyntaxKind::Minus,
+                SyntaxKind::Ident,
+                SyntaxKind::RParen,
+            ],
+            expected_snippet: "return -(-x);",
+        },
+        PrefixBoundaryCase {
+            name: "minus_block_comment_minus",
+            src: "class T {\n  int m(int x) {\n    return - /*keep*/ -x;\n  }\n}\n",
+            expected_ops: &[SyntaxKind::Minus, SyntaxKind::Minus],
+            expected_tokens: &[SyntaxKind::Minus, SyntaxKind::Minus, SyntaxKind::Ident],
+            expected_snippet: "return - /*keep*/ -x;",
+        },
+    ];
+
+    assert_prefix_boundary_cases(&cases);
 }
 
 proptest! {

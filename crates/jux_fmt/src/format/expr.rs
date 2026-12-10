@@ -205,16 +205,61 @@ pub(super) fn format_instanceof_expr<'a>(
     ctx.b.group(ctx.b.concat(parts))
 }
 
-/// Formats `!x`, `-x`, `++x`, `~x`, etc.
+/// Formats `!x`, `-x`, `++x`, `~x`, etc., preserving a separating space when
+/// adjacent tokens would otherwise merge under Java's longest-match lexing.
 pub(super) fn format_prefix_expr<'a>(
     ctx: &mut FormatContext<'a, '_>,
     node: &SyntaxNode,
 ) -> Doc<'a> {
     let mut parts = Vec::new();
-    for elem in node.children_with_tokens() {
+    let mut elems = node.children_with_tokens().peekable();
+    while let Some(elem) = elems.next() {
         parts.push(ctx.element(&elem));
+        if let SyntaxElement::Token(op) = elem
+            && let Some(next_kind) = elems.peek().and_then(first_token_kind)
+            && prefix_needs_space(op.kind(), next_kind)
+        {
+            parts.push(ctx.b.space());
+        }
     }
     ctx.b.concat(parts)
+}
+
+fn first_token_kind(elem: &SyntaxElement) -> Option<SyntaxKind> {
+    match elem {
+        SyntaxElement::Token(tok) => Some(tok.kind()),
+        SyntaxElement::Node(node) => node.first_token().map(|tok| tok.kind()),
+    }
+}
+
+const fn prefix_needs_space(op: SyntaxKind, next: SyntaxKind) -> bool {
+    match op {
+        SyntaxKind::Plus => matches!(
+            next,
+            SyntaxKind::Plus
+                | SyntaxKind::PlusPlus
+                | SyntaxKind::PlusEq
+                | SyntaxKind::Eq
+                | SyntaxKind::EqEq
+        ),
+        SyntaxKind::Minus => matches!(
+            next,
+            SyntaxKind::Minus
+                | SyntaxKind::MinusMinus
+                | SyntaxKind::MinusEq
+                | SyntaxKind::Arrow
+                | SyntaxKind::Eq
+                | SyntaxKind::EqEq
+                | SyntaxKind::Gt
+                | SyntaxKind::GtEq
+                | SyntaxKind::Shr
+                | SyntaxKind::Ushr
+                | SyntaxKind::ShrEq
+                | SyntaxKind::UshrEq
+        ),
+        SyntaxKind::Bang => matches!(next, SyntaxKind::Eq | SyntaxKind::EqEq),
+        _ => false,
+    }
 }
 
 /// Formats `x++`, `x--`.
