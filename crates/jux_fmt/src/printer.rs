@@ -69,6 +69,35 @@ struct Cmd<'a> {
     doc: Doc<'a>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineSuffixKind {
+    /// Self-terminated suffix (e.g. a `/* ... */` block comment) that does not
+    /// swallow subsequent same-line tokens when flushed mid-line.
+    Inline,
+    /// Line-terminating comment (`//` or `///`) that requires a real line break
+    /// before any subsequent same-line content.
+    LineComment,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingLineSuffix<'a> {
+    cmd: Cmd<'a>,
+    kind: LineSuffixKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingLineComment {
+    None,
+    Active,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextAfterFlush {
+    Eof,
+    LineBreak,
+    SameLineContent,
+}
+
 /// Renders a [`Doc`] tree into a UTF-8 [`String`] using the Wadler–Lindig algorithm.
 #[expect(
     clippy::too_many_lines,
@@ -77,7 +106,7 @@ struct Cmd<'a> {
 pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -> String {
     let mut out = String::with_capacity(1024);
     let mut stack: Vec<Cmd<'_>> = Vec::with_capacity(128);
-    let mut line_suffixes: Vec<Cmd<'_>> = Vec::new();
+    let mut line_suffixes: Vec<PendingLineSuffix<'_>> = Vec::new();
     let mut col: usize = 0;
 
     stack.push(Cmd {
@@ -88,7 +117,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
 
     while let Some(cmd) = stack.pop() {
         match cmd.doc {
-            Doc::Empty | Doc::ExpandParent => {}
+            Doc::Empty | Doc::ExpandParent | Doc::Verbatim("") => {}
             Doc::Text(s) => {
                 out.push_str(s);
                 col += display_width(s);
@@ -122,6 +151,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                 content,
                 should_expand,
             } => {
+                let pending_comment = pending_line_comment_state(&line_suffixes);
                 let next_mode = if !should_expand
                     && fits(
                         Cmd {
@@ -131,6 +161,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                         },
                         &stack,
                         options.line_width.saturating_sub(col),
+                        pending_comment,
                     ) {
                     PrintMode::Flat
                 } else {
@@ -152,6 +183,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                         col = cmd.indent.columns(options);
                     } else {
                         // Push this SoftLine back, then flush line suffixes before the break.
+                        trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
                         stack.push(cmd);
                         flush_line_suffixes(&mut stack, &mut line_suffixes);
                     }
@@ -169,6 +201,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                         cmd.indent.write_to(&mut out, options);
                         col = cmd.indent.columns(options);
                     } else {
+                        trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
                         stack.push(cmd);
                         flush_line_suffixes(&mut stack, &mut line_suffixes);
                     }
@@ -181,6 +214,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                     cmd.indent.write_to(&mut out, options);
                     col = cmd.indent.columns(options);
                 } else {
+                    trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
                     stack.push(cmd);
                     flush_line_suffixes(&mut stack, &mut line_suffixes);
                 }
@@ -193,6 +227,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                     cmd.indent.write_to(&mut out, options);
                     col = cmd.indent.columns(options);
                 } else {
+                    trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
                     stack.push(cmd);
                     flush_line_suffixes(&mut stack, &mut line_suffixes);
                 }
@@ -209,11 +244,19 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                 });
             }
             Doc::Fill(parts) => {
-                handle_fill(parts, cmd.indent, options, col, &mut stack);
+                handle_fill(
+                    parts,
+                    cmd.indent,
+                    options,
+                    col,
+                    &mut stack,
+                    pending_line_comment_state(&line_suffixes),
+                );
             }
             Doc::BestFitting(variants) => {
                 if let Some((&last, init)) = variants.split_last() {
                     let remaining = options.line_width.saturating_sub(col);
+                    let pending_comment = pending_line_comment_state(&line_suffixes);
                     let mut chosen = last;
                     for &variant in init {
                         let candidate = Cmd {
@@ -221,7 +264,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                             mode: PrintMode::Flat,
                             doc: variant,
                         };
-                        if fits(candidate, &stack, remaining) {
+                        if fits(candidate, &stack, remaining, pending_comment) {
                             chosen = variant;
                             break;
                         }
@@ -234,30 +277,70 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                 }
             }
             Doc::LineSuffix(content) => {
-                line_suffixes.push(Cmd {
-                    indent: cmd.indent,
-                    mode: cmd.mode,
-                    doc: *content,
+                line_suffixes.push(PendingLineSuffix {
+                    cmd: Cmd {
+                        indent: cmd.indent,
+                        mode: cmd.mode,
+                        doc: *content,
+                    },
+                    kind: LineSuffixKind::Inline,
+                });
+            }
+            Doc::LineCommentSuffix(content) => {
+                line_suffixes.push(PendingLineSuffix {
+                    cmd: Cmd {
+                        indent: cmd.indent,
+                        mode: cmd.mode,
+                        doc: *content,
+                    },
+                    kind: LineSuffixKind::LineComment,
                 });
             }
             Doc::LineSuffixBoundary => {
                 if !line_suffixes.is_empty() {
+                    let needs_break = line_suffixes
+                        .last()
+                        .is_some_and(|s| s.kind == LineSuffixKind::LineComment)
+                        && matches!(
+                            classify_next_on_stack(&stack),
+                            NextAfterFlush::SameLineContent
+                        );
+                    trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
+                    if needs_break {
+                        stack.push(Cmd {
+                            indent: cmd.indent,
+                            mode: PrintMode::Break,
+                            doc: Doc::HardLine,
+                        });
+                    }
                     flush_line_suffixes(&mut stack, &mut line_suffixes);
                 }
             }
             Doc::Verbatim(raw) => {
-                if !line_suffixes.is_empty() {
-                    stack.push(cmd);
-                    flush_line_suffixes(&mut stack, &mut line_suffixes);
-                    continue;
-                }
-                out.push_str(raw);
-                if let Some(last_line) = raw.rsplit(['\n', '\r']).next() {
-                    if raw.contains('\n') || raw.contains('\r') {
-                        col = display_width(last_line);
-                    } else {
-                        col += display_width(last_line);
+                if line_suffixes.is_empty() {
+                    out.push_str(raw);
+                    if let Some(last_line) = raw.rsplit(['\n', '\r']).next() {
+                        if raw.contains('\n') || raw.contains('\r') {
+                            col = display_width(last_line);
+                        } else {
+                            col += display_width(last_line);
+                        }
                     }
+                } else {
+                    let needs_break = line_suffixes
+                        .last()
+                        .is_some_and(|s| s.kind == LineSuffixKind::LineComment)
+                        && !raw.starts_with(['\n', '\r']);
+                    trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
+                    stack.push(cmd);
+                    if needs_break {
+                        stack.push(Cmd {
+                            indent: cmd.indent,
+                            mode: PrintMode::Break,
+                            doc: Doc::HardLine,
+                        });
+                    }
+                    flush_line_suffixes(&mut stack, &mut line_suffixes);
                 }
             }
             Doc::TextBlock(raw) => {
@@ -272,6 +355,7 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
 
         // Flush any remaining line suffixes when the main stack drains at EOF.
         if stack.is_empty() && !line_suffixes.is_empty() {
+            trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
             flush_line_suffixes(&mut stack, &mut line_suffixes);
         }
     }
@@ -290,6 +374,7 @@ fn handle_fill<'a>(
     options: &FormatOptions,
     col: usize,
     stack: &mut Vec<Cmd<'a>>,
+    pending_comment: PendingLineComment,
 ) {
     let Some((&content, rest)) = parts.split_first() else {
         return;
@@ -307,6 +392,7 @@ fn handle_fill<'a>(
                 },
                 &[],
                 remaining,
+                pending_comment,
             ) {
             PrintMode::Flat
         } else {
@@ -331,7 +417,7 @@ fn handle_fill<'a>(
         doc: whitespace,
     };
 
-    let content_fits = !content.will_break() && fits(content_flat, &[], remaining);
+    let content_fits = !content.will_break() && fits(content_flat, &[], remaining, pending_comment);
 
     if let Some((&next_content, _)) = rest_after_ws.split_first() {
         let next_flat = Cmd {
@@ -406,10 +492,191 @@ fn handle_fill<'a>(
     }
 }
 
-fn flush_line_suffixes<'a>(stack: &mut Vec<Cmd<'a>>, suffixes: &mut Vec<Cmd<'a>>) {
-    for suffix in suffixes.drain(..).rev() {
-        stack.push(suffix);
+fn pending_line_comment_state(suffixes: &[PendingLineSuffix<'_>]) -> PendingLineComment {
+    if suffixes
+        .iter()
+        .any(|s| s.kind == LineSuffixKind::LineComment)
+    {
+        PendingLineComment::Active
+    } else {
+        PendingLineComment::None
     }
+}
+
+fn flush_line_suffixes<'a>(stack: &mut Vec<Cmd<'a>>, suffixes: &mut Vec<PendingLineSuffix<'a>>) {
+    while let Some(mut suffix) = suffixes.pop() {
+        let preceded_by_line_comment = suffixes
+            .last()
+            .is_some_and(|prev| prev.kind == LineSuffixKind::LineComment);
+        if preceded_by_line_comment {
+            suffix.cmd.doc = strip_leading_space(suffix.cmd.doc);
+        }
+        stack.push(suffix.cmd);
+        if preceded_by_line_comment {
+            stack.push(Cmd {
+                indent: suffix.cmd.indent,
+                mode: PrintMode::Break,
+                doc: Doc::HardLine,
+            });
+        }
+    }
+}
+
+fn strip_leading_space(doc: Doc<'_>) -> Doc<'_> {
+    match doc {
+        Doc::Text(s) => s.strip_prefix(' ').map_or(doc, |rest| {
+            if rest.is_empty() {
+                Doc::Empty
+            } else {
+                Doc::Text(rest)
+            }
+        }),
+        Doc::Concat([Doc::Text(" "), rest @ ..]) => match rest {
+            [] => Doc::Empty,
+            [single] => *single,
+            _ => Doc::Concat(rest),
+        },
+        _ => doc,
+    }
+}
+
+fn doc_starts_with_horizontal_space(mut doc: Doc<'_>) -> bool {
+    loop {
+        match doc {
+            Doc::Text(s) | Doc::Verbatim(s) => {
+                return s.starts_with(' ') || s.starts_with('\t');
+            }
+            Doc::Concat(parts) | Doc::Fill(parts) => {
+                let Some(&first) = parts.iter().find(|p| !p.is_empty()) else {
+                    return false;
+                };
+                doc = first;
+            }
+            Doc::Indent(inner)
+            | Doc::ContinuationIndent(inner)
+            | Doc::Group { content: inner, .. }
+            | Doc::LineSuffix(inner)
+            | Doc::LineCommentSuffix(inner) => {
+                doc = *inner;
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn trim_duplicate_space_before_suffix(
+    out: &mut String,
+    col: &mut usize,
+    suffixes: &[PendingLineSuffix<'_>],
+) {
+    let Some(first) = suffixes.first() else {
+        return;
+    };
+    if !doc_starts_with_horizontal_space(first.cmd.doc) {
+        return;
+    }
+    let line_start = out.rfind('\n').map_or(0, |idx| idx + 1);
+    let current_line = &out[line_start..];
+    if current_line.trim_start_matches([' ', '\t']).is_empty() {
+        return;
+    }
+    let trimmed = trim_trailing_horizontal_spaces(out);
+    *col = col.saturating_sub(trimmed);
+}
+
+fn classify_next_on_stack(outer_stack: &[Cmd<'_>]) -> NextAfterFlush {
+    let mut local: Vec<Cmd<'_>> = Vec::with_capacity(8);
+    let mut outer_idx = outer_stack.len();
+
+    while let Some(cmd) = local.pop().or_else(|| {
+        if outer_idx > 0 {
+            outer_idx -= 1;
+            Some(outer_stack[outer_idx])
+        } else {
+            None
+        }
+    }) {
+        match cmd.doc {
+            Doc::Empty
+            | Doc::ExpandParent
+            | Doc::LineSuffixBoundary
+            | Doc::Text("")
+            | Doc::Verbatim("") => {}
+            Doc::HardLine | Doc::EmptyLine => return NextAfterFlush::LineBreak,
+            Doc::SoftLine => {
+                if cmd.mode == PrintMode::Break {
+                    return NextAfterFlush::LineBreak;
+                }
+            }
+            Doc::SoftLineOrSpace => {
+                return match cmd.mode {
+                    PrintMode::Break => NextAfterFlush::LineBreak,
+                    PrintMode::Flat => NextAfterFlush::SameLineContent,
+                };
+            }
+            Doc::Verbatim(s) => {
+                if s.starts_with(['\n', '\r']) {
+                    return NextAfterFlush::LineBreak;
+                }
+                return NextAfterFlush::SameLineContent;
+            }
+            Doc::Concat(parts) => {
+                for &part in parts.iter().rev() {
+                    if !part.is_empty() {
+                        local.push(Cmd {
+                            indent: cmd.indent,
+                            mode: cmd.mode,
+                            doc: part,
+                        });
+                    }
+                }
+            }
+            Doc::Indent(inner) => {
+                local.push(Cmd {
+                    indent: cmd.indent.inc_block(),
+                    mode: cmd.mode,
+                    doc: *inner,
+                });
+            }
+            Doc::ContinuationIndent(inner) => {
+                local.push(Cmd {
+                    indent: cmd.indent.inc_continuation(),
+                    mode: cmd.mode,
+                    doc: *inner,
+                });
+            }
+            Doc::IfBreak { broken, flat } => {
+                let chosen = match cmd.mode {
+                    PrintMode::Flat => *flat,
+                    PrintMode::Break => *broken,
+                };
+                local.push(Cmd {
+                    indent: cmd.indent,
+                    mode: cmd.mode,
+                    doc: chosen,
+                });
+            }
+            Doc::Group {
+                content,
+                should_expand,
+            } if should_expand || content.will_break() => {
+                local.push(Cmd {
+                    indent: cmd.indent,
+                    mode: PrintMode::Break,
+                    doc: *content,
+                });
+            }
+            Doc::Text(_)
+            | Doc::Group { .. }
+            | Doc::Fill(_)
+            | Doc::BestFitting(_)
+            | Doc::LineSuffix(_)
+            | Doc::LineCommentSuffix(_)
+            | Doc::TextBlock(_) => return NextAfterFlush::SameLineContent,
+        }
+    }
+
+    NextAfterFlush::Eof
 }
 
 /// Checks whether `first` followed by the remaining `outer_stack` fits within
@@ -418,7 +685,12 @@ fn flush_line_suffixes<'a>(stack: &mut Vec<Cmd<'a>>, suffixes: &mut Vec<Cmd<'a>>
     clippy::too_many_lines,
     reason = "fits() mirrors every Doc variant over the explicit command stack"
 )]
-fn fits(first: Cmd<'_>, outer_stack: &[Cmd<'_>], mut remaining: usize) -> bool {
+fn fits(
+    first: Cmd<'_>,
+    outer_stack: &[Cmd<'_>],
+    mut remaining: usize,
+    mut pending_line_comment: PendingLineComment,
+) -> bool {
     let mut local: Vec<Cmd<'_>> = Vec::with_capacity(32);
     local.push(first);
     let mut outer_idx = outer_stack.len();
@@ -432,11 +704,22 @@ fn fits(first: Cmd<'_>, outer_stack: &[Cmd<'_>], mut remaining: usize) -> bool {
         }
     }) {
         match cmd.doc {
-            Doc::Empty | Doc::LineSuffix(_) | Doc::LineSuffixBoundary => {}
+            Doc::Empty | Doc::LineSuffix(_) => {}
+            Doc::LineSuffixBoundary => {
+                if pending_line_comment == PendingLineComment::Active {
+                    return cmd.mode == PrintMode::Break;
+                }
+            }
             Doc::ExpandParent => {
                 if cmd.mode == PrintMode::Flat {
                     return false;
                 }
+            }
+            Doc::LineCommentSuffix(_) => {
+                if cmd.mode == PrintMode::Flat {
+                    return false;
+                }
+                pending_line_comment = PendingLineComment::Active;
             }
             Doc::Text(s) => {
                 let w = display_width(s);
@@ -534,6 +817,12 @@ fn fits(first: Cmd<'_>, outer_stack: &[Cmd<'_>], mut remaining: usize) -> bool {
                 }
             }
             Doc::Verbatim(s) => {
+                if s.is_empty() {
+                    continue;
+                }
+                if pending_line_comment == PendingLineComment::Active {
+                    return cmd.mode == PrintMode::Break;
+                }
                 if let Some(first_line) = s.split(['\n', '\r']).next() {
                     let w = display_width(first_line);
                     if w > remaining {
@@ -556,7 +845,11 @@ fn fits_sequence(cmds: &[Cmd<'_>], mut remaining: usize) -> bool {
     while let Some(cmd) = local.pop() {
         match cmd.doc {
             Doc::Empty | Doc::LineSuffix(_) | Doc::LineSuffixBoundary | Doc::SoftLine => {}
-            Doc::ExpandParent | Doc::HardLine | Doc::EmptyLine | Doc::TextBlock(_) => {
+            Doc::ExpandParent
+            | Doc::HardLine
+            | Doc::EmptyLine
+            | Doc::TextBlock(_)
+            | Doc::LineCommentSuffix(_) => {
                 return false;
             }
             Doc::Text(s) => {
@@ -632,10 +925,13 @@ fn display_width(s: &str) -> usize {
     }
 }
 
-fn trim_trailing_horizontal_spaces(out: &mut String) {
+fn trim_trailing_horizontal_spaces(out: &mut String) -> usize {
+    let mut removed = 0;
     while out.ends_with(' ') || out.ends_with('\t') {
         out.pop();
+        removed += 1;
     }
+    removed
 }
 
 #[cfg(test)]
@@ -710,5 +1006,187 @@ mod tests {
         let opts = FormatOptions::default();
         let out = print(doc, &opts, "\n");
         assert_eq!(out, "foo(\n  a, // first\n  b\n)");
+    }
+
+    #[test]
+    fn line_comment_suffix_flushed_before_verbatim_terminates_line_and_restores_indent() {
+        let arena = Bump::new();
+        let b = DocBuilder::new(&arena);
+        let doc = b.indent(b.concat([
+            b.hard_line(),
+            b.text("return"),
+            b.line_comment_suffix(b.concat([b.space(), b.text("// @formatter:off")])),
+            b.expand_parent(),
+            b.space(),
+            b.verbatim("(   1   )"),
+            b.text(";"),
+        ]));
+        let opts = FormatOptions::default();
+
+        assert_eq!(
+            print(doc, &opts, "\n"),
+            "\n  return // @formatter:off\n  (   1   );"
+        );
+        assert_eq!(
+            print(doc, &opts, "\r\n"),
+            "\r\n  return // @formatter:off\r\n  (   1   );"
+        );
+    }
+
+    #[test]
+    fn line_comment_suffix_before_verbatim_starting_with_newline_does_not_double_break() {
+        let arena = Bump::new();
+        let b = DocBuilder::new(&arena);
+        let doc = b.concat([
+            b.text("return"),
+            b.line_comment_suffix(b.text(" // off")),
+            b.verbatim("\n(   1   );"),
+        ]);
+        let opts = FormatOptions::default();
+        assert_eq!(print(doc, &opts, "\n"), "return // off\n(   1   );");
+    }
+
+    #[test]
+    fn inline_line_suffix_before_verbatim_and_boundary_does_not_inject_newline() {
+        let arena = Bump::new();
+        let b = DocBuilder::new(&arena);
+        let opts = FormatOptions::default();
+
+        let with_verbatim = b.concat([
+            b.text("return"),
+            b.line_suffix(b.text(" /* note */")),
+            b.space(),
+            b.verbatim("(   1   )"),
+        ]);
+        assert_eq!(
+            print(with_verbatim, &opts, "\n"),
+            "return /* note */(   1   )"
+        );
+
+        let with_boundary = b.concat([
+            b.text("a"),
+            b.line_suffix(b.text(" /* note */")),
+            b.line_suffix_boundary(),
+            b.text(" b"),
+        ]);
+        assert_eq!(print(with_boundary, &opts, "\n"), "a /* note */ b");
+    }
+
+    #[test]
+    fn line_comment_suffix_with_existing_hard_line_or_eof_does_not_duplicate_newline() {
+        let arena = Bump::new();
+        let b = DocBuilder::new(&arena);
+        let opts = FormatOptions::default();
+
+        // Explicit boundary immediately before an existing HardLine: strictly one newline.
+        let before_hard_line = b.indent(b.concat([
+            b.hard_line(),
+            b.text("a"),
+            b.line_comment_suffix(b.text(" // note")),
+            b.line_suffix_boundary(),
+            b.hard_line(),
+            b.text("b"),
+        ]));
+        assert_eq!(print(before_hard_line, &opts, "\n"), "\n  a // note\n  b");
+
+        // Boundary at EOF: no trailing newline synthesized.
+        let boundary_at_eof = b.concat([
+            b.text("a"),
+            b.line_comment_suffix(b.text(" // eof")),
+            b.line_suffix_boundary(),
+        ]);
+        assert_eq!(print(boundary_at_eof, &opts, "\n"), "a // eof");
+
+        // Plain pending comment at EOF: no trailing newline synthesized.
+        let plain_eof = b.concat([b.text("a"), b.line_comment_suffix(b.text(" // eof"))]);
+        assert_eq!(print(plain_eof, &opts, "\n"), "a // eof");
+    }
+
+    #[test]
+    fn boundary_and_verbatim_without_pending_suffix_emit_no_extra_newline() {
+        let arena = Bump::new();
+        let b = DocBuilder::new(&arena);
+        let opts = FormatOptions::default();
+
+        let boundary_only = b.concat([b.text("a"), b.line_suffix_boundary(), b.text("b")]);
+        assert_eq!(print(boundary_only, &opts, "\n"), "ab");
+
+        let verbatim_only = b.concat([b.text("return "), b.verbatim("(   1   )"), b.text(";")]);
+        assert_eq!(print(verbatim_only, &opts, "\n"), "return (   1   );");
+    }
+
+    #[test]
+    fn line_comment_suffix_boundary_before_same_line_text_and_fits_semantics() {
+        let arena = Bump::new();
+        let b = DocBuilder::new(&arena);
+        let opts = FormatOptions {
+            line_width: 20,
+            ..FormatOptions::default()
+        };
+
+        // Explicit boundary before same-line text emits one newline and restores indent.
+        let boundary_before_text = b.indent(b.concat([
+            b.hard_line(),
+            b.text("a"),
+            b.line_comment_suffix(b.text(" // c")),
+            b.line_suffix_boundary(),
+            b.text("b"),
+        ]));
+        assert_eq!(print(boundary_before_text, &opts, "\n"), "\n  a // c\n  b");
+
+        // will_break distinguishes line-terminating comment suffixes from single-line suffixes.
+        assert!(b.line_comment_suffix(b.text(" // c")).will_break());
+        assert!(!b.line_suffix(b.text(" /* c */")).will_break());
+
+        // Group containing LineCommentSuffix breaks even without explicit ExpandParent.
+        let group_with_comment = b.group(b.concat([
+            b.text("f("),
+            b.indent(b.concat([
+                b.soft_line(),
+                b.text("a,"),
+                b.line_comment_suffix(b.text(" // c")),
+                b.soft_line_or_space(),
+                b.text("b"),
+            ])),
+            b.soft_line(),
+            b.text(")"),
+        ]));
+        assert_eq!(
+            print(group_with_comment, &opts, "\n"),
+            "f(\n  a, // c\n  b\n)"
+        );
+
+        // Group before a LineCommentSuffix + LineSuffixBoundary stays flat even if the
+        // text after the boundary exceeds line_width, because fits() knows a break follows.
+        let group_before_boundary = b.concat([
+            b.group(b.concat([
+                b.text("f("),
+                b.soft_line(),
+                b.text("a"),
+                b.soft_line(),
+                b.text(")"),
+            ])),
+            b.line_comment_suffix(b.text(" // c")),
+            b.line_suffix_boundary(),
+            b.text("this_next_line_token_exceeds_twenty_columns"),
+        ]);
+        assert_eq!(
+            print(group_before_boundary, &opts, "\n"),
+            "f(a) // c\nthis_next_line_token_exceeds_twenty_columns"
+        );
+
+        // Two pending line-comment suffixes flushed together never merge into one comment.
+        let two_pending = b.indent(b.concat([
+            b.hard_line(),
+            b.text("x"),
+            b.line_comment_suffix(b.concat([b.space(), b.text("// first")])),
+            b.line_comment_suffix(b.concat([b.space(), b.text("// second")])),
+            b.hard_line(),
+            b.text("y"),
+        ]));
+        assert_eq!(
+            print(two_pending, &opts, "\n"),
+            "\n  x // first\n  // second\n  y"
+        );
     }
 }

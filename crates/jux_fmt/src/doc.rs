@@ -51,9 +51,17 @@ pub enum Doc<'a> {
     BestFitting(&'a [Doc<'a>]),
     /// Defers rendering `content` until just before the next line break (or EOF).
     ///
-    /// Used for trailing `//` line comments so punctuation stays attached to code
-    /// while the comment flushes cleanly at the end of the line.
+    /// Used for self-terminated deferred suffixes (such as multiline `/* ... */`
+    /// block comments) that do not require an extra line break when flushed mid-line.
     LineSuffix(&'a Doc<'a>),
+    /// Defers rendering a line-terminating comment (`//` or `///`) until just before
+    /// the next line break (or EOF).
+    ///
+    /// Unlike [`Doc::LineSuffix`], flushing this suffix before subsequent same-line
+    /// source text (such as [`Doc::Verbatim`] or [`Doc::LineSuffixBoundary`]) emits a
+    /// real line break and restores indentation so following code is never swallowed
+    /// into the comment.
+    LineCommentSuffix(&'a Doc<'a>),
     /// Flushes any pending [`Doc::LineSuffix`] entries before continuing.
     LineSuffixBoundary,
     /// Raw verbatim source text emitted without re-indentation (for `ERROR` subtrees
@@ -80,6 +88,7 @@ impl Doc<'_> {
                 Self::HardLine
                 | Self::EmptyLine
                 | Self::ExpandParent
+                | Self::LineCommentSuffix(_)
                 | Self::Group {
                     should_expand: true,
                     ..
@@ -320,6 +329,15 @@ impl<'a> DocBuilder<'a> {
             return Doc::Empty;
         }
         Doc::LineSuffix(self.arena.alloc(content))
+    }
+
+    /// Defers a line-terminating comment (`//` or `///`) as a [`Doc::LineCommentSuffix`].
+    #[inline]
+    pub fn line_comment_suffix(self, content: Doc<'a>) -> Doc<'a> {
+        if content.is_empty() {
+            return Doc::Empty;
+        }
+        Doc::LineCommentSuffix(self.arena.alloc(content))
     }
 
     /// Wraps a raw verbatim source slice.

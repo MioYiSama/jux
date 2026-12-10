@@ -651,9 +651,10 @@ impl<'a, 'src> FormatContext<'a, 'src> {
             match piece.kind() {
                 SyntaxKind::LineComment | SyntaxKind::MarkdownDocComment => {
                     // Defer to end of line and force enclosing group to break so the
-                    // comment stays attached to the end of its line.
+                    // comment stays attached to the end of its line and always ends
+                    // with a real line terminator before any subsequent source text.
                     let suffix = self.b.concat([self.b.space(), comment_doc]);
-                    parts.push(self.b.line_suffix(suffix));
+                    parts.push(self.b.line_comment_suffix(suffix));
                     parts.push(self.b.expand_parent());
                 }
                 _ => {

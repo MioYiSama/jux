@@ -10,7 +10,7 @@ use jux_fmt::{
     FormatOptions, FormatSession, ImportGroup, IndentStyle, LineEnding, StylePreset, format_source,
     format_source_checked,
 };
-use jux_syntax::{ParseMode, SyntaxElement, SyntaxKind, parse};
+use jux_syntax::{ParseMode, SyntaxElement, SyntaxKind, SyntaxNode, parse};
 use proptest::prelude::*;
 use tempfile::TempDir;
 
@@ -1598,6 +1598,290 @@ fn prefix_token_boundary_control_cases_stay_compact_and_stable() {
     ];
 
     assert_prefix_boundary_cases(&cases);
+}
+
+fn collect_output_comments(root: &SyntaxNode) -> Vec<(SyntaxKind, String)> {
+    let mut comments = Vec::new();
+    for elem in root.descendants_with_tokens() {
+        let SyntaxElement::Token(tok) = elem else {
+            continue;
+        };
+        for trivia in tok.leading_trivia() {
+            if trivia.kind().is_comment() {
+                comments.push((trivia.kind(), trivia.text().to_owned()));
+            }
+        }
+        for trivia in tok.trailing_trivia() {
+            if trivia.kind().is_comment() {
+                comments.push((trivia.kind(), trivia.text().to_owned()));
+            }
+        }
+    }
+    comments
+}
+
+#[test]
+fn comment_output_boundary_modifiers_preserve_distinct_line_comments_and_order() {
+    let src = "class C {\n  static // storage\n  public // visibility\n  int x;\n}\n";
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let formatted = format_and_verify_idempotent(src, &opts);
+
+    let reparsed = jux_syntax::parse(&formatted, ParseMode::Full);
+    assert!(
+        reparsed.errors().is_empty(),
+        "re-parsed output had syntax errors: {:?}\n{formatted}",
+        reparsed.errors()
+    );
+
+    let root = reparsed.syntax();
+    let comments = collect_output_comments(&root);
+    assert_eq!(
+        comments,
+        vec![
+            (SyntaxKind::LineComment, "// storage".to_owned()),
+            (SyntaxKind::LineComment, "// visibility".to_owned()),
+        ],
+        "modifier trailing line comments must remain distinct and in order:\n{formatted}"
+    );
+
+    let field = root
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::FieldDecl)
+        .unwrap_or_else(|| panic!("expected FieldDecl in formatted output:\n{formatted}"));
+    let field_tokens: Vec<SyntaxKind> = field
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token().map(|t| t.kind()))
+        .collect();
+    assert!(
+        field_tokens.contains(&SyntaxKind::StaticKw)
+            && field_tokens.contains(&SyntaxKind::PublicKw)
+            && field_tokens.contains(&SyntaxKind::IntKw)
+            && field_tokens.contains(&SyntaxKind::Ident),
+        "field declaration tokens missing in:\n{formatted}"
+    );
+}
+
+#[test]
+fn comment_output_boundary_return_trailing_formatter_off_preserves_expression() {
+    let src = concat!(
+        "class C {\n",
+        "  int f() {\n",
+        "    return // @formatter:off\n",
+        "        (   1   );\n",
+        "    // @formatter:on\n",
+        "  }\n",
+        "}\n",
+    );
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let formatted = format_and_verify_idempotent(src, &opts);
+
+    let reparsed = jux_syntax::parse(&formatted, ParseMode::Full);
+    assert!(
+        reparsed.errors().is_empty(),
+        "re-parsed output had syntax errors: {:?}\n{formatted}",
+        reparsed.errors()
+    );
+
+    let root = reparsed.syntax();
+    let comments = collect_output_comments(&root);
+    assert_eq!(
+        comments,
+        vec![
+            (SyntaxKind::LineComment, "// @formatter:off".to_owned()),
+            (SyntaxKind::LineComment, "// @formatter:on".to_owned()),
+        ],
+        "protection markers must stay distinct line comments:\n{formatted}"
+    );
+
+    let return_stmt = root
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::ReturnStmt)
+        .unwrap_or_else(|| panic!("expected ReturnStmt in formatted output:\n{formatted}"));
+    let expr = return_stmt
+        .children()
+        .next()
+        .unwrap_or_else(|| panic!("ReturnStmt lost its return expression:\n{formatted}"));
+    assert_eq!(
+        expr.kind(),
+        SyntaxKind::ParenExpr,
+        "expected parenthesized return expression in:\n{formatted}"
+    );
+    assert_eq!(
+        expr.text_range().slice(&formatted),
+        Some("(   1   )"),
+        "protected expression formatting must be preserved verbatim:\n{formatted}"
+    );
+}
+
+#[test]
+fn comment_output_boundary_controls_block_comments_params_and_sorting() {
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+
+    // 1. Same-line block comments remain inline and distinct.
+    let block_src = concat!(
+        "class BlockCtrl {\n",
+        "  /* lead */ int a = /* mid */ 1; /* end */\n",
+        "  void f(/* p */ int x) {}\n",
+        "}\n",
+    );
+    let block_out = format_and_verify_idempotent(block_src, &opts);
+    let block_parsed = jux_syntax::parse(&block_out, ParseMode::Full);
+    assert!(
+        block_parsed.errors().is_empty(),
+        "block control syntax errors: {:?}\n{block_out}",
+        block_parsed.errors()
+    );
+    assert_eq!(
+        collect_output_comments(&block_parsed.syntax()),
+        vec![
+            (SyntaxKind::BlockComment, "/* lead */".to_owned()),
+            (SyntaxKind::BlockComment, "/* mid */".to_owned()),
+            (SyntaxKind::BlockComment, "/* end */".to_owned()),
+            (SyntaxKind::BlockComment, "/* p */".to_owned()),
+        ]
+    );
+    assert!(
+        block_out.contains("/* lead */ int a = /* mid */ 1; /* end */"),
+        "same-line block comments should stay on one line:\n{block_out}"
+    );
+
+    // 2. Regular parameter trailing line comments stay distinct and attached.
+    let param_src = concat!(
+        "class ParamCtrl {\n",
+        "  void m(\n",
+        "      int a, // first\n",
+        "      int b // second\n",
+        "  ) {}\n",
+        "}\n",
+    );
+    let param_out = format_and_verify_idempotent(param_src, &opts);
+    let param_parsed = jux_syntax::parse(&param_out, ParseMode::Full);
+    assert!(
+        param_parsed.errors().is_empty(),
+        "param control syntax errors: {:?}\n{param_out}",
+        param_parsed.errors()
+    );
+    assert_eq!(
+        collect_output_comments(&param_parsed.syntax()),
+        vec![
+            (SyntaxKind::LineComment, "// first".to_owned()),
+            (SyntaxKind::LineComment, "// second".to_owned()),
+        ]
+    );
+    assert_eq!(
+        param_parsed
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::Param)
+            .count(),
+        2,
+        "both parameters must remain intact:\n{param_out}"
+    );
+
+    // 3. Uncommented modifiers still canonicalize to JLS order (including runs after a
+    //    commented modifier boundary).
+    let mod_src = concat!(
+        "class ModCtrl {\n",
+        "  final static public int X = 1;\n",
+        "  synchronized static private void run() {}\n",
+        "  static // storage\n",
+        "  final public int Y = 2;\n",
+        "}\n",
+    );
+    let mod_out = format_and_verify_idempotent(mod_src, &opts);
+    assert!(
+        mod_out.contains("public static final int X = 1;"),
+        "uncommented field modifiers must still be sorted:\n{mod_out}"
+    );
+    assert!(
+        mod_out.contains("private static synchronized void run() {}"),
+        "uncommented method modifiers must still be sorted:\n{mod_out}"
+    );
+    assert!(
+        mod_out.contains("static // storage\n  public final int Y = 2;"),
+        "uncommented run after a commented modifier boundary must still sort:\n{mod_out}"
+    );
+    let mod_parsed = jux_syntax::parse(&mod_out, ParseMode::Full);
+    assert_eq!(mod_parsed.errors(), []);
+    assert_eq!(
+        collect_output_comments(&mod_parsed.syntax()),
+        vec![(SyntaxKind::LineComment, "// storage".to_owned())]
+    );
+}
+
+#[test]
+fn comment_output_boundary_controls_eof_and_crlf() {
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+
+    // 1. EOF trailing line comments do not emit duplicate trailing newlines.
+    let eof_same_line = "class Eof {} // tail";
+    let eof_same_out = format_and_verify_idempotent(eof_same_line, &opts);
+    assert_eq!(eof_same_out, "class Eof {} // tail\n");
+    let eof_same_parsed = jux_syntax::parse(&eof_same_out, ParseMode::Full);
+    assert_eq!(eof_same_parsed.errors(), []);
+    assert_eq!(
+        collect_output_comments(&eof_same_parsed.syntax()),
+        vec![(SyntaxKind::LineComment, "// tail".to_owned())]
+    );
+
+    let eof_next_line = "class Eof {}\n// eof";
+    let eof_next_out = format_and_verify_idempotent(eof_next_line, &opts);
+    assert_eq!(eof_next_out, "class Eof {}\n// eof\n");
+    let eof_next_parsed = jux_syntax::parse(&eof_next_out, ParseMode::Full);
+    assert_eq!(eof_next_parsed.errors(), []);
+    assert_eq!(
+        collect_output_comments(&eof_next_parsed.syntax()),
+        vec![(SyntaxKind::LineComment, "// eof".to_owned())]
+    );
+
+    // 2. CRLF preservation across modifier comments and return formatter:off.
+    let crlf_src = concat!(
+        "class Crlf {\r\n",
+        "  static // storage\r\n",
+        "  public // visibility\r\n",
+        "  int x;\r\n",
+        "\r\n",
+        "  int f() {\r\n",
+        "    return // @formatter:off\r\n",
+        "        (   1   );\r\n",
+        "    // @formatter:on\r\n",
+        "  }\r\n",
+        "}\r\n",
+    );
+    let crlf_out = format_and_verify_idempotent(crlf_src, &opts);
+    assert!(
+        crlf_out.contains("\r\n"),
+        "expected CRLF line endings in:\n{crlf_out:?}"
+    );
+    assert!(
+        !crlf_out.replace("\r\n", "").contains('\n'),
+        "unexpected bare LF in CRLF output:\n{crlf_out:?}"
+    );
+    let crlf_parsed = jux_syntax::parse(&crlf_out, ParseMode::Full);
+    assert!(
+        crlf_parsed.errors().is_empty(),
+        "CRLF output syntax errors: {:?}\n{crlf_out}",
+        crlf_parsed.errors()
+    );
+    assert_eq!(
+        collect_output_comments(&crlf_parsed.syntax()),
+        vec![
+            (SyntaxKind::LineComment, "// storage".to_owned()),
+            (SyntaxKind::LineComment, "// visibility".to_owned()),
+            (SyntaxKind::LineComment, "// @formatter:off".to_owned()),
+            (SyntaxKind::LineComment, "// @formatter:on".to_owned()),
+        ]
+    );
+    let crlf_ret = crlf_parsed
+        .syntax()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::ReturnStmt)
+        .expect("ReturnStmt in CRLF output");
+    assert_eq!(
+        crlf_ret.children().next().map(|n| n.kind()),
+        Some(SyntaxKind::ParenExpr),
+        "CRLF return statement must keep its expression:\n{crlf_out}"
+    );
 }
 
 proptest! {

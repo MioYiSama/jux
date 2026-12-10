@@ -1189,8 +1189,9 @@ pub(super) fn format_modifiers<'a>(
     format_modifiers_with_trailing(ctx, node, layout).0
 }
 
-/// Returns `(doc, ended_with_declaration_annotation)` so callers know whether to place
-/// a newline or a space after the modifiers.
+/// Returns `(doc, needs_trailing_newline)` so callers know whether to place
+/// a newline or a space after the modifiers (for declaration annotations or
+/// modifiers ending in a trailing line comment).
 fn format_modifiers_with_trailing<'a>(
     ctx: &mut FormatContext<'a, '_>,
     node: &SyntaxNode,
@@ -1215,78 +1216,168 @@ fn format_modifiers_with_trailing<'a>(
     let mut idx = 0usize;
     let mut saw_any_keyword = false;
     let mut last_was_decl_ann = false;
+    let mut last_ended_with_line_comment = false;
 
     while idx < children.len() {
         match &children[idx] {
             SyntaxElement::Node(ann) if ann.kind() == SyntaxKind::Annotation => {
-                if !parts.is_empty() && !decl_leading_only(&parts, &decl_leading) {
-                    if last_was_decl_ann && layout == ModifierLayout::Declaration {
-                        parts.push(ctx.b.hard_line());
-                    } else {
-                        parts.push(ctx.b.space());
-                    }
-                }
+                let has_leading_line_comment = ann
+                    .first_token()
+                    .is_some_and(|t| has_unformatted_leading_line_comment(ctx, &t));
+                let ends_with_line_comment =
+                    element_has_unformatted_trailing_line_comment(ctx, &children[idx]);
+                push_modifier_separator(
+                    ctx,
+                    &mut parts,
+                    &decl_leading,
+                    last_ended_with_line_comment
+                        || has_leading_line_comment
+                        || (last_was_decl_ann && layout == ModifierLayout::Declaration),
+                );
                 parts.push(format_annotation(ctx, ann));
                 // Annotations appearing BEFORE any modifier keyword in Declaration layout
                 // are declaration annotations (`@Override`, `@Deprecated`, etc.) and get
                 // their own line. Annotations AFTER a keyword (`public @Nullable String`)
                 // are type-use annotations and stay inline!
                 last_was_decl_ann = !saw_any_keyword && layout == ModifierLayout::Declaration;
+                last_ended_with_line_comment = ends_with_line_comment;
                 idx += 1;
             }
-            SyntaxElement::Token(tok) if modifier_rank(tok.kind()).is_some() => {
-                // Collect a contiguous run of modifier keywords and normalize to JLS order.
+            elem if is_sortable_modifier_keyword(ctx, elem) => {
+                // Collect a contiguous run of modifier keywords without line-comment
+                // boundaries and normalize them to canonical JLS order.
                 let run_start = idx;
-                while idx < children.len() {
-                    if let SyntaxElement::Token(t) = &children[idx]
-                        && modifier_rank(t.kind()).is_some()
-                    {
-                        idx += 1;
-                    } else {
-                        break;
-                    }
+                while idx < children.len() && is_sortable_modifier_keyword(ctx, &children[idx]) {
+                    idx += 1;
                 }
-                let mut kw_run: Vec<(u8, usize, &SyntaxToken)> = children[run_start..idx]
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(pos, e)| {
-                        let tok = e.as_token()?;
-                        let rank = modifier_rank(tok.kind())?;
-                        Some((rank, pos, tok))
-                    })
-                    .collect();
-                kw_run.sort_by_key(|&(rank, pos, _)| (rank, pos));
-
-                if !parts.is_empty() && !decl_leading_only(&parts, &decl_leading) {
-                    if last_was_decl_ann {
-                        parts.push(ctx.b.hard_line());
-                    } else {
-                        parts.push(ctx.b.space());
-                    }
-                }
-
-                for (k_idx, (_, _, kw_tok)) in kw_run.into_iter().enumerate() {
-                    if k_idx > 0 {
-                        parts.push(ctx.b.space());
-                    }
-                    parts.push(ctx.token(kw_tok));
-                }
-
+                push_modifier_separator(
+                    ctx,
+                    &mut parts,
+                    &decl_leading,
+                    last_was_decl_ann || last_ended_with_line_comment,
+                );
+                push_sorted_keyword_run(ctx, &children[run_start..idx], &mut parts);
                 saw_any_keyword = true;
                 last_was_decl_ann = false;
+                last_ended_with_line_comment = false;
+            }
+            SyntaxElement::Token(tok) if modifier_rank(tok.kind()).is_some() => {
+                // Modifier keywords carrying line comments form uncrossable sorting
+                // boundaries and must be separated with real hard lines.
+                let has_leading_line_comment = has_unformatted_leading_line_comment(ctx, tok);
+                let has_trailing_line_comment = has_unformatted_trailing_line_comment(ctx, tok);
+                push_modifier_separator(
+                    ctx,
+                    &mut parts,
+                    &decl_leading,
+                    last_was_decl_ann || last_ended_with_line_comment || has_leading_line_comment,
+                );
+                parts.push(ctx.token(tok));
+                saw_any_keyword = true;
+                last_was_decl_ann = false;
+                last_ended_with_line_comment = has_trailing_line_comment;
+                idx += 1;
             }
             other => {
-                if !parts.is_empty() && !decl_leading_only(&parts, &decl_leading) {
-                    parts.push(ctx.b.space());
-                }
+                let ends_with_line_comment =
+                    element_has_unformatted_trailing_line_comment(ctx, other);
+                push_modifier_separator(
+                    ctx,
+                    &mut parts,
+                    &decl_leading,
+                    last_was_decl_ann || last_ended_with_line_comment,
+                );
                 parts.push(ctx.element(other));
                 last_was_decl_ann = false;
+                last_ended_with_line_comment = ends_with_line_comment;
                 idx += 1;
             }
         }
     }
 
-    (ctx.b.concat(parts), last_was_decl_ann)
+    (
+        ctx.b.concat(parts),
+        last_was_decl_ann || last_ended_with_line_comment,
+    )
+}
+
+fn push_modifier_separator<'a>(
+    ctx: &FormatContext<'a, '_>,
+    parts: &mut Vec<Doc<'a>>,
+    decl_leading: &Doc<'a>,
+    use_hard_line: bool,
+) {
+    if parts.is_empty() || decl_leading_only(parts, decl_leading) {
+        return;
+    }
+    if use_hard_line {
+        parts.push(ctx.b.hard_line());
+    } else {
+        parts.push(ctx.b.space());
+    }
+}
+
+fn push_sorted_keyword_run<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    run: &[SyntaxElement],
+    parts: &mut Vec<Doc<'a>>,
+) {
+    let mut kw_run: Vec<(u8, usize, &SyntaxToken)> = run
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, e)| {
+            let tok = e.as_token()?;
+            let rank = modifier_rank(tok.kind())?;
+            Some((rank, pos, tok))
+        })
+        .collect();
+    kw_run.sort_by_key(|&(rank, pos, _)| (rank, pos));
+
+    for (k_idx, (_, _, kw_tok)) in kw_run.into_iter().enumerate() {
+        if k_idx > 0 {
+            parts.push(ctx.b.space());
+        }
+        parts.push(ctx.token(kw_tok));
+    }
+}
+
+fn has_unformatted_trailing_line_comment(ctx: &FormatContext<'_, '_>, tok: &SyntaxToken) -> bool {
+    tok.trailing_trivia().iter().any(|piece| {
+        matches!(
+            piece.kind(),
+            SyntaxKind::LineComment | SyntaxKind::MarkdownDocComment
+        ) && ctx.comments.is_unformatted(piece.range().start())
+    })
+}
+
+fn has_unformatted_leading_line_comment(ctx: &FormatContext<'_, '_>, tok: &SyntaxToken) -> bool {
+    tok.leading_trivia().iter().any(|piece| {
+        matches!(
+            piece.kind(),
+            SyntaxKind::LineComment | SyntaxKind::MarkdownDocComment
+        ) && ctx.comments.is_unformatted(piece.range().start())
+    })
+}
+
+fn element_has_unformatted_trailing_line_comment(
+    ctx: &FormatContext<'_, '_>,
+    elem: &SyntaxElement,
+) -> bool {
+    match elem {
+        SyntaxElement::Token(tok) => has_unformatted_trailing_line_comment(ctx, tok),
+        SyntaxElement::Node(node) => node
+            .last_token()
+            .is_some_and(|tok| has_unformatted_trailing_line_comment(ctx, &tok)),
+    }
+}
+
+fn is_sortable_modifier_keyword(ctx: &FormatContext<'_, '_>, elem: &SyntaxElement) -> bool {
+    let SyntaxElement::Token(tok) = elem else {
+        return false;
+    };
+    modifier_rank(tok.kind()).is_some()
+        && !has_unformatted_leading_line_comment(ctx, tok)
+        && !has_unformatted_trailing_line_comment(ctx, tok)
 }
 
 fn decl_leading_only(parts: &[Doc<'_>], decl_leading: &Doc<'_>) -> bool {
@@ -1380,8 +1471,14 @@ pub(super) fn format_receiver_param<'a>(
     for elem in node.children_with_tokens() {
         match elem {
             SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
-                parts.push(format_modifiers(ctx, &n, ModifierLayout::Inline));
-                parts.push(ctx.b.space());
+                let (mod_doc, ends_with_newline) =
+                    format_modifiers_with_trailing(ctx, &n, ModifierLayout::Inline);
+                parts.push(mod_doc);
+                if ends_with_newline {
+                    parts.push(ctx.b.hard_line());
+                } else if !mod_doc.is_empty() {
+                    parts.push(ctx.b.space());
+                }
             }
             SyntaxElement::Node(n) if !saw_type => {
                 saw_type = true;
@@ -1402,8 +1499,14 @@ fn format_typed_param_like<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNod
     for elem in node.children_with_tokens() {
         match elem {
             SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
-                parts.push(format_modifiers(ctx, &n, ModifierLayout::Inline));
-                parts.push(ctx.b.space());
+                let (mod_doc, ends_with_newline) =
+                    format_modifiers_with_trailing(ctx, &n, ModifierLayout::Inline);
+                parts.push(mod_doc);
+                if ends_with_newline {
+                    parts.push(ctx.b.hard_line());
+                } else if !mod_doc.is_empty() {
+                    parts.push(ctx.b.space());
+                }
             }
             SyntaxElement::Node(n) if n.kind() == SyntaxKind::Annotation => {
                 // Varargs type-use annotation: `String @Ann ... args`
