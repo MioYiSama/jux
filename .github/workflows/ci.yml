@@ -57,6 +57,8 @@ jobs:
   java-corpus:
     name: Real Java Corpus (${{ matrix.name }} ${{ matrix.tag }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -78,6 +80,8 @@ jobs:
             expected_files: "5177"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Checkout ${{ matrix.repo }} (${{ matrix.tag }})
         uses: actions/checkout@v7
         with:
@@ -88,7 +92,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Verify pinned checkout and run corpus round-trip gate
+      - name: Build jux binary
+        run: cargo build --locked -p jux_cli --bin jux
+      - name: Verify pinned checkout and run read-only corpus gates
         env:
           JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
           JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
@@ -96,6 +102,77 @@ jobs:
           test "$(git -C .corpus/input rev-parse HEAD)" = "${{ matrix.sha }}"
           cargo test --locked -p jux_syntax --test java_corpus pinned_external_corpus_round_trips -- --ignored --exact --nocapture
           cargo test --locked -p jux_fmt --test corpus_idempotency pinned_external_corpus_idempotent_and_comment_lossless -- --ignored --exact --nocapture
+      - name: Setup JDK 21 (Temurin) for Guava test toolchain
+        id: guava-java-21
+        if: matrix.name == 'guava'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Setup JDK 24 (Temurin) for Guava Maven runtime
+        id: guava-java-24
+        if: matrix.name == 'guava'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "24"
+      - name: Configure Maven toolchains for Guava (JDK 21 + 24)
+        if: matrix.name == 'guava'
+        env:
+          JDK_21_HOME: ${{ steps.guava-java-21.outputs.path }}
+          JDK_24_HOME: ${{ steps.guava-java-24.outputs.path }}
+        run: |
+          mkdir -p "${HOME}/.m2"
+          cat > "${HOME}/.m2/toolchains.xml" <<EOF
+          <toolchains>
+            <toolchain>
+              <type>jdk</type>
+              <provides>
+                <version>21</version>
+                <vendor>temurin</vendor>
+              </provides>
+              <configuration>
+                <jdkHome>${JDK_21_HOME}</jdkHome>
+              </configuration>
+            </toolchain>
+            <toolchain>
+              <type>jdk</type>
+              <provides>
+                <version>24</version>
+                <vendor>temurin</vendor>
+              </provides>
+              <configuration>
+                <jdkHome>${JDK_24_HOME}</jdkHome>
+              </configuration>
+            </toolchain>
+          </toolchains>
+          EOF
+      - name: Setup JDK 21 (Liberica) additional toolchain for Spring Framework
+        if: matrix.name == 'spring-framework'
+        uses: actions/setup-java@v5
+        with:
+          distribution: liberica
+          java-version: "21"
+      - name: Setup JDK 17 (Liberica) for Spring Framework
+        if: matrix.name == 'spring-framework'
+        uses: actions/setup-java@v5
+        with:
+          distribution: liberica
+          java-version: "17"
+      - name: Setup JDK 17 (Temurin) for Kafka
+        if: matrix.name == 'kafka'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Run M1A native corpus gate (${{ matrix.name }})
+        env:
+          PROJECT: ${{ matrix.name }}
+          JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
+          JUX_BIN: ${{ github.workspace }}/target/debug/jux
+          PINNED_SHA: ${{ matrix.sha }}
+          JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
+        run: bash .github/scripts/m1a-native-gate.sh "$PROJECT" "$JUX_CORPUS_DIR" "$JUX_BIN" "$PINNED_SHA" "$JUX_EXPECTED_FILES"
 
   msrv:
     name: MSRV 1.88.0 (${{ matrix.os }})
