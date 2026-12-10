@@ -6,7 +6,7 @@ use jux_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::comments::has_leading_blank_line;
 use crate::doc::Doc;
-use crate::format::{FormatContext, is_multiline_node};
+use crate::format::{FormatContext, has_leading_blank_line_after, is_multiline_node};
 use crate::options::ImportGroup;
 
 /// Controls whether declaration annotations sit on their own lines or inline.
@@ -30,27 +30,30 @@ pub(super) fn format_source_file<'a>(
 
     let mut parts: Vec<Doc<'a>> = Vec::new();
     let mut i = 0usize;
-    let mut skip_until: Option<Utf8Offset> = None;
+    let mut prev_node: Option<&SyntaxNode> = None;
+    let mut last_protected_end: Option<Utf8Offset> = None;
+    let mut pending_sep: Option<Doc<'a>> = None;
 
     while i < nodes.len() {
         let node = &nodes[i];
-        if let Some(end) = skip_until {
-            if node.text_range().end() <= end {
-                i += 1;
-                continue;
-            }
-            skip_until = None;
-        }
 
-        // Check for a `@formatter:off` protected region starting at this node.
-        if let Some(region) = ctx.starting_protected_region(node) {
-            if !parts.is_empty() {
+        // Check for a `@formatter:off` protected region owned by this top-level list.
+        if let Some(region) = ctx.list_protected_region(node) {
+            if let Some(sep) = pending_sep.take() {
+                parts.push(sep);
+            } else if !parts.is_empty() {
                 parts.push(ctx.b.empty_line());
             }
-            let first_tok = node.first_token();
-            parts.push(ctx.emit_protected_region(first_tok.as_ref(), region));
-            skip_until = Some(region.range.end());
-            i += 1;
+            let emitted = ctx.emit_protected_list_span(&nodes, i, region);
+            parts.push(emitted.doc);
+            last_protected_end = Some(emitted.emitted_end);
+            if let Some(last_idx) = emitted.last_covered_idx {
+                prev_node = Some(&nodes[last_idx]);
+            } else {
+                prev_node = None;
+                pending_sep = emitted.trailing_sep_for_same_item;
+            }
+            i = emitted.next_idx;
             continue;
         }
 
@@ -60,30 +63,37 @@ pub(super) fn format_source_file<'a>(
             while i < nodes.len()
                 && nodes[i].kind() == SyntaxKind::ImportDecl
                 && is_sortable_import(ctx, &nodes[i])
-                && ctx.starting_protected_region(&nodes[i]).is_none()
+                && ctx.list_protected_region(&nodes[i]).is_none()
             {
                 i += 1;
             }
             let import_doc = format_sorted_import_run(ctx, &nodes[run_start..i]);
             if !import_doc.is_empty() {
-                if !parts.is_empty() {
+                if let Some(sep) = pending_sep.take() {
+                    parts.push(sep);
+                } else if !parts.is_empty() {
                     parts.push(ctx.b.empty_line());
                 }
                 parts.push(import_doc);
+                prev_node = Some(&nodes[i - 1]);
+                last_protected_end = None;
             }
             continue;
         }
 
-        if !parts.is_empty() {
+        if let Some(sep) = pending_sep.take() {
+            parts.push(sep);
+        } else if !parts.is_empty() {
             // In JEP 512 compact source files, consecutive simple fields stay compact unless blank-lined.
-            let prev = &nodes[i - 1];
-            if root.kind() == SyntaxKind::CompactCompilationUnit
+            if let Some(prev) = prev_node
+                && root.kind() == SyntaxKind::CompactCompilationUnit
                 && prev.kind() == SyntaxKind::FieldDecl
                 && node.kind() == SyntaxKind::FieldDecl
                 && !is_multiline_node(prev, ctx.src)
                 && !is_multiline_node(node, ctx.src)
                 && !node.first_token().is_some_and(|t| {
-                    has_leading_blank_line(&t) || ctx.comments.has_unformatted_leading_comments(&t)
+                    has_leading_blank_line_after(&t, last_protected_end)
+                        || ctx.comments.has_unformatted_leading_comments(&t)
                 })
             {
                 parts.push(ctx.b.hard_line());
@@ -93,6 +103,8 @@ pub(super) fn format_source_file<'a>(
         }
 
         parts.push(ctx.format_node(node));
+        prev_node = Some(node);
+        last_protected_end = None;
         i += 1;
     }
 
@@ -600,11 +612,28 @@ fn format_braced_member_body<'a>(
     }
 
     let mut body_parts = Vec::new();
+    let mut emitted_end: Option<Utf8Offset> = None;
     if !members.is_empty() {
-        body_parts.push(ctx.format_statement_like_list(&members, blank_line_between));
+        let (list_doc, list_end) =
+            ctx.format_statement_like_list_with_end(&members, blank_line_between);
+        body_parts.push(list_doc);
+        emitted_end = list_end;
     }
     for t in &extra_tokens {
-        body_parts.push(ctx.token(t));
+        if emitted_end.is_none_or(|end| t.text_range().end() > end) {
+            body_parts.push(ctx.token(t));
+        }
+    }
+
+    if rbrace
+        .as_ref()
+        .is_some_and(|rb| emitted_end.is_some_and(|end| rb.text_range().end() <= end))
+    {
+        return ctx.b.concat([
+            lbrace_doc,
+            ctx.b
+                .indent(ctx.b.concat([ctx.b.hard_line(), ctx.b.concat(body_parts)])),
+        ]);
     }
 
     let rbrace_doc = if let Some(rb) = rbrace {
@@ -757,14 +786,29 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
         body_parts.push(ctx.token(&s));
     }
 
+    let mut emitted_end: Option<Utf8Offset> = None;
     if !members.is_empty() {
         if !constants.is_empty() || !body_parts.is_empty() {
             body_parts.push(ctx.b.empty_line());
         }
         let src = ctx.src;
-        body_parts.push(ctx.format_statement_like_list(&members, |prev, curr| {
-            should_blank_line_members(prev, curr, src)
-        }));
+        let (list_doc, list_end) = ctx
+            .format_statement_like_list_with_end(&members, |prev, curr| {
+                should_blank_line_members(prev, curr, src)
+            });
+        body_parts.push(list_doc);
+        emitted_end = list_end;
+    }
+
+    if rbrace
+        .as_ref()
+        .is_some_and(|rb| emitted_end.is_some_and(|end| rb.text_range().end() <= end))
+    {
+        return ctx.b.concat([
+            lbrace_doc,
+            ctx.b
+                .indent(ctx.b.concat([ctx.b.hard_line(), ctx.b.concat(body_parts)])),
+        ]);
     }
 
     let rbrace_doc = if let Some(rb) = rbrace {

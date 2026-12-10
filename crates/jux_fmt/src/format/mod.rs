@@ -8,9 +8,26 @@ mod ty;
 use jux_base::{Utf8Offset, Utf8Range};
 use jux_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, SyntaxTrivia};
 
-use crate::comments::{CommentsTracker, ProtectedRegion, has_leading_blank_line};
+use crate::comments::{CommentsTracker, ProtectedRegion};
 use crate::doc::{Doc, DocBuilder};
 use crate::options::FormatOptions;
+
+/// Result of emitting a `@formatter:off` protected span within a sibling list.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProtectedEmitResult<'a> {
+    /// Rendered document for leading comments before the span, the verbatim span itself,
+    /// and any trailing comments strictly after the span.
+    pub(super) doc: Doc<'a>,
+    /// Index of the next unprocessed sibling in `items`.
+    pub(super) next_idx: usize,
+    /// Last sibling completely covered by the emitted span, or `None` when the region
+    /// ended strictly before `items[idx]`'s first token.
+    pub(super) last_covered_idx: Option<usize>,
+    /// Exclusive UTF-8 byte end of the emitted verbatim slice.
+    pub(super) emitted_end: Utf8Offset,
+    /// Separator to insert before `items[next_idx]` when `last_covered_idx` is `None`.
+    pub(super) trailing_sep_for_same_item: Option<Doc<'a>>,
+}
 
 /// Shared context passed through CST formatting functions.
 pub(crate) struct FormatContext<'a, 'src> {
@@ -78,6 +95,12 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         // region, emit its trimmed source verbatim and account for all enclosed comments.
         let text_range = node.text_range();
         if !text_range.is_empty() && self.is_entirely_protected(text_range) {
+            return self.format_verbatim_node(node);
+        }
+
+        // If an unformatted protected region starts inside a `Block` and covers its closing
+        // `}`, emit the block verbatim so `stmt::format_block` cannot emit a duplicate `}`.
+        if node.kind() == SyntaxKind::Block && self.block_close_covered_by_protected(node) {
             return self.format_verbatim_node(node);
         }
 
@@ -291,42 +314,196 @@ impl<'a, 'src> FormatContext<'a, 'src> {
             .any(|r| r.range.start() <= range.start() && range.end() <= r.range.end())
     }
 
-    /// Checks if any unformatted protected region starts within `node`'s leading trivia
-    /// (before `node.text_range().start()`), returning it if found.
-    pub(super) fn starting_protected_region(&self, node: &SyntaxNode) -> Option<ProtectedRegion> {
-        let full_start = node.full_range().start();
-        let text_start = node.text_range().start();
-        self.comments.protected_regions().iter().copied().find(|r| {
-            r.range.start() >= full_start
-                && r.range.start() < text_start
+    fn has_non_whitespace_in(&self, start: Utf8Offset, end: Utf8Offset) -> bool {
+        if end <= start {
+            return false;
+        }
+        Utf8Range::new(start, end)
+            .slice(self.src)
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn block_close_covered_by_protected(&self, node: &SyntaxNode) -> bool {
+        let Some(rbrace) = node
+            .child_tokens()
+            .filter(|t| t.kind() == SyntaxKind::RBrace)
+            .last()
+        else {
+            return false;
+        };
+        let block_start = node.full_range().start();
+        let rbrace_end = rbrace.text_range().end();
+        self.comments.protected_regions().iter().any(|r| {
+            r.range.start() >= block_start
+                && r.range.start() < rbrace_end
+                && r.range.end() >= rbrace_end
                 && self.comments.is_unformatted(r.range.start())
         })
     }
 
-    /// Formats a `@formatter:off` ... `@formatter:on` protected region starting within
-    /// `first_elem`'s leading trivia, emitting any comments strictly before `@formatter:off`
-    /// first and then the verbatim protected slice.
-    pub(super) fn emit_protected_region(
+    /// Returns the first unformatted `@formatter:off` protected region that must be
+    /// owned by the sibling list containing `node`:
+    /// - any unformatted region starting in `node`'s leading trivia, OR
+    /// - any unformatted region starting inside `node` (or its trailing trivia) whose
+    ///   protected content extends past `node.text_range().end()` into non-whitespace
+    ///   outside `node`, so `node` alone cannot own the cross-boundary span.
+    pub(super) fn list_protected_region(&self, node: &SyntaxNode) -> Option<ProtectedRegion> {
+        let full = node.full_range();
+        let text = node.text_range();
+        self.comments.protected_regions().iter().copied().find(|r| {
+            let start = r.range.start();
+            if start < full.start() || start >= full.end() || !self.comments.is_unformatted(start) {
+                return false;
+            }
+            start < text.start() || self.has_non_whitespace_in(text.end(), r.range.end())
+        })
+    }
+
+    /// Emits a `@formatter:off` protected span starting at or lifted to `items[idx]`,
+    /// advancing only past siblings whose tokens are completely covered by the emitted
+    /// byte range.
+    ///
+    /// When the protected region ends in the middle of an intersecting sibling, the
+    /// emitted byte span is conservatively expanded to that sibling's `text_range().end()`
+    /// so no half-formatted expression or dropped suffix can occur. Leading comments
+    /// before the emitted span and trailing comments after it are preserved via the
+    /// normal comment tracker.
+    pub(super) fn emit_protected_list_span(
         &mut self,
-        first_token: Option<&SyntaxToken>,
+        items: &[SyntaxNode],
+        idx: usize,
         region: ProtectedRegion,
-    ) -> Doc<'a> {
+    ) -> ProtectedEmitResult<'a> {
+        let item = &items[idx];
+        let item_text = item.text_range();
+        let started_in_leading = region.range.start() < item_text.start();
+        let emit_start = if started_in_leading {
+            region.range.start()
+        } else {
+            item_text.start()
+        };
+
+        // Comment-only protected zone completely before `item`'s first token:
+        // emit the protected comments without skipping `item`.
+        if started_in_leading && region.range.end() <= item_text.start() {
+            let mut parts = Vec::new();
+            let first_tok = item.first_token();
+            if let Some(tok) = first_tok.as_ref() {
+                let before = self.format_leading_comments_before(tok, emit_start, true);
+                if !before.is_empty() {
+                    parts.push(before);
+                }
+            }
+            let emit_end = region.range.end();
+            let span = Utf8Range::new(emit_start, emit_end);
+            self.comments.mark_range_formatted(span);
+            let raw = self.slice(span);
+            parts.push(self.b.verbatim(raw));
+            let sep = first_tok.as_ref().map_or_else(
+                || self.b.hard_line(),
+                |tok| self.separator_after_protected_in_leading_trivia(tok, emit_end, raw),
+            );
+            return ProtectedEmitResult {
+                doc: self.b.concat(parts),
+                next_idx: idx,
+                last_covered_idx: None,
+                emitted_end: emit_end,
+                trailing_sep_for_same_item: Some(sep),
+            };
+        }
+
+        // Expand `emit_end` to a fixed point so every partially overlapped sibling is
+        // copied through its token end and any chained protected region starting within
+        // the covered span or the final covered sibling's trailing trivia is absorbed.
+        let mut emit_end = region.range.end().max(item_text.end());
+        let mut end_idx = idx;
+        loop {
+            let prev_end = emit_end;
+
+            while end_idx + 1 < items.len() && items[end_idx + 1].text_range().start() < emit_end {
+                end_idx += 1;
+            }
+
+            let last_text_end = items[end_idx].text_range().end();
+            if emit_end < last_text_end {
+                emit_end = last_text_end;
+            }
+
+            let absorb_limit = emit_end.max(items[end_idx].full_range().end());
+            for other in self.comments.protected_regions() {
+                if other.range.start() >= emit_start
+                    && other.range.start() < absorb_limit
+                    && other.range.end() > emit_end
+                {
+                    emit_end = other.range.end();
+                }
+            }
+
+            if emit_end == prev_end {
+                break;
+            }
+        }
+
         let mut parts = Vec::new();
-        if let Some(tok) = first_token {
-            let before = self.format_leading_comments_before(tok, region.range.start(), true);
+        if let Some(tok) = item.first_token() {
+            let before = self.format_leading_comments_before(&tok, emit_start, true);
             if !before.is_empty() {
                 parts.push(before);
             }
         }
-        self.comments.mark_range_formatted(region.range);
-        let raw = self.slice(region.range);
-        // Strip a single trailing newline if the unclosed region ran to EOF.
+
+        let span = Utf8Range::new(emit_start, emit_end);
+        self.comments.mark_range_formatted(span);
+        let raw = self.slice(span);
+        // Strip a single trailing newline if an unclosed region ran to EOF.
         let trimmed = raw
             .strip_suffix("\r\n")
             .or_else(|| raw.strip_suffix('\n'))
             .unwrap_or(raw);
         parts.push(self.b.verbatim(trimmed));
-        self.b.concat(parts)
+
+        if let Some(last_tok) = items[end_idx].last_token() {
+            let after = self.format_trailing_comments(&last_tok);
+            if !after.is_empty() {
+                parts.push(after);
+            }
+        }
+
+        ProtectedEmitResult {
+            doc: self.b.concat(parts),
+            next_idx: end_idx + 1,
+            last_covered_idx: Some(end_idx),
+            emitted_end: emit_end,
+            trailing_sep_for_same_item: None,
+        }
+    }
+
+    fn separator_after_protected_in_leading_trivia(
+        &self,
+        tok: &SyntaxToken,
+        protected_end: Utf8Offset,
+        raw_protected: &str,
+    ) -> Doc<'a> {
+        let mut newlines = 0usize;
+        for piece in tok.leading_trivia() {
+            if piece.range().start() < protected_end {
+                continue;
+            }
+            match piece.kind() {
+                SyntaxKind::Newline => {
+                    newlines += 1;
+                }
+                SyntaxKind::Whitespace => {}
+                _ => break,
+            }
+        }
+        if newlines >= 2 {
+            self.b.empty_line()
+        } else if newlines >= 1 || !raw_protected.ends_with("*/") {
+            self.b.hard_line()
+        } else {
+            self.b.space()
+        }
     }
 
     /// Emits all unformatted leading comments on `tok` whose byte start is `< limit`.
@@ -581,26 +758,35 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         items: &[SyntaxNode],
         blank_line_between: impl Fn(&SyntaxNode, &SyntaxNode) -> bool,
     ) -> Doc<'a> {
+        self.format_statement_like_list_with_end(items, blank_line_between)
+            .0
+    }
+
+    /// Formats a statement/member list and also returns the furthest exclusive UTF-8 byte
+    /// offset covered by any emitted `@formatter:off` verbatim span, so braced containers
+    /// can suppress emitting a closing delimiter that was already copied verbatim.
+    pub(super) fn format_statement_like_list_with_end(
+        &mut self,
+        items: &[SyntaxNode],
+        blank_line_between: impl Fn(&SyntaxNode, &SyntaxNode) -> bool,
+    ) -> (Doc<'a>, Option<Utf8Offset>) {
         let mut parts = Vec::new();
         let mut prev_node: Option<&SyntaxNode> = None;
-        let mut skip_until: Option<Utf8Offset> = None;
+        let mut last_protected_end: Option<Utf8Offset> = None;
+        let mut max_protected_end: Option<Utf8Offset> = None;
+        let mut pending_sep: Option<Doc<'a>> = None;
         let mut idx = 0usize;
 
         while idx < items.len() {
             let item = &items[idx];
-            if let Some(end) = skip_until {
-                if item.text_range().end() <= end {
-                    idx += 1;
-                    continue;
-                }
-                skip_until = None;
-            }
 
-            if let Some(prev) = prev_node {
+            if let Some(sep) = pending_sep.take() {
+                parts.push(sep);
+            } else if let Some(prev) = prev_node {
                 let want_blank = blank_line_between(prev, item)
                     || item
                         .first_token()
-                        .is_some_and(|t| has_leading_blank_line(&t));
+                        .is_some_and(|t| has_leading_blank_line_after(&t, last_protected_end));
                 if want_blank {
                     parts.push(self.b.empty_line());
                 } else {
@@ -608,12 +794,20 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                 }
             }
 
-            if let Some(region) = self.starting_protected_region(item) {
-                let first_tok = item.first_token();
-                parts.push(self.emit_protected_region(first_tok.as_ref(), region));
-                skip_until = Some(region.range.end());
-                prev_node = Some(item);
-                idx += 1;
+            if let Some(region) = self.list_protected_region(item) {
+                let emitted = self.emit_protected_list_span(items, idx, region);
+                parts.push(emitted.doc);
+                last_protected_end = Some(emitted.emitted_end);
+                max_protected_end = Some(
+                    max_protected_end.map_or(emitted.emitted_end, |m| m.max(emitted.emitted_end)),
+                );
+                if let Some(last_idx) = emitted.last_covered_idx {
+                    prev_node = Some(&items[last_idx]);
+                } else {
+                    prev_node = None;
+                    pending_sep = emitted.trailing_sep_for_same_item;
+                }
+                idx = emitted.next_idx;
                 continue;
             }
 
@@ -623,9 +817,7 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                 let mut end_idx = idx;
                 while end_idx + 1 < items.len()
                     && items[end_idx + 1].kind() == SyntaxKind::Error
-                    && self
-                        .starting_protected_region(&items[end_idx + 1])
-                        .is_none()
+                    && self.list_protected_region(&items[end_idx + 1]).is_none()
                 {
                     end_idx += 1;
                 }
@@ -643,16 +835,18 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                     .map_or(Doc::Empty, |t| self.format_trailing_comments(&t));
                 parts.push(self.b.concat([leading, body, trailing]));
                 prev_node = Some(last_err);
+                last_protected_end = None;
                 idx = end_idx + 1;
                 continue;
             }
 
             parts.push(self.format_node(item));
             prev_node = Some(item);
+            last_protected_end = None;
             idx += 1;
         }
 
-        self.b.concat(parts)
+        (self.b.concat(parts), max_protected_end)
     }
 
     /// Formats a delimited comma-separated list `(a, b, c)` or `<A, B>` cleanly with
@@ -753,6 +947,30 @@ impl<'a, 'src> FormatContext<'a, 'src> {
             close_doc,
         ]))
     }
+}
+
+/// Returns `true` if `tok`'s leading trivia after `after` (or from the start when
+/// `after` is `None`) begins with at least one blank line before the next comment or token.
+pub(super) fn has_leading_blank_line_after(tok: &SyntaxToken, after: Option<Utf8Offset>) -> bool {
+    let mut newlines = 0usize;
+    for piece in tok.leading_trivia() {
+        if let Some(limit) = after
+            && piece.range().start() < limit
+        {
+            continue;
+        }
+        match piece.kind() {
+            SyntaxKind::Newline => {
+                newlines += 1;
+                if newlines >= 2 {
+                    return true;
+                }
+            }
+            SyntaxKind::Whitespace => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Checks whether a CST node represents a single-line construct (contains no newlines in its source).

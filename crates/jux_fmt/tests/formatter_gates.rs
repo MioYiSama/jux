@@ -445,6 +445,570 @@ fn formatter_off_on_protection_zones_stay_verbatim_and_idempotent() {
     assert!(formatted.contains("{0,   0,   1},"));
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProtectedBoundaryCase {
+    name: &'static str,
+    src: &'static str,
+    protected_slice: &'static str,
+    closed: bool,
+    expected_formatted_siblings: &'static [&'static str],
+    expected_once_fragments: &'static [&'static str],
+    expected_classes: usize,
+    expected_fields: usize,
+    expected_methods: usize,
+}
+
+fn non_trivia_tokens(node: &jux_syntax::SyntaxNode) -> Vec<String> {
+    node.descendants_with_tokens()
+        .filter_map(|elem| match elem {
+            jux_syntax::SyntaxElement::Token(tok) if tok.kind() != jux_syntax::SyntaxKind::Eof => {
+                Some(tok.text().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_protected_boundary_cases(cases: &[ProtectedBoundaryCase]) {
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+
+    for case in cases {
+        assert!(
+            case.src.contains(case.protected_slice),
+            "[{}] test fixture bug: src does not contain expected protected_slice",
+            case.name
+        );
+
+        let original_parsed = jux_syntax::parse(case.src, jux_syntax::ParseMode::Full);
+        assert!(
+            original_parsed.errors().is_empty(),
+            "[{}] test fixture must be valid Java: {:?}",
+            case.name,
+            original_parsed.errors()
+        );
+        let original_tokens = non_trivia_tokens(&original_parsed.syntax());
+
+        let formatted = format_and_verify_idempotent(case.src, &opts);
+
+        assert_eq!(
+            formatted.matches(case.protected_slice).count(),
+            1,
+            "[{}] protected slice must appear exactly once:\n--- EXPECTED SLICE ---\n{}\n--- OUTPUT ---\n{}",
+            case.name,
+            case.protected_slice,
+            formatted
+        );
+        assert_eq!(
+            formatted.matches("@formatter:off").count(),
+            1,
+            "[{}] @formatter:off marker must appear exactly once:\n{formatted}",
+            case.name
+        );
+        if case.closed {
+            assert!(case.protected_slice.contains("@formatter:off"));
+            assert!(case.protected_slice.contains("@formatter:on"));
+            assert_eq!(
+                formatted.matches("@formatter:on").count(),
+                1,
+                "[{}] @formatter:on marker must appear exactly once:\n{formatted}",
+                case.name
+            );
+        }
+
+        for sibling in case.expected_formatted_siblings {
+            assert!(
+                formatted.contains(sibling),
+                "[{}] outside sibling was not formatted as expected `{sibling}`:\n{formatted}",
+                case.name
+            );
+        }
+
+        for fragment in case.expected_once_fragments {
+            assert_eq!(
+                formatted.matches(fragment).count(),
+                1,
+                "[{}] expected fragment `{fragment}` exactly once:\n{formatted}",
+                case.name
+            );
+        }
+
+        let reparsed = jux_syntax::parse(&formatted, jux_syntax::ParseMode::Full);
+        assert!(
+            reparsed.errors().is_empty(),
+            "[{}] reparsed formatted output has syntax errors: {:?}\n{formatted}",
+            case.name,
+            reparsed.errors()
+        );
+
+        let root = reparsed.syntax();
+        let classes = root
+            .descendants()
+            .filter(|n| n.kind() == jux_syntax::SyntaxKind::ClassDecl)
+            .count();
+        let fields = root
+            .descendants()
+            .filter(|n| n.kind() == jux_syntax::SyntaxKind::FieldDecl)
+            .count();
+        let methods = root
+            .descendants()
+            .filter(|n| n.kind() == jux_syntax::SyntaxKind::MethodDecl)
+            .count();
+        assert_eq!(
+            classes, case.expected_classes,
+            "[{}] class count mismatch:\n{formatted}",
+            case.name
+        );
+        assert_eq!(
+            fields, case.expected_fields,
+            "[{}] field count mismatch:\n{formatted}",
+            case.name
+        );
+        assert_eq!(
+            methods, case.expected_methods,
+            "[{}] method count mismatch:\n{formatted}",
+            case.name
+        );
+        assert_eq!(
+            non_trivia_tokens(&root),
+            original_tokens,
+            "[{}] non-trivia token stream changed (dropped or duplicated tokens!):\n{formatted}",
+            case.name
+        );
+    }
+}
+
+const PROTECTED_BOUNDARY_CASES: &[ProtectedBoundaryCase] = &[
+    ProtectedBoundaryCase {
+        name: "a_split_field_declaration",
+        src: concat!(
+            "public class SplitField {\n",
+            "  int   before=0;\n",
+            "  // leading note before off\n",
+            "  // @formatter:off\n",
+            "  int   x   =\n",
+            "  // @formatter:on\n",
+            "      1; // trailing note after field\n",
+            "  int   after=2;\n",
+            "}\n",
+        ),
+        protected_slice: "// @formatter:off\n  int   x   =\n  // @formatter:on",
+        closed: true,
+        expected_formatted_siblings: &["  int before = 0;", "  int after = 2;"],
+        expected_once_fragments: &[
+            "// leading note before off",
+            "1;",
+            "// trailing note after field",
+        ],
+        expected_classes: 1,
+        expected_fields: 3,
+        expected_methods: 0,
+    },
+    ProtectedBoundaryCase {
+        name: "b_top_level_class_cross_boundary",
+        src: concat!(
+            "package   com.example;\n",
+            "\n",
+            "// @formatter:off\n",
+            "public   class   TopCross {\n",
+            "  int   raw=   1;\n",
+            "  // @formatter:on\n",
+            "  int   inside=2;\n",
+            "  int   value(){return   42;}\n",
+            "}\n",
+            "\n",
+            "class   Sibling{int   z=3;}\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\n",
+            "public   class   TopCross {\n",
+            "  int   raw=   1;\n",
+            "  // @formatter:on",
+        ),
+        closed: true,
+        expected_formatted_siblings: &["package com.example;", "class Sibling {\n  int z = 3;\n}"],
+        expected_once_fragments: &["inside", "value", "42"],
+        expected_classes: 2,
+        expected_fields: 3,
+        expected_methods: 1,
+    },
+    ProtectedBoundaryCase {
+        name: "c_member_to_next_member_crlf_unicode",
+        src: concat!(
+            "public class MultiMember {\r\n",
+            "  int   before=1;\r\n",
+            "  // 前导中文注释\r\n",
+            "  // @formatter:off\r\n",
+            "  int   first=   10;\r\n",
+            "  int   second   =\r\n",
+            "  // 保护结束 🚀 @formatter:on\r\n",
+            "      20; // 尾随中文注释\r\n",
+            "  int   after=30;\r\n",
+            "}\r\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\r\n",
+            "  int   first=   10;\r\n",
+            "  int   second   =\r\n",
+            "  // 保护结束 🚀 @formatter:on",
+        ),
+        closed: true,
+        expected_formatted_siblings: &["  int before = 1;\r\n", "  int after = 30;\r\n"],
+        expected_once_fragments: &["// 前导中文注释", "second", "20;", "// 尾随中文注释"],
+        expected_classes: 1,
+        expected_fields: 4,
+        expected_methods: 0,
+    },
+    ProtectedBoundaryCase {
+        name: "d_multi_complete_siblings",
+        src: concat!(
+            "public class MultiSibling {\n",
+            "  int   before=0;\n",
+            "  // @formatter:off\n",
+            "  int   a=   1;\n",
+            "  int   b=   2;\n",
+            "  void   keepRaw(){int   k=   3;}\n",
+            "  // @formatter:on\n",
+            "  int   after=4;\n",
+            "}\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\n",
+            "  int   a=   1;\n",
+            "  int   b=   2;\n",
+            "  void   keepRaw(){int   k=   3;}\n",
+            "  // @formatter:on",
+        ),
+        closed: true,
+        expected_formatted_siblings: &["  int before = 0;", "  int after = 4;"],
+        expected_once_fragments: &["keepRaw", "int   a=   1;", "int   b=   2;"],
+        expected_classes: 1,
+        expected_fields: 4,
+        expected_methods: 1,
+    },
+    ProtectedBoundaryCase {
+        name: "e1_unclosed_to_eof_top_level",
+        src: concat!(
+            "class   Before{int   a=1;}\n",
+            "\n",
+            "// @formatter:off\n",
+            "class   UnclosedTop {\n",
+            "  int   raw=   9;\n",
+            "  int   calc(){return   7;}\n",
+            "}\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\n",
+            "class   UnclosedTop {\n",
+            "  int   raw=   9;\n",
+            "  int   calc(){return   7;}\n",
+            "}",
+        ),
+        closed: false,
+        expected_formatted_siblings: &["class Before {\n  int a = 1;\n}"],
+        expected_once_fragments: &["UnclosedTop", "calc", "7"],
+        expected_classes: 2,
+        expected_fields: 2,
+        expected_methods: 1,
+    },
+    ProtectedBoundaryCase {
+        name: "e2_unclosed_to_eof_inside_class_body",
+        src: concat!(
+            "public class UnclosedMember {\n",
+            "  int   before=1;\n",
+            "  // @formatter:off\n",
+            "  int   raw=   2;\n",
+            "  int   tail(){return   3;}\n",
+            "}\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\n",
+            "  int   raw=   2;\n",
+            "  int   tail(){return   3;}\n",
+            "}",
+        ),
+        closed: false,
+        expected_formatted_siblings: &["  int before = 1;"],
+        expected_once_fragments: &["tail", "3"],
+        expected_classes: 1,
+        expected_fields: 2,
+        expected_methods: 1,
+    },
+    ProtectedBoundaryCase {
+        name: "f_statement_split_inside_method",
+        src: concat!(
+            "public class StmtSplit {\n",
+            "  void run() {\n",
+            "    int   before=1;\n",
+            "    // @formatter:off\n",
+            "    int   x   =\n",
+            "    // @formatter:on\n",
+            "        2;\n",
+            "    int   after=3;\n",
+            "  }\n",
+            "}\n",
+        ),
+        protected_slice: "// @formatter:off\n    int   x   =\n    // @formatter:on",
+        closed: true,
+        expected_formatted_siblings: &["    int before = 1;", "    int after = 3;"],
+        expected_once_fragments: &["2;"],
+        expected_classes: 1,
+        expected_fields: 0,
+        expected_methods: 1,
+    },
+    ProtectedBoundaryCase {
+        name: "g_cross_nested_methods_lifted_to_class_body",
+        src: concat!(
+            "public class CrossMethods {\n",
+            "  int   before=1;\n",
+            "  void   a() {\n",
+            "    int   a0=0;\n",
+            "    // @formatter:off\n",
+            "    int   a1=   1;\n",
+            "  }\n",
+            "  void   b() {\n",
+            "    int   b0=   2;\n",
+            "    // @formatter:on\n",
+            "    int   b1=3;\n",
+            "  }\n",
+            "  int   after=4;\n",
+            "}\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\n",
+            "    int   a1=   1;\n",
+            "  }\n",
+            "  void   b() {\n",
+            "    int   b0=   2;\n",
+            "    // @formatter:on",
+        ),
+        closed: true,
+        expected_formatted_siblings: &["  int before = 1;", "  int after = 4;"],
+        expected_once_fragments: &["a0", "b1"],
+        expected_classes: 1,
+        expected_fields: 2,
+        expected_methods: 2,
+    },
+    ProtectedBoundaryCase {
+        name: "h_unclosed_to_eof_inside_method_block",
+        src: concat!(
+            "public class UnclosedBlock {\n",
+            "  int   before=1;\n",
+            "  void   run() {\n",
+            "    int   x=2;\n",
+            "    // @formatter:off\n",
+            "    int   raw=   3;\n",
+            "  }\n",
+            "  int   tail=4;\n",
+            "}\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\n",
+            "    int   raw=   3;\n",
+            "  }\n",
+            "  int   tail=4;\n",
+            "}",
+        ),
+        closed: false,
+        expected_formatted_siblings: &["  int before = 1;"],
+        expected_once_fragments: &["tail", "4"],
+        expected_classes: 1,
+        expected_fields: 2,
+        expected_methods: 1,
+    },
+];
+
+#[test]
+fn protected_boundary_crossing_preserves_every_fragment_once() {
+    assert_protected_boundary_cases(PROTECTED_BOUNDARY_CASES);
+}
+
+const PROTECTED_BOUNDARY_EDGE_CASES: &[ProtectedBoundaryCase] = &[
+    ProtectedBoundaryCase {
+        name: "comment_only_protected_before_field",
+        src: concat!(
+            "public class CommentOnly {\n",
+            "  int   before=0;\n",
+            "  // @formatter:off\n",
+            "  // raw   comment   spacing\n",
+            "  // @formatter:on\n",
+            "  int   after=1;\n",
+            "}\n",
+        ),
+        protected_slice: "// @formatter:off\n  // raw   comment   spacing\n  // @formatter:on",
+        closed: true,
+        expected_formatted_siblings: &["  int before = 0;", "  int after = 1;"],
+        expected_once_fragments: &["// raw   comment   spacing"],
+        expected_classes: 1,
+        expected_fields: 2,
+        expected_methods: 0,
+    },
+    ProtectedBoundaryCase {
+        name: "unclosed_inside_class_followed_by_sibling_class",
+        src: concat!(
+            "class   First{int   a=1;}\n",
+            "\n",
+            "class   Middle {\n",
+            "  int   m1=2;\n",
+            "  // @formatter:off\n",
+            "  int   m2=   3;\n",
+            "}\n",
+            "\n",
+            "class   Last {\n",
+            "  int   z=   4;\n",
+            "}\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\n",
+            "  int   m2=   3;\n",
+            "}\n",
+            "\n",
+            "class   Last {\n",
+            "  int   z=   4;\n",
+            "}",
+        ),
+        closed: false,
+        expected_formatted_siblings: &["class First {\n  int a = 1;\n}"],
+        expected_once_fragments: &["Middle", "Last", "m2", "4"],
+        expected_classes: 3,
+        expected_fields: 4,
+        expected_methods: 0,
+    },
+    ProtectedBoundaryCase {
+        name: "jep512_compact_source_unclosed_in_main_block",
+        src: concat!(
+            "int   before=1;\n",
+            "\n",
+            "void   main() {\n",
+            "  int   x=2;\n",
+            "  // @formatter:off\n",
+            "  int   raw=   3;\n",
+            "}\n",
+        ),
+        protected_slice: "// @formatter:off\n  int   raw=   3;\n}",
+        closed: false,
+        expected_formatted_siblings: &["int before = 1;"],
+        expected_once_fragments: &["main", "raw", "3"],
+        expected_classes: 0,
+        expected_fields: 1,
+        expected_methods: 1,
+    },
+    ProtectedBoundaryCase {
+        name: "if_block_escaping_to_next_statement",
+        src: concat!(
+            "public class IfEscape {\n",
+            "  void run(boolean flag) {\n",
+            "    int   before=1;\n",
+            "    if (flag) {\n",
+            "      // @formatter:off\n",
+            "      int   a=   2;\n",
+            "    }\n",
+            "    int   b=   3;\n",
+            "    // @formatter:on\n",
+            "    int   after=4;\n",
+            "  }\n",
+            "}\n",
+        ),
+        protected_slice: concat!(
+            "// @formatter:off\n",
+            "      int   a=   2;\n",
+            "    }\n",
+            "    int   b=   3;\n",
+            "    // @formatter:on",
+        ),
+        closed: true,
+        expected_formatted_siblings: &["    int before = 1;", "    int after = 4;"],
+        expected_once_fragments: &["if (flag)", "int   b=   3;"],
+        expected_classes: 1,
+        expected_fields: 0,
+        expected_methods: 1,
+    },
+    ProtectedBoundaryCase {
+        name: "trailing_off_comment_on_field",
+        src: concat!(
+            "public class TrailingOff {\n",
+            "  int   before=0;\n",
+            "  int   a=1; // @formatter:off\n",
+            "  int   b=   2;\n",
+            "  // @formatter:on\n",
+            "  int   after=3;\n",
+            "}\n",
+        ),
+        protected_slice: "// @formatter:off\n  int   b=   2;\n  // @formatter:on",
+        closed: true,
+        expected_formatted_siblings: &["  int before = 0;", "  int after = 3;"],
+        expected_once_fragments: &["int   a=1;", "int   b=   2;"],
+        expected_classes: 1,
+        expected_fields: 4,
+        expected_methods: 0,
+    },
+    ProtectedBoundaryCase {
+        name: "unclosed_inside_enum_members",
+        src: concat!(
+            "public enum Status {\n",
+            "  OK,\n",
+            "  ERR;\n",
+            "\n",
+            "  int   before=1;\n",
+            "  // @formatter:off\n",
+            "  int   raw=   2;\n",
+            "}\n",
+        ),
+        protected_slice: "// @formatter:off\n  int   raw=   2;\n}",
+        closed: false,
+        expected_formatted_siblings: &["  int before = 1;"],
+        expected_once_fragments: &["OK", "ERR", "raw"],
+        expected_classes: 0,
+        expected_fields: 2,
+        expected_methods: 0,
+    },
+];
+
+#[test]
+fn protected_boundary_edge_cases_comment_only_chained_compact_and_enum() {
+    assert_protected_boundary_cases(PROTECTED_BOUNDARY_EDGE_CASES);
+
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    // Chained regions: a split field whose trailing trivia starts a second protected zone.
+    let chained = concat!(
+        "public class Chained {\n",
+        "  int   before=0;\n",
+        "  // @formatter:off\n",
+        "  int   x   =\n",
+        "  // @formatter:on\n",
+        "      1; // @formatter:off\n",
+        "  int   y=   2;\n",
+        "  // @formatter:on\n",
+        "  int   after=3;\n",
+        "}\n",
+    );
+    let chained_orig =
+        non_trivia_tokens(&jux_syntax::parse(chained, jux_syntax::ParseMode::Full).syntax());
+    let chained_out = format_and_verify_idempotent(chained, &opts);
+    assert!(chained_out.contains("  int before = 0;"));
+    assert!(chained_out.contains("  int after = 3;"));
+    assert_eq!(chained_out.matches("@formatter:off").count(), 2);
+    assert_eq!(chained_out.matches("@formatter:on").count(), 2);
+    assert_eq!(
+        chained_out
+            .matches("// @formatter:off\n  int   x   =\n  // @formatter:on")
+            .count(),
+        1
+    );
+    assert_eq!(
+        chained_out
+            .matches("// @formatter:off\n  int   y=   2;\n  // @formatter:on")
+            .count(),
+        1
+    );
+    let chained_reparsed = jux_syntax::parse(&chained_out, jux_syntax::ParseMode::Full);
+    assert!(
+        chained_reparsed.errors().is_empty(),
+        "chained reparsed errors: {:?}\n{chained_out}",
+        chained_reparsed.errors()
+    );
+    assert_eq!(non_trivia_tokens(&chained_reparsed.syntax()), chained_orig);
+}
+
 #[test]
 fn error_nodes_are_preserved_verbatim_while_valid_siblings_format() {
     let broken = r"public class Partial {
