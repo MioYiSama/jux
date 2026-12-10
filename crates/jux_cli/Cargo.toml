@@ -19,12 +19,10 @@ clap.workspace = true
 ignore.workspace = true
 jux_fmt.workspace = true
 similar.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 tikv-jemallocator.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 mimalloc.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
