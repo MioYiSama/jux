@@ -461,7 +461,8 @@ fn safe_target_rejects_readonly_java_file() {
     let file = tmp.path().join("ReadOnly.java");
     fs::write(&file, UNFORMATTED_JAVA.as_bytes()).expect("write ReadOnly.java");
 
-    let mut perms = fs::metadata(&file).expect("metadata").permissions();
+    let original_permissions = fs::metadata(&file).expect("metadata").permissions();
+    let mut perms = original_permissions.clone();
     perms.set_readonly(true);
     fs::set_permissions(&file, perms).expect("set readonly");
 
@@ -475,17 +476,7 @@ fn safe_target_rejects_readonly_java_file() {
     let entries = dir_entry_names(tmp.path());
 
     // Restore writable permission so TempDir cleanup works on all platforms.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("restore writable");
-    }
-    #[cfg(not(unix))]
-    {
-        let mut restore = fs::metadata(&file).expect("metadata").permissions();
-        restore.set_readonly(false);
-        fs::set_permissions(&file, restore).expect("restore writable");
-    }
+    fs::set_permissions(&file, original_permissions).expect("restore permissions");
 
     assert_eq!(
         out.status.code(),

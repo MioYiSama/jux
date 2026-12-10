@@ -593,18 +593,12 @@ mod tests {
         names
     }
 
-    fn make_writable(path: &Path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("restore writable");
-        }
-        #[cfg(not(unix))]
-        {
-            let mut perms = fs::metadata(path).expect("metadata").permissions();
-            perms.set_readonly(false);
-            fs::set_permissions(path, perms).expect("restore writable");
-        }
+    fn set_readonly(path: &Path) -> fs::Permissions {
+        let original = fs::metadata(path).expect("metadata").permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(path, readonly).expect("set readonly");
+        original
     }
 
     fn default_test_args() -> FmtArgs {
@@ -682,16 +676,14 @@ mod tests {
         let original = b"class ReadOnly{int x=1;}\n";
         fs::write(&path, original).expect("write readonly target");
 
-        let mut perms = fs::metadata(&path).expect("metadata").permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&path, perms).expect("set readonly");
+        let original_permissions = set_readonly(&path);
 
         let err = replace_file_safely(&path, b"class ReadOnly {\n  int x = 1;\n}\n")
             .expect_err("read-only target must be rejected");
         let bytes_after = fs::read(&path).expect("read readonly target after error");
         let entries = dir_entries(tmp.path());
 
-        make_writable(&path);
+        fs::set_permissions(&path, original_permissions).expect("restore permissions");
 
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(bytes_after, original);
@@ -766,11 +758,8 @@ mod tests {
         fs::write(&clean, clean_src).expect("write Clean.java");
         fs::write(&dirty, dirty_src).expect("write Dirty.java");
 
-        for p in [&clean, &dirty] {
-            let mut perms = fs::metadata(p).expect("metadata").permissions();
-            perms.set_readonly(true);
-            fs::set_permissions(p, perms).expect("set readonly");
-        }
+        let clean_permissions = set_readonly(&clean);
+        let dirty_permissions = set_readonly(&dirty);
 
         let args = default_test_args();
         let mut session = FormatSession::new();
@@ -809,8 +798,8 @@ mod tests {
         );
 
         let entries = dir_entries(tmp.path());
-        make_writable(&clean);
-        make_writable(&dirty);
+        fs::set_permissions(&clean, clean_permissions).expect("restore clean permissions");
+        fs::set_permissions(&dirty, dirty_permissions).expect("restore dirty permissions");
 
         assert_eq!(checked_clean.load(Ordering::Relaxed), 1);
         assert!(changes_clean.into_inner().expect("lock").is_empty());
