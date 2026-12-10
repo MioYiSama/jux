@@ -376,6 +376,20 @@ enum ChainSegment {
     DirectCall(SyntaxNode),
 }
 
+/// Monotonic phase separating the unbreakable chain prefix (`head_docs`) from the
+/// breakable continuation suffix (`chain_docs`). Once [`Self::Tail`] is entered,
+/// no segment may write back to `head_docs`.
+#[derive(Clone, Copy)]
+enum ChainPhase {
+    /// Emitting prefix segments; a single leading `.method(...)` call may still stay on `head_docs`.
+    HeadAttachable,
+    /// Emitting prefix segments after a leading call or non-simple root; the next `.method(...)`
+    /// call starts [`Self::Tail`].
+    Head,
+    /// Emitting breakable continuation segments into `chain_docs`.
+    Tail,
+}
+
 /// Formats `CallExpr` with fluent method-chain flattening (`stream().filter(...).map(...).toList()`).
 pub(super) fn format_call_expr<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
     let mut segments = Vec::new();
@@ -399,15 +413,20 @@ pub(super) fn format_call_expr<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
 
     // Keep the first `.method(...)` call attached to a simple identifier/field receiver
     // (e.g. `items.stream()\n    .filter(...)\n    .map(...)`) when followed by further calls.
-    let attach_first_call = matches!(
+    // A leading `DirectCall` (e.g. `factory(a)`) stays in `head_docs` and counts as that first
+    // call, so subsequent `.method(...)` links move monotonically into `chain_docs`.
+    let mut phase = if matches!(
         root.kind(),
         SyntaxKind::NameExpr
             | SyntaxKind::ThisExpr
             | SyntaxKind::SuperExpr
             | SyntaxKind::FieldAccessExpr
-    ) && dot_call_count >= 2;
+    ) {
+        ChainPhase::HeadAttachable
+    } else {
+        ChainPhase::Head
+    };
 
-    let mut seen_first_call = false;
     for seg in segments {
         match seg {
             ChainSegment::DotMember {
@@ -417,17 +436,23 @@ pub(super) fn format_call_expr<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
                 args,
             } => {
                 let is_call = args.is_some();
-                let keep_on_head = !seen_first_call && (!is_call || attach_first_call);
-                if is_call {
-                    seen_first_call = true;
-                }
-                let target = if keep_on_head {
-                    &mut head_docs
-                } else {
-                    if is_call {
-                        chain_docs.push(ctx.b.soft_line());
+                let target = match phase {
+                    ChainPhase::HeadAttachable | ChainPhase::Head if !is_call => &mut head_docs,
+                    ChainPhase::HeadAttachable => {
+                        phase = ChainPhase::Tail;
+                        &mut head_docs
                     }
-                    &mut chain_docs
+                    ChainPhase::Head => {
+                        phase = ChainPhase::Tail;
+                        chain_docs.push(ctx.b.soft_line());
+                        &mut chain_docs
+                    }
+                    ChainPhase::Tail => {
+                        if is_call {
+                            chain_docs.push(ctx.b.soft_line());
+                        }
+                        &mut chain_docs
+                    }
                 };
                 target.push(ctx.token(&dot));
                 if let Some(ta) = type_args {
@@ -441,7 +466,14 @@ pub(super) fn format_call_expr<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
                 }
             }
             ChainSegment::DirectCall(al) => {
-                chain_docs.push(format_arg_list(ctx, &al));
+                let target = match phase {
+                    ChainPhase::HeadAttachable | ChainPhase::Head => {
+                        phase = ChainPhase::Head;
+                        &mut head_docs
+                    }
+                    ChainPhase::Tail => &mut chain_docs,
+                };
+                target.push(format_arg_list(ctx, &al));
             }
         }
     }

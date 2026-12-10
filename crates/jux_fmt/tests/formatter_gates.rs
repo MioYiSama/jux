@@ -1271,6 +1271,222 @@ fn assert_prefix_boundary_cases(cases: &[PrefixBoundaryCase]) {
     }
 }
 
+/// Parses `src`, asserts it has 0 syntax errors, and extracts the ordered sequence of
+/// non-trivia token texts from the expression of the first `ReturnStmt`.
+fn extract_return_expr_tokens(src: &str) -> Vec<String> {
+    let parsed = parse(src, ParseMode::Full);
+    assert!(
+        parsed.errors().is_empty(),
+        "expected valid Java without syntax errors: {:?}\nSRC:\n{src}",
+        parsed.errors()
+    );
+    let return_stmt = parsed
+        .syntax()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::ReturnStmt)
+        .unwrap_or_else(|| panic!("expected a ReturnStmt in:\n{src}"));
+    let expr = return_stmt
+        .children()
+        .next()
+        .unwrap_or_else(|| panic!("expected an expression inside ReturnStmt in:\n{src}"));
+    expr.descendants_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .filter(|tok| !tok.kind().is_trivia() && tok.kind() != SyntaxKind::Eof)
+        .map(|tok| tok.text().to_owned())
+        .collect()
+}
+
+/// Formats `src` under both wide and narrow line widths, asserting idempotency,
+/// zero comment loss, valid syntax, and identical ordered non-trivia token sequences
+/// for the return expression across input, wide output, and narrow output.
+fn assert_call_chain_order_preserved(src: &str, expected_tokens: &[&str]) -> (String, String) {
+    let input_tokens = extract_return_expr_tokens(src);
+    let expected: Vec<String> = expected_tokens.iter().map(|&s| s.to_owned()).collect();
+    assert_eq!(
+        input_tokens, expected,
+        "unexpected input token sequence for:\n{src}"
+    );
+
+    let mut wide_opts = FormatOptions::from_preset(StylePreset::Google);
+    wide_opts.line_width = 120;
+    let wide = format_and_verify_idempotent(src, &wide_opts);
+    let wide_tokens = extract_return_expr_tokens(&wide);
+    assert_eq!(
+        wide_tokens, input_tokens,
+        "wide formatting reordered call chain tokens!\nINPUT:\n{src}\nWIDE:\n{wide}"
+    );
+
+    let mut narrow_opts = FormatOptions::from_preset(StylePreset::Google);
+    narrow_opts.line_width = 32;
+    let narrow = format_and_verify_idempotent(src, &narrow_opts);
+    let narrow_tokens = extract_return_expr_tokens(&narrow);
+    assert_eq!(
+        narrow_tokens, input_tokens,
+        "narrow formatting reordered call chain tokens!\nINPUT:\n{src}\nNARROW:\n{narrow}"
+    );
+    assert_eq!(
+        narrow_tokens, wide_tokens,
+        "wide vs narrow outputs must differ only in trivia!\nWIDE:\n{wide}\nNARROW:\n{narrow}"
+    );
+
+    let mut ultra_narrow_opts = FormatOptions::from_preset(StylePreset::Google);
+    ultra_narrow_opts.line_width = 20;
+    let ultra_narrow = format_and_verify_idempotent(src, &ultra_narrow_opts);
+    let ultra_narrow_tokens = extract_return_expr_tokens(&ultra_narrow);
+    assert_eq!(
+        ultra_narrow_tokens, input_tokens,
+        "ultra-narrow formatting reordered call chain tokens!\nINPUT:\n{src}\nULTRA_NARROW:\n{ultra_narrow}"
+    );
+
+    (wide, narrow)
+}
+
+#[test]
+fn call_chain_order_preserves_receiverless_factory_and_argument_ownership() {
+    let src = r"class ChainOrder {
+  Object build(Object a, Object b, Object c) {
+    return factory(a).first(b).last(c);
+  }
+}
+";
+    let (wide, narrow) = assert_call_chain_order_preserved(
+        src,
+        &[
+            "factory", "(", "a", ")", ".", "first", "(", "b", ")", ".", "last", "(", "c", ")",
+        ],
+    );
+    assert!(
+        wide.contains("return factory(a).first(b).last(c);"),
+        "wide output should keep short chain on one line:\n{wide}"
+    );
+    assert!(
+        narrow.contains("return factory(a)\n        .first(b)\n        .last(c);"),
+        "narrow output should break after factory(a) without moving arguments:\n{narrow}"
+    );
+}
+
+#[test]
+fn call_chain_order_preserves_zero_arg_factory_mixed_fields_and_explicit_type_args() {
+    let zero_arg = r"class ZeroArgFactory {
+  Object build(Object beta, Object gamma) {
+    return factory().first(beta).last(gamma);
+  }
+}
+";
+    let (_wide, narrow) = assert_call_chain_order_preserved(
+        zero_arg,
+        &[
+            "factory", "(", ")", ".", "first", "(", "beta", ")", ".", "last", "(", "gamma", ")",
+        ],
+    );
+    assert!(
+        narrow.contains("return factory()\n        .first(beta)\n        .last(gamma);"),
+        "narrow zero-arg factory output:\n{narrow}"
+    );
+
+    let mixed_fields = r"class MixedFields {
+  Object build(Object alpha, Object beta, Object gamma) {
+    return factory(alpha).fieldOne.first(beta).fieldTwo.last(gamma);
+  }
+}
+";
+    assert_call_chain_order_preserved(
+        mixed_fields,
+        &[
+            "factory", "(", "alpha", ")", ".", "fieldOne", ".", "first", "(", "beta", ")", ".",
+            "fieldTwo", ".", "last", "(", "gamma", ")",
+        ],
+    );
+
+    let receiver_mixed_fields = r"class ReceiverMixedFields {
+  Object build(Object rootObj, Object beta, Object gamma) {
+    return rootObj.fieldOne.first(beta).fieldTwo.last(gamma);
+  }
+}
+";
+    assert_call_chain_order_preserved(
+        receiver_mixed_fields,
+        &[
+            "rootObj", ".", "fieldOne", ".", "first", "(", "beta", ")", ".", "fieldTwo", ".",
+            "last", "(", "gamma", ")",
+        ],
+    );
+
+    let explicit_type_args = r"class ExplicitTypeArgs {
+  Object build(Object alpha, Object beta, Object gamma) {
+    return factory(alpha).<String>first(beta).<Integer>last(gamma);
+  }
+}
+";
+    let (_wide, narrow) = assert_call_chain_order_preserved(
+        explicit_type_args,
+        &[
+            "factory", "(", "alpha", ")", ".", "<", "String", ">", "first", "(", "beta", ")", ".",
+            "<", "Integer", ">", "last", "(", "gamma", ")",
+        ],
+    );
+    assert!(
+        narrow.contains(
+            "return factory(alpha)\n        .<String>first(beta)\n        .<Integer>last(gamma);"
+        ),
+        "narrow explicit type-args output:\n{narrow}"
+    );
+}
+
+#[test]
+fn call_chain_order_preserves_receiver_stream_golden_and_commented_argument() {
+    let stream_src = r#"class StreamChain {
+  java.util.List<String> chain(java.util.List<String> items, String prefix) {
+    return items.stream().filter(s -> s != null && !s.isEmpty()).map(String::trim).map(s -> prefix + ":" + s).toList();
+  }
+}
+"#;
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let before_tokens = extract_return_expr_tokens(stream_src);
+    let formatted = format_and_verify_idempotent(stream_src, &opts);
+    let after_tokens = extract_return_expr_tokens(&formatted);
+    assert_eq!(after_tokens, before_tokens);
+    let expected_stream = r#"class StreamChain {
+  java.util.List<String> chain(java.util.List<String> items, String prefix) {
+    return items.stream()
+        .filter(s -> s != null && !s.isEmpty())
+        .map(String::trim)
+        .map(s -> prefix + ":" + s)
+        .toList();
+  }
+}
+"#;
+    assert_eq!(formatted, expected_stream);
+
+    let commented_src = r"class CommentedFactoryArg {
+  Object build(Object alpha, Object beta, Object gamma) {
+    return factory(/* factory-arg */ alpha).first(beta).last(gamma);
+  }
+}
+";
+    let (wide, narrow) = assert_call_chain_order_preserved(
+        commented_src,
+        &[
+            "factory", "(", "alpha", ")", ".", "first", "(", "beta", ")", ".", "last", "(",
+            "gamma", ")",
+        ],
+    );
+    for (label, out) in [("wide", &wide), ("narrow", &narrow)] {
+        let factory_pos = out.find("factory(").expect("factory(");
+        let marker_pos = out.find("/* factory-arg */").expect("marker comment");
+        let alpha_pos = out[factory_pos..].find("alpha").expect("alpha") + factory_pos;
+        let first_pos = out.find(".first(beta)").expect(".first(beta)");
+        let last_pos = out.find(".last(gamma)").expect(".last(gamma)");
+        assert!(
+            factory_pos < marker_pos
+                && marker_pos < alpha_pos
+                && alpha_pos < first_pos
+                && first_pos < last_pos,
+            "[{label}] comment or argument shifted out of order:\n{out}"
+        );
+    }
+}
+
 #[test]
 fn prefix_token_boundary_preserves_adjacent_unary_operators() {
     let cases = [
