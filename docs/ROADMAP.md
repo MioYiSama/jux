@@ -106,14 +106,14 @@ flowchart LR
 - `jux_fmt`、`jux_cli`（最小命令面：`jux fmt`）
 
 #### 任务拆解
-- [ ] **1A.1 Wadler–Lindig Doc IR 与注释零丢失引擎**
+- [x] **1A.1 Wadler–Lindig Doc IR 与注释零丢失引擎**
   - 实现 Doc IR 原语（`Group`, `Indent`, `SoftLine`, `HardLine`, `Fill`, `BestFitting`）与线性布局引擎，采用每线程 `bumpalo::Bump` Arena 分配临时 Doc 节点并按文件 `reset()` 复用。
   - 实现 `CommentsTracker`（Leading/Trailing/Dangling 注释、`// @formatter:off` 保护区、Markdown Javadoc），Debug/Test 断言零注释丢失。
-- [ ] **1A.2 Java 8–25 全语法排版、Text Block 语义保真与容错保持**
+- [x] **1A.2 Java 8–25 全语法排版、Text Block 语义保真与容错保持**
   - 覆盖全量声明、泛型、注解、流式调用链、Lambda、Switch 模式匹配、Text Blocks、Record 与模块声明。
   - **Text Block 值不变专项保护**：严格保留附带空白剥离基准（closing delimiter 缩进关系）、行尾 `\s` 与 `\` 续行转义语义，绝不因重排缩进改变编译后的字符串常量值。
   - 遇到 `ERROR` 节点原样保留错误子树字节；仅做纯语法 **Import 分组排序**与**修饰符顺序规范化**（绝不默认删除疑似未使用导入）。
-- [ ] **1A.3 风格预设、CLI UX 与并发执行**
+- [x] **1A.3 风格预设、CLI UX 与并发执行**
   - 内置 `google` / `palantir` / `standard` 预设，支持 `jux.toml [fmt]` 与 `.editorconfig` 基础读取。
   - 支持 `jux fmt`、`jux fmt --check`、`jux fmt --diff`、`--stdin-filename`，基于 `ignore::WalkParallel`（自动尊重 `.gitignore`/`.juxignore`）并发遍历执行；在 `jux_cli` 二进制启用平台默认全局分配器（Unix `tikv-jemallocator` / Windows `mimalloc`），严守零 Tokio 初始化。
 

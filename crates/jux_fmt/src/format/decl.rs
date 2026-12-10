@@ -1,0 +1,1400 @@
+//! Formatting for Java 8–25 declarations, imports, modifiers, annotations, types,
+//! records, enums, and modules.
+
+use jux_base::Utf8Offset;
+use jux_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+
+use crate::comments::has_leading_blank_line;
+use crate::doc::Doc;
+use crate::format::{FormatContext, is_multiline_node};
+use crate::options::ImportGroup;
+
+/// Controls whether declaration annotations sit on their own lines or inline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModifierLayout {
+    /// Separate line per leading declaration annotation (types, methods, constructors, fields).
+    Declaration,
+    /// Inline space-separated (parameters, local variables, record components, patterns).
+    Inline,
+}
+
+/// Formats `CompilationUnit`, `CompactCompilationUnit`, or `ModuleCompilationUnit`.
+pub(super) fn format_source_file<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    root: &SyntaxNode,
+) -> Doc<'a> {
+    let nodes: Vec<SyntaxNode> = root.children().collect();
+    if nodes.is_empty() {
+        return ctx.b.empty();
+    }
+
+    let mut parts: Vec<Doc<'a>> = Vec::new();
+    let mut i = 0usize;
+    let mut skip_until: Option<Utf8Offset> = None;
+
+    while i < nodes.len() {
+        let node = &nodes[i];
+        if let Some(end) = skip_until {
+            if node.text_range().end() <= end {
+                i += 1;
+                continue;
+            }
+            skip_until = None;
+        }
+
+        // Check for a `@formatter:off` protected region starting at this node.
+        if let Some(region) = ctx.starting_protected_region(node) {
+            if !parts.is_empty() {
+                parts.push(ctx.b.empty_line());
+            }
+            let first_tok = node.first_token();
+            parts.push(ctx.emit_protected_region(first_tok.as_ref(), region));
+            skip_until = Some(region.range.end());
+            i += 1;
+            continue;
+        }
+
+        // Collect contiguous sortable `ImportDecl` runs for pure-syntax grouping & sorting.
+        if node.kind() == SyntaxKind::ImportDecl && is_sortable_import(ctx, node) {
+            let run_start = i;
+            while i < nodes.len()
+                && nodes[i].kind() == SyntaxKind::ImportDecl
+                && is_sortable_import(ctx, &nodes[i])
+                && ctx.starting_protected_region(&nodes[i]).is_none()
+            {
+                i += 1;
+            }
+            let import_doc = format_sorted_import_run(ctx, &nodes[run_start..i]);
+            if !import_doc.is_empty() {
+                if !parts.is_empty() {
+                    parts.push(ctx.b.empty_line());
+                }
+                parts.push(import_doc);
+            }
+            continue;
+        }
+
+        if !parts.is_empty() {
+            // In JEP 512 compact source files, consecutive simple fields stay compact unless blank-lined.
+            let prev = &nodes[i - 1];
+            if root.kind() == SyntaxKind::CompactCompilationUnit
+                && prev.kind() == SyntaxKind::FieldDecl
+                && node.kind() == SyntaxKind::FieldDecl
+                && !is_multiline_node(prev, ctx.src)
+                && !is_multiline_node(node, ctx.src)
+                && !node.first_token().is_some_and(|t| {
+                    has_leading_blank_line(&t) || ctx.comments.has_unformatted_leading_comments(&t)
+                })
+            {
+                parts.push(ctx.b.hard_line());
+            } else {
+                parts.push(ctx.b.empty_line());
+            }
+        }
+
+        parts.push(ctx.format_node(node));
+        i += 1;
+    }
+
+    ctx.b.concat(parts)
+}
+
+fn is_sortable_import(ctx: &FormatContext<'_, '_>, node: &SyntaxNode) -> bool {
+    if ctx.comments.is_protected(node.full_range()) {
+        return false;
+    }
+    // Never reorder an import containing syntax errors.
+    !node.descendants().any(|d| d.kind() == SyntaxKind::Error)
+}
+
+#[derive(Debug)]
+struct ImportEntry<'a> {
+    group_idx: usize,
+    sort_target: String,
+    original_idx: usize,
+    node: &'a SyntaxNode,
+}
+
+fn format_sorted_import_run<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    imports: &[SyntaxNode],
+) -> Doc<'a> {
+    if imports.is_empty() {
+        return ctx.b.empty();
+    }
+
+    // Preserve any file-header comments (separated by a blank line above the first import)
+    // before sorting so license headers never get dragged into the middle of sorted imports!
+    let mut header_doc = ctx.b.empty();
+    if let Some(first_tok) = imports[0].first_token()
+        && let Some(split_offset) = find_file_header_split_offset(&first_tok)
+    {
+        header_doc = ctx.format_leading_comments_before(&first_tok, split_offset, false);
+    }
+
+    let mut entries: Vec<ImportEntry<'_>> = imports
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| classify_import(ctx, node, idx))
+        .collect();
+
+    entries.sort_by(|a, b| {
+        a.group_idx
+            .cmp(&b.group_idx)
+            .then_with(|| a.sort_target.cmp(&b.sort_target))
+            .then_with(|| a.original_idx.cmp(&b.original_idx))
+    });
+
+    let mut parts = Vec::with_capacity(entries.len() * 2 + 2);
+    if !header_doc.is_empty() {
+        parts.push(header_doc);
+        parts.push(ctx.b.empty_line());
+    }
+
+    let mut prev_group: Option<usize> = None;
+    for entry in entries {
+        if let Some(pg) = prev_group {
+            if pg == entry.group_idx {
+                parts.push(ctx.b.hard_line());
+            } else {
+                parts.push(ctx.b.empty_line());
+            }
+        }
+        parts.push(format_import_decl(ctx, entry.node));
+        prev_group = Some(entry.group_idx);
+    }
+
+    ctx.b.concat(parts)
+}
+
+/// If `tok`'s leading trivia contains comment(s) separated from the token (or from
+/// subsequent comments) by a blank line, returns the byte offset right after the last
+/// comment before the final blank line, so file headers stay pinned above sorted imports.
+fn find_file_header_split_offset(tok: &SyntaxToken) -> Option<Utf8Offset> {
+    let trivia = tok.leading_trivia();
+    let mut last_comment_end: Option<Utf8Offset> = None;
+    let mut split_after: Option<Utf8Offset> = None;
+    let mut newlines = 0usize;
+
+    for piece in &trivia {
+        match piece.kind() {
+            SyntaxKind::Newline => {
+                newlines += 1;
+                if newlines >= 2
+                    && let Some(end) = last_comment_end
+                {
+                    split_after = Some(end);
+                }
+            }
+            SyntaxKind::Whitespace => {}
+            k if k.is_comment() => {
+                last_comment_end = Some(piece.range().end());
+                newlines = 0;
+            }
+            _ => {}
+        }
+    }
+
+    split_after
+}
+
+fn classify_import<'a>(
+    ctx: &FormatContext<'_, '_>,
+    node: &'a SyntaxNode,
+    original_idx: usize,
+) -> ImportEntry<'a> {
+    let is_static = node
+        .child_tokens()
+        .any(|t| t.kind() == SyntaxKind::StaticKw);
+    let is_module = node
+        .child_tokens()
+        .any(|t| t.kind() == SyntaxKind::ModuleKw);
+    let is_wildcard = node.child_tokens().any(|t| t.kind() == SyntaxKind::Star);
+
+    let mut path = String::new();
+    if let Some(qname) = node
+        .children()
+        .find(|c| c.kind() == SyntaxKind::QualifiedName)
+    {
+        for elem in qname.children_with_tokens() {
+            if let SyntaxElement::Token(t) = elem {
+                path.push_str(t.text());
+            }
+        }
+    }
+
+    let group_idx = match_import_group(&ctx.options.import_order, &path, is_static, is_module);
+    let sort_target = if is_wildcard {
+        format!("{path}.*")
+    } else {
+        path
+    };
+
+    ImportEntry {
+        group_idx,
+        sort_target,
+        original_idx,
+        node,
+    }
+}
+
+fn match_import_group(
+    order: &[ImportGroup],
+    path: &str,
+    is_static: bool,
+    is_module: bool,
+) -> usize {
+    if is_module {
+        return order
+            .iter()
+            .position(|g| matches!(g, ImportGroup::Module))
+            .unwrap_or(order.len());
+    }
+    if is_static {
+        return order
+            .iter()
+            .position(|g| matches!(g, ImportGroup::Static))
+            .unwrap_or(order.len());
+    }
+
+    // Prefer the longest matching explicit package prefix.
+    let mut best_prefix: Option<(usize, usize)> = None;
+    for (idx, group) in order.iter().enumerate() {
+        if let ImportGroup::Prefix(prefix) = group
+            && (path == prefix
+                || (path.starts_with(prefix.as_str())
+                    && path.as_bytes().get(prefix.len()) == Some(&b'.')))
+        {
+            match best_prefix {
+                Some((_, best_len)) if prefix.len() <= best_len => {}
+                _ => best_prefix = Some((idx, prefix.len())),
+            }
+        }
+    }
+    if let Some((idx, _)) = best_prefix {
+        return idx;
+    }
+
+    order
+        .iter()
+        .position(|g| matches!(g, ImportGroup::Wildcard))
+        .unwrap_or(order.len())
+}
+
+/// Formats `package a.b.c;`.
+pub(super) fn format_package_decl<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                parts.push(format_modifiers(ctx, &n, ModifierLayout::Declaration));
+                parts.push(ctx.b.hard_line());
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::PackageKw => {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats `import [static | module] a.b.*;`.
+pub(super) fn format_import_decl<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Token(t)
+                if matches!(
+                    t.kind(),
+                    SyntaxKind::ImportKw | SyntaxKind::StaticKw | SyntaxKind::ModuleKw
+                ) =>
+            {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats `[annotations] [open] module a.b { ... }`.
+pub(super) fn format_module_decl<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                parts.push(format_modifiers(ctx, &n, ModifierLayout::Declaration));
+                parts.push(ctx.b.hard_line());
+            }
+            SyntaxElement::Token(t)
+                if matches!(t.kind(), SyntaxKind::OpenKw | SyntaxKind::ModuleKw) =>
+            {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ModuleBody => {
+                parts.push(ctx.b.space());
+                parts.push(format_module_body(ctx, &n));
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats `{ directive* }` inside a module declaration.
+pub(super) fn format_module_body<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    format_braced_member_body(ctx, node, |_, _| false)
+}
+
+/// Formats `requires` / `exports` / `opens` / `uses` / `provides` directives.
+pub(super) fn format_module_directive<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Token(t)
+                if matches!(
+                    t.kind(),
+                    SyntaxKind::RequiresKw
+                        | SyntaxKind::TransitiveKw
+                        | SyntaxKind::StaticKw
+                        | SyntaxKind::ExportsKw
+                        | SyntaxKind::OpensKw
+                        | SyntaxKind::UsesKw
+                        | SyntaxKind::ProvidesKw
+                ) =>
+            {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Token(t)
+                if matches!(t.kind(), SyntaxKind::ToKw | SyntaxKind::WithKw) =>
+            {
+                parts.push(ctx.b.soft_line_or_space());
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Comma => {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.soft_line_or_space());
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.group(ctx.b.continuation_indent(ctx.b.concat(parts)))
+}
+
+/// Formats `class`, `interface`, `@interface`, `enum`, and `record` declarations.
+pub(super) fn format_type_decl<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    let mut header_parts = Vec::new();
+    let mut body_doc = ctx.b.empty();
+    let mut after_at_interface = false;
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                let (mod_doc, ends_with_newline) =
+                    format_modifiers_with_trailing(ctx, &n, ModifierLayout::Declaration);
+                header_parts.push(mod_doc);
+                if ends_with_newline {
+                    header_parts.push(ctx.b.hard_line());
+                } else if !mod_doc.is_empty() {
+                    header_parts.push(ctx.b.space());
+                }
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::At => {
+                header_parts.push(ctx.token(&t));
+                after_at_interface = true;
+            }
+            SyntaxElement::Token(t)
+                if matches!(
+                    t.kind(),
+                    SyntaxKind::ClassKw
+                        | SyntaxKind::InterfaceKw
+                        | SyntaxKind::EnumKw
+                        | SyntaxKind::RecordKw
+                ) =>
+            {
+                let _ = after_at_interface;
+                after_at_interface = false;
+                header_parts.push(ctx.token(&t));
+                header_parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n)
+                if matches!(
+                    n.kind(),
+                    SyntaxKind::ExtendsClause
+                        | SyntaxKind::ImplementsClause
+                        | SyntaxKind::PermitsClause
+                ) =>
+            {
+                header_parts.push(
+                    ctx.b.continuation_indent(
+                        ctx.b
+                            .concat([ctx.b.soft_line_or_space(), format_type_list_clause(ctx, &n)]),
+                    ),
+                );
+            }
+            SyntaxElement::Node(n)
+                if matches!(
+                    n.kind(),
+                    SyntaxKind::ClassBody | SyntaxKind::EnumBody | SyntaxKind::AnnotationBody
+                ) =>
+            {
+                body_doc = ctx.format_node(&n);
+            }
+            SyntaxElement::Node(n) => header_parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => header_parts.push(ctx.token(&t)),
+        }
+    }
+
+    let header = ctx.b.group(ctx.b.concat(header_parts));
+    if body_doc.is_empty() {
+        header
+    } else {
+        ctx.b.concat([header, ctx.b.space(), body_doc])
+    }
+}
+
+/// Formats `extends`, `implements`, `permits`, or `throws` clauses.
+pub(super) fn format_type_list_clause<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Token(t)
+                if matches!(
+                    t.kind(),
+                    SyntaxKind::ExtendsKw
+                        | SyntaxKind::ImplementsKw
+                        | SyntaxKind::PermitsKw
+                        | SyntaxKind::ThrowsKw
+                ) =>
+            {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Comma => {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.soft_line_or_space());
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.group(ctx.b.concat(parts))
+}
+
+/// Formats `{ member* }` class, interface, record, or anonymous class body.
+pub(super) fn format_class_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    let src = ctx.src;
+    format_braced_member_body(ctx, node, |prev, curr| {
+        should_blank_line_members(prev, curr, src)
+    })
+}
+
+/// Formats `{ annotation_elem* }` body of an `@interface`.
+pub(super) fn format_annotation_body<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let src = ctx.src;
+    format_braced_member_body(ctx, node, |prev, curr| {
+        should_blank_line_members(prev, curr, src)
+    })
+}
+
+fn should_blank_line_members(prev: &SyntaxNode, curr: &SyntaxNode, src: &str) -> bool {
+    if matches!(prev.kind(), SyntaxKind::EmptyDecl) || matches!(curr.kind(), SyntaxKind::EmptyDecl)
+    {
+        return false;
+    }
+    // Consecutive single-line fields without Javadoc/leading comments stay adjacent.
+    if prev.kind() == SyntaxKind::FieldDecl
+        && curr.kind() == SyntaxKind::FieldDecl
+        && !is_multiline_node(prev, src)
+        && !is_multiline_node(curr, src)
+        && !curr.first_token().is_some_and(|t| {
+            t.leading_trivia().iter().any(|p| {
+                p.kind() == SyntaxKind::DocComment || p.kind() == SyntaxKind::MarkdownDocComment
+            })
+        })
+    {
+        return false;
+    }
+    // Consecutive single-line annotation elements stay adjacent unless separated in source.
+    if prev.kind() == SyntaxKind::AnnotationElemDecl
+        && curr.kind() == SyntaxKind::AnnotationElemDecl
+        && !is_multiline_node(prev, src)
+        && !is_multiline_node(curr, src)
+    {
+        return false;
+    }
+    true
+}
+
+fn format_braced_member_body<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+    blank_line_between: impl Fn(&SyntaxNode, &SyntaxNode) -> bool,
+) -> Doc<'a> {
+    let mut lbrace: Option<SyntaxToken> = None;
+    let mut rbrace: Option<SyntaxToken> = None;
+    let mut members: Vec<SyntaxNode> = Vec::new();
+    let mut extra_tokens: Vec<SyntaxToken> = Vec::new();
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::LBrace && lbrace.is_none() => {
+                lbrace = Some(t);
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::RBrace => {
+                rbrace = Some(t);
+            }
+            SyntaxElement::Node(n) => members.push(n),
+            SyntaxElement::Token(t) => extra_tokens.push(t),
+        }
+    }
+
+    let lbrace_doc = lbrace.as_ref().map_or(Doc::Empty, |t| ctx.token(t));
+
+    if members.is_empty() && extra_tokens.is_empty() {
+        if let Some(rb) = rbrace {
+            if ctx.comments.has_unformatted_leading_comments(&rb) {
+                let dangling = ctx.format_dangling_comments(&rb);
+                let rb_doc = ctx.token_without_leading(&rb);
+                return ctx.b.concat([
+                    lbrace_doc,
+                    ctx.b.indent(ctx.b.concat([ctx.b.hard_line(), dangling])),
+                    ctx.b.hard_line(),
+                    rb_doc,
+                ]);
+            }
+            return ctx.b.concat([lbrace_doc, ctx.token(&rb)]);
+        }
+        return lbrace_doc;
+    }
+
+    let mut body_parts = Vec::new();
+    if !members.is_empty() {
+        body_parts.push(ctx.format_statement_like_list(&members, blank_line_between));
+    }
+    for t in &extra_tokens {
+        body_parts.push(ctx.token(t));
+    }
+
+    let rbrace_doc = if let Some(rb) = rbrace {
+        if ctx.comments.has_unformatted_leading_comments(&rb) {
+            let dangling = ctx.format_dangling_comments(&rb);
+            body_parts.push(ctx.b.hard_line());
+            body_parts.push(dangling);
+            ctx.token_without_leading(&rb)
+        } else {
+            ctx.token(&rb)
+        }
+    } else {
+        ctx.b.empty()
+    };
+
+    ctx.b.concat([
+        lbrace_doc,
+        ctx.b
+            .indent(ctx.b.concat([ctx.b.hard_line(), ctx.b.concat(body_parts)])),
+        ctx.b.hard_line(),
+        rbrace_doc,
+    ])
+}
+
+/// Formats `{ CONST1, CONST2; members... }` body of an `enum`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "enum body handles empty, inline-simple, multiline constants, optional semicolon, and members"
+)]
+pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    let mut lbrace: Option<SyntaxToken> = None;
+    let mut rbrace: Option<SyntaxToken> = None;
+    let mut semi: Option<SyntaxToken> = None;
+    let mut constants: Vec<(SyntaxNode, Option<SyntaxToken>)> = Vec::new();
+    let mut members: Vec<SyntaxNode> = Vec::new();
+    let mut saw_semi = false;
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::LBrace && lbrace.is_none() => {
+                lbrace = Some(t);
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::RBrace => {
+                rbrace = Some(t);
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Semi && !saw_semi => {
+                saw_semi = true;
+                semi = Some(t);
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Comma && !saw_semi => {
+                if let Some(last) = constants.last_mut() {
+                    last.1 = Some(t);
+                }
+            }
+            SyntaxElement::Node(n) if !saw_semi && n.kind() == SyntaxKind::EnumConstant => {
+                constants.push((n, None));
+            }
+            SyntaxElement::Node(n) => {
+                members.push(n);
+            }
+            SyntaxElement::Token(_) => {}
+        }
+    }
+
+    let lbrace_doc = lbrace.as_ref().map_or(Doc::Empty, |t| ctx.token(t));
+
+    if constants.is_empty() && members.is_empty() && semi.is_none() {
+        if let Some(rb) = rbrace {
+            if ctx.comments.has_unformatted_leading_comments(&rb) {
+                let dangling = ctx.format_dangling_comments(&rb);
+                let rb_doc = ctx.token_without_leading(&rb);
+                return ctx.b.concat([
+                    lbrace_doc,
+                    ctx.b.indent(ctx.b.concat([ctx.b.hard_line(), dangling])),
+                    ctx.b.hard_line(),
+                    rb_doc,
+                ]);
+            }
+            return ctx.b.concat([lbrace_doc, ctx.token(&rb)]);
+        }
+        return lbrace_doc;
+    }
+
+    // Simple enums without args, class bodies, annotations, or members can fit on one line
+    // if short and comment-free!
+    let simple_inline = members.is_empty()
+        && semi.is_none()
+        && !constants.is_empty()
+        && constants.iter().all(|(c, comma)| {
+            !c.children().any(|ch| {
+                matches!(
+                    ch.kind(),
+                    SyntaxKind::ArgList | SyntaxKind::ClassBody | SyntaxKind::Modifiers
+                )
+            }) && !c.descendants_with_tokens().any(|e| {
+                e.as_token().is_some_and(|t| {
+                    ctx.comments.has_unformatted_leading_comments(t)
+                        || ctx.comments.has_unformatted_trailing_comments(t)
+                })
+            }) && comma.as_ref().is_none_or(|cm| {
+                !ctx.comments.has_unformatted_leading_comments(cm)
+                    && !ctx.comments.has_unformatted_trailing_comments(cm)
+            })
+        })
+        && rbrace
+            .as_ref()
+            .is_none_or(|rb| !ctx.comments.has_unformatted_leading_comments(rb));
+
+    if simple_inline {
+        let mut const_parts = Vec::new();
+        for (idx, (c, comma)) in constants.iter().enumerate() {
+            if idx > 0 {
+                const_parts.push(ctx.b.soft_line_or_space());
+            }
+            const_parts.push(format_enum_constant(ctx, c));
+            if let Some(cm) = comma {
+                const_parts.push(ctx.token(cm));
+            }
+        }
+        let rb_doc = rbrace.as_ref().map_or(Doc::Empty, |t| ctx.token(t));
+        return ctx.b.group(
+            ctx.b.concat([
+                lbrace_doc,
+                ctx.b.indent(
+                    ctx.b
+                        .concat([ctx.b.soft_line_or_space(), ctx.b.concat(const_parts)]),
+                ),
+                ctx.b.soft_line_or_space(),
+                rb_doc,
+            ]),
+        );
+    }
+
+    let mut body_parts = Vec::new();
+    for (idx, (c, comma)) in constants.iter().enumerate() {
+        if idx > 0 {
+            if c.first_token().is_some_and(|t| has_leading_blank_line(&t)) {
+                body_parts.push(ctx.b.empty_line());
+            } else {
+                body_parts.push(ctx.b.hard_line());
+            }
+        }
+        body_parts.push(format_enum_constant(ctx, c));
+        if let Some(cm) = comma {
+            body_parts.push(ctx.token(cm));
+        }
+    }
+
+    if let Some(s) = semi {
+        body_parts.push(ctx.token(&s));
+    }
+
+    if !members.is_empty() {
+        if !constants.is_empty() || !body_parts.is_empty() {
+            body_parts.push(ctx.b.empty_line());
+        }
+        let src = ctx.src;
+        body_parts.push(ctx.format_statement_like_list(&members, |prev, curr| {
+            should_blank_line_members(prev, curr, src)
+        }));
+    }
+
+    let rbrace_doc = if let Some(rb) = rbrace {
+        if ctx.comments.has_unformatted_leading_comments(&rb) {
+            let dangling = ctx.format_dangling_comments(&rb);
+            body_parts.push(ctx.b.hard_line());
+            body_parts.push(dangling);
+            ctx.token_without_leading(&rb)
+        } else {
+            ctx.token(&rb)
+        }
+    } else {
+        ctx.b.empty()
+    };
+
+    ctx.b.concat([
+        lbrace_doc,
+        ctx.b
+            .indent(ctx.b.concat([ctx.b.hard_line(), ctx.b.concat(body_parts)])),
+        ctx.b.hard_line(),
+        rbrace_doc,
+    ])
+}
+
+/// Formats a single `EnumConstant` (`[@Ann] NAME[(args)] [{ body }]`).
+pub(super) fn format_enum_constant<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                parts.push(format_modifiers(ctx, &n, ModifierLayout::Declaration));
+                parts.push(ctx.b.hard_line());
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ClassBody => {
+                parts.push(ctx.b.space());
+                parts.push(format_class_body(ctx, &n));
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats an annotation element declaration (`String value() default "";`).
+pub(super) fn format_annotation_elem_decl<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                let (mod_doc, ends_with_newline) =
+                    format_modifiers_with_trailing(ctx, &n, ModifierLayout::Declaration);
+                parts.push(mod_doc);
+                if ends_with_newline {
+                    parts.push(ctx.b.hard_line());
+                } else if !mod_doc.is_empty() {
+                    parts.push(ctx.b.space());
+                }
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::DefaultValue => {
+                parts.push(ctx.b.space());
+                parts.push(format_default_value(ctx, &n));
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ArrayDim => {
+                parts.push(ctx.format_node(&n));
+            }
+            SyntaxElement::Node(n) => {
+                // Return type
+                parts.push(ctx.format_node(&n));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats `default <expr>` inside an annotation element declaration.
+pub(super) fn format_default_value<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::DefaultKw => {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats `(RecordComponent, ...)` record header.
+pub(super) fn format_record_header<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    ctx.format_delimited_comma_list(node, SyntaxKind::LParen, SyntaxKind::RParen, false)
+}
+
+/// Formats a single `RecordComponent`.
+pub(super) fn format_record_component<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    format_typed_param_like(ctx, node)
+}
+
+/// Formats a `FieldDecl` (`[Modifiers] Type decl1, decl2;`).
+pub(super) fn format_field_decl<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    let mut parts = Vec::new();
+    let mut saw_type = false;
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                let (mod_doc, ends_with_newline) =
+                    format_modifiers_with_trailing(ctx, &n, ModifierLayout::Declaration);
+                parts.push(mod_doc);
+                if ends_with_newline {
+                    parts.push(ctx.b.hard_line());
+                } else if !mod_doc.is_empty() {
+                    parts.push(ctx.b.space());
+                }
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::VarDeclarator => {
+                parts.push(format_var_declarator(ctx, &n));
+            }
+            SyntaxElement::Node(n) if !saw_type => {
+                saw_type = true;
+                parts.push(ctx.format_node(&n));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Comma => {
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.soft_line_or_space());
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Eq => {
+                parts.push(ctx.b.space());
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+
+    ctx.b.group(ctx.b.concat(parts))
+}
+
+/// Formats a `VarDeclarator` (`name[][] = init`).
+pub(super) fn format_var_declarator<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    let mut after_eq = false;
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Eq => {
+                parts.push(ctx.b.space());
+                parts.push(ctx.token(&t));
+                after_eq = true;
+            }
+            SyntaxElement::Node(n) if after_eq => {
+                after_eq = false;
+                let init_doc = ctx.format_node(&n);
+                // Array initializers, lambdas, switch expressions, and text blocks stay snug
+                // after `= ` instead of forcing an awkward break right after `=`.
+                if matches!(
+                    n.kind(),
+                    SyntaxKind::ArrayInit | SyntaxKind::LambdaExpr | SyntaxKind::SwitchExpr
+                ) || is_text_block_literal(&n)
+                {
+                    parts.push(ctx.b.space());
+                    parts.push(init_doc);
+                } else {
+                    parts.push(
+                        ctx.b.continuation_indent(
+                            ctx.b.concat([ctx.b.soft_line_or_space(), init_doc]),
+                        ),
+                    );
+                }
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+
+    ctx.b.group(ctx.b.concat(parts))
+}
+
+fn is_text_block_literal(node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::LiteralExpr
+        && node
+            .first_token()
+            .is_some_and(|t| t.kind() == SyntaxKind::TextBlockLiteral)
+}
+
+/// Formats a `MethodDecl`.
+pub(super) fn format_method_decl<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut sig_parts = Vec::new();
+    let mut body_doc = ctx.b.empty();
+    let mut semi_doc = ctx.b.empty();
+    let mut saw_return_type = false;
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                let (mod_doc, ends_with_newline) =
+                    format_modifiers_with_trailing(ctx, &n, ModifierLayout::Declaration);
+                sig_parts.push(mod_doc);
+                if ends_with_newline {
+                    sig_parts.push(ctx.b.hard_line());
+                } else if !mod_doc.is_empty() {
+                    sig_parts.push(ctx.b.space());
+                }
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::TypeParamList => {
+                sig_parts.push(ctx.format_node(&n));
+                sig_parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ParamList => {
+                sig_parts.push(format_param_list(ctx, &n));
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ArrayDim => {
+                sig_parts.push(ctx.format_node(&n));
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ThrowsClause => {
+                sig_parts.push(
+                    ctx.b.continuation_indent(
+                        ctx.b
+                            .concat([ctx.b.soft_line_or_space(), format_type_list_clause(ctx, &n)]),
+                    ),
+                );
+            }
+            SyntaxElement::Node(n)
+                if matches!(n.kind(), SyntaxKind::Block | SyntaxKind::LazyBlock) =>
+            {
+                body_doc = ctx.format_node(&n);
+            }
+            SyntaxElement::Node(n) if !saw_return_type => {
+                saw_return_type = true;
+                sig_parts.push(ctx.format_node(&n));
+                sig_parts.push(ctx.b.space());
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Semi => {
+                semi_doc = ctx.token(&t);
+            }
+            SyntaxElement::Node(n) => sig_parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => sig_parts.push(ctx.token(&t)),
+        }
+    }
+
+    let sig = ctx.b.group(ctx.b.concat(sig_parts));
+    if !body_doc.is_empty() {
+        ctx.b.concat([sig, ctx.b.space(), body_doc])
+    } else if !semi_doc.is_empty() {
+        ctx.b.concat([sig, semi_doc])
+    } else {
+        sig
+    }
+}
+
+/// Formats a `ConstructorDecl`.
+pub(super) fn format_constructor_decl<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut sig_parts = Vec::new();
+    let mut body_doc = ctx.b.empty();
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                let (mod_doc, ends_with_newline) =
+                    format_modifiers_with_trailing(ctx, &n, ModifierLayout::Declaration);
+                sig_parts.push(mod_doc);
+                if ends_with_newline {
+                    sig_parts.push(ctx.b.hard_line());
+                } else if !mod_doc.is_empty() {
+                    sig_parts.push(ctx.b.space());
+                }
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::TypeParamList => {
+                sig_parts.push(ctx.format_node(&n));
+                sig_parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ThrowsClause => {
+                sig_parts.push(
+                    ctx.b.continuation_indent(
+                        ctx.b
+                            .concat([ctx.b.soft_line_or_space(), format_type_list_clause(ctx, &n)]),
+                    ),
+                );
+            }
+            SyntaxElement::Node(n)
+                if matches!(n.kind(), SyntaxKind::Block | SyntaxKind::LazyBlock) =>
+            {
+                body_doc = ctx.format_node(&n);
+            }
+            SyntaxElement::Node(n) => sig_parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => sig_parts.push(ctx.token(&t)),
+        }
+    }
+
+    let sig = ctx.b.group(ctx.b.concat(sig_parts));
+    if body_doc.is_empty() {
+        sig
+    } else {
+        ctx.b.concat([sig, ctx.b.space(), body_doc])
+    }
+}
+
+/// Formats a `CompactConstructorDecl` (`public Point { ... }`).
+pub(super) fn format_compact_constructor_decl<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    format_constructor_decl(ctx, node)
+}
+
+/// Formats a static or instance `InitializerBlock` (`[static] { ... }`).
+pub(super) fn format_initializer_block<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                let (mod_doc, ends_with_newline) =
+                    format_modifiers_with_trailing(ctx, &n, ModifierLayout::Declaration);
+                parts.push(mod_doc);
+                if ends_with_newline {
+                    parts.push(ctx.b.hard_line());
+                } else if !mod_doc.is_empty() {
+                    parts.push(ctx.b.space());
+                }
+            }
+            SyntaxElement::Node(n) => parts.push(ctx.format_node(&n)),
+            SyntaxElement::Token(t) => parts.push(ctx.token(&t)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats an `EmptyDecl` (`;`).
+pub(super) fn format_empty_decl<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        parts.push(ctx.element(&elem));
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats `Modifiers` with JLS canonical keyword order normalization while preserving
+/// leading declaration annotations, trailing JSR-308 type-use annotations, and all comments.
+pub(super) fn format_modifiers<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+    layout: ModifierLayout,
+) -> Doc<'a> {
+    format_modifiers_with_trailing(ctx, node, layout).0
+}
+
+/// Returns `(doc, ended_with_declaration_annotation)` so callers know whether to place
+/// a newline or a space after the modifiers.
+fn format_modifiers_with_trailing<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+    layout: ModifierLayout,
+) -> (Doc<'a>, bool) {
+    let children: Vec<SyntaxElement> = node.children_with_tokens().collect();
+    if children.is_empty() {
+        return (ctx.b.empty(), false);
+    }
+
+    // Emit the declaration's leading trivia (Javadoc / comments attached to the very first
+    // token of Modifiers) BEFORE any keyword reordering so Javadoc never moves!
+    let decl_leading = node
+        .first_token()
+        .map_or(Doc::Empty, |t| ctx.format_leading_comments(&t));
+
+    let mut parts: Vec<Doc<'a>> = Vec::new();
+    if !decl_leading.is_empty() {
+        parts.push(decl_leading);
+    }
+
+    let mut idx = 0usize;
+    let mut saw_any_keyword = false;
+    let mut last_was_decl_ann = false;
+
+    while idx < children.len() {
+        match &children[idx] {
+            SyntaxElement::Node(ann) if ann.kind() == SyntaxKind::Annotation => {
+                if !parts.is_empty() && !decl_leading_only(&parts, &decl_leading) {
+                    if last_was_decl_ann && layout == ModifierLayout::Declaration {
+                        parts.push(ctx.b.hard_line());
+                    } else {
+                        parts.push(ctx.b.space());
+                    }
+                }
+                parts.push(format_annotation(ctx, ann));
+                // Annotations appearing BEFORE any modifier keyword in Declaration layout
+                // are declaration annotations (`@Override`, `@Deprecated`, etc.) and get
+                // their own line. Annotations AFTER a keyword (`public @Nullable String`)
+                // are type-use annotations and stay inline!
+                last_was_decl_ann = !saw_any_keyword && layout == ModifierLayout::Declaration;
+                idx += 1;
+            }
+            SyntaxElement::Token(tok) if modifier_rank(tok.kind()).is_some() => {
+                // Collect a contiguous run of modifier keywords and normalize to JLS order.
+                let run_start = idx;
+                while idx < children.len() {
+                    if let SyntaxElement::Token(t) = &children[idx]
+                        && modifier_rank(t.kind()).is_some()
+                    {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut kw_run: Vec<(u8, usize, &SyntaxToken)> = children[run_start..idx]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, e)| {
+                        let tok = e.as_token()?;
+                        let rank = modifier_rank(tok.kind())?;
+                        Some((rank, pos, tok))
+                    })
+                    .collect();
+                kw_run.sort_by_key(|&(rank, pos, _)| (rank, pos));
+
+                if !parts.is_empty() && !decl_leading_only(&parts, &decl_leading) {
+                    if last_was_decl_ann {
+                        parts.push(ctx.b.hard_line());
+                    } else {
+                        parts.push(ctx.b.space());
+                    }
+                }
+
+                for (k_idx, (_, _, kw_tok)) in kw_run.into_iter().enumerate() {
+                    if k_idx > 0 {
+                        parts.push(ctx.b.space());
+                    }
+                    parts.push(ctx.token(kw_tok));
+                }
+
+                saw_any_keyword = true;
+                last_was_decl_ann = false;
+            }
+            other => {
+                if !parts.is_empty() && !decl_leading_only(&parts, &decl_leading) {
+                    parts.push(ctx.b.space());
+                }
+                parts.push(ctx.element(other));
+                last_was_decl_ann = false;
+                idx += 1;
+            }
+        }
+    }
+
+    (ctx.b.concat(parts), last_was_decl_ann)
+}
+
+fn decl_leading_only(parts: &[Doc<'_>], decl_leading: &Doc<'_>) -> bool {
+    parts.len() == 1 && !decl_leading.is_empty()
+}
+
+/// Canonical JLS modifier keyword order (JLS §8.1.1 / §8.3.1 / §8.4.3 / §8.1.1.2).
+fn modifier_rank(kind: SyntaxKind) -> Option<u8> {
+    match kind {
+        SyntaxKind::PublicKw => Some(0),
+        SyntaxKind::ProtectedKw => Some(1),
+        SyntaxKind::PrivateKw => Some(2),
+        SyntaxKind::AbstractKw => Some(3),
+        SyntaxKind::DefaultKw => Some(4),
+        SyntaxKind::StaticKw => Some(5),
+        SyntaxKind::SealedKw => Some(6),
+        SyntaxKind::NonSealedKw => Some(7),
+        SyntaxKind::FinalKw => Some(8),
+        SyntaxKind::TransientKw => Some(9),
+        SyntaxKind::VolatileKw => Some(10),
+        SyntaxKind::SynchronizedKw => Some(11),
+        SyntaxKind::NativeKw => Some(12),
+        SyntaxKind::StrictfpKw => Some(13),
+        SyntaxKind::ValueKw => Some(14),
+        _ => None,
+    }
+}
+
+/// Formats `@Ann` or `@Ann(...)`.
+pub(super) fn format_annotation<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        parts.push(ctx.element(&elem));
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats `(...)` annotation argument list.
+pub(super) fn format_annotation_arg_list<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    ctx.format_delimited_comma_list(node, SyntaxKind::LParen, SyntaxKind::RParen, false)
+}
+
+/// Formats `key = value` inside an annotation argument list.
+pub(super) fn format_annotation_elem_pair<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::Eq => {
+                parts.push(ctx.b.space());
+                parts.push(ctx.token(&t));
+                parts.push(ctx.b.space());
+            }
+            other => parts.push(ctx.element(&other)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+/// Formats `{ val1, val2 }` annotation array initializer.
+pub(super) fn format_annotation_array_init<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    ctx.format_delimited_comma_list(node, SyntaxKind::LBrace, SyntaxKind::RBrace, true)
+}
+
+/// Formats `(Param, ...)` formal parameter list.
+pub(super) fn format_param_list<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    ctx.format_delimited_comma_list(node, SyntaxKind::LParen, SyntaxKind::RParen, false)
+}
+
+/// Formats a formal `Param`.
+pub(super) fn format_param<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    format_typed_param_like(ctx, node)
+}
+
+/// Formats an explicit `ReceiverParam` (`Type [Outer.]this`).
+pub(super) fn format_receiver_param<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    let mut parts = Vec::new();
+    let mut saw_type = false;
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                parts.push(format_modifiers(ctx, &n, ModifierLayout::Inline));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) if !saw_type => {
+                saw_type = true;
+                parts.push(ctx.format_node(&n));
+                parts.push(ctx.b.space());
+            }
+            other => parts.push(ctx.element(&other)),
+        }
+    }
+    ctx.b.concat(parts)
+}
+
+fn format_typed_param_like<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
+    let mut parts = Vec::new();
+    let mut saw_type = false;
+    let mut prev_was_varargs = false;
+
+    for elem in node.children_with_tokens() {
+        match elem {
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Modifiers => {
+                parts.push(format_modifiers(ctx, &n, ModifierLayout::Inline));
+                parts.push(ctx.b.space());
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::Annotation => {
+                // Varargs type-use annotation: `String @Ann ... args`
+                parts.push(ctx.b.space());
+                parts.push(format_annotation(ctx, &n));
+            }
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::DotDotDot => {
+                // Space before `...` only if preceded by a varargs annotation.
+                if let Some(prev) = t.parent().children().last()
+                    && prev.kind() == SyntaxKind::Annotation
+                {
+                    parts.push(ctx.b.space());
+                }
+                parts.push(ctx.token(&t));
+                prev_was_varargs = true;
+            }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ArrayDim => {
+                parts.push(ctx.format_node(&n));
+            }
+            SyntaxElement::Node(n) if !saw_type => {
+                saw_type = true;
+                parts.push(ctx.format_node(&n));
+            }
+            SyntaxElement::Token(t)
+                if matches!(t.kind(), SyntaxKind::Ident | SyntaxKind::UnderscoreKw) =>
+            {
+                if saw_type || prev_was_varargs {
+                    parts.push(ctx.b.space());
+                }
+                parts.push(ctx.token(&t));
+                prev_was_varargs = false;
+            }
+            other => parts.push(ctx.element(&other)),
+        }
+    }
+
+    ctx.b.concat(parts)
+}

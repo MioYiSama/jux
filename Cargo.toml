@@ -2,7 +2,9 @@
 resolver = "3"
 members = [
     "crates/jux_base",
+    "crates/jux_cli",
     "crates/jux_diagnostics",
+    "crates/jux_fmt",
     "crates/jux_lexer",
     "crates/jux_spikes",
     "crates/jux_syntax",
@@ -19,20 +21,30 @@ license = "Apache-2.0 OR MIT"
 # Internal crates
 jux_base = { path = "crates/jux_base" }
 jux_diagnostics = { path = "crates/jux_diagnostics" }
+jux_fmt = { path = "crates/jux_fmt" }
 jux_lexer = { path = "crates/jux_lexer" }
+jux_syntax = { path = "crates/jux_syntax" }
 
 # External dependencies
+anyhow = "1.0"
 blake3 = "1.8"
+bumpalo = { version = "3.17", features = ["collections"] }
+clap = { version = "4.5", features = ["derive"] }
+ignore = "0.4"
 memchr = "2.8"
+mimalloc = "0.1"
 proptest = "1.12"
 rustc-hash = "2.1"
 salsa = "0.28"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+similar = "2.7"
 smol_str = "0.3"
 tempfile = "3.27"
 thiserror = "2.0"
+tikv-jemallocator = "0.6"
+toml = "0.8"
 triomphe = "0.1"
 unicode-width = "0.2"
 zip = { version = "7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }

@@ -45,6 +45,11 @@ jobs:
         run: cargo test -p jux_spikes --test spike_a
       - name: Spike B Contract Gate (JDK 21)
         run: cargo test -p jux_spikes --test spike_b
+      - name: M1A Formatter & Text Block Gate (JDK 21)
+        run: |
+          cargo test -p jux_fmt --test formatter_gates
+          cargo test -p jux_fmt --test text_block_semantics
+          cargo test -p jux_cli --test cli_fmt
       - name: Doc
         if: matrix.os == 'ubuntu-latest'
         run: cargo doc --workspace --all-features --no-deps
@@ -90,6 +95,7 @@ jobs:
         run: |
           test "$(git -C .corpus/input rev-parse HEAD)" = "${{ matrix.sha }}"
           cargo test --locked -p jux_syntax --test java_corpus pinned_external_corpus_round_trips -- --ignored --exact --nocapture
+          cargo test --locked -p jux_fmt --test corpus_idempotency pinned_external_corpus_idempotent_and_comment_lossless -- --ignored --exact --nocapture
 
   msrv:
     name: MSRV 1.88.0 (${{ matrix.os }})

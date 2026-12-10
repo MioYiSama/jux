@@ -1,0 +1,30 @@
+[package]
+name = "jux_cli"
+description = "Unified CLI entrypoint for jux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jux"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ignore.workspace = true
+jux_fmt.workspace = true
+similar.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+tikv-jemallocator.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
