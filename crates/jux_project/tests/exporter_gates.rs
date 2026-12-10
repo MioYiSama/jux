@@ -90,7 +90,7 @@ fn gradle_sync_keeps_interleaved_project_and_file_dependencies() {
     put(
         temp.path(),
         "build.gradle",
-        "plugins { id 'java' }\ndependencies { implementation project(':lib') }\ntasks.compileJava.classpath = files('a.jar', project(':lib').layout.buildDirectory.dir('classes/java/main'), 'b.jar')\ntasks.register('printGateClasspath') { doLast { tasks.compileJava.classpath.files.each { println 'GATE_PATH=' + it.absolutePath } } }\n",
+        "plugins { id 'java' }\ndependencies { implementation project(':lib') }\ntasks.compileJava.classpath = files('a.jar', project(':lib').layout.buildDirectory.dir('classes/java/main'), 'b.jar')\ntasks.register('printGateClasspath') { doLast { tasks.compileJava.classpath.files.each { println 'GATE_PATH=' + project.relativePath(it) } } }\n",
     );
     put(temp.path(), "lib/build.gradle", "plugins { id 'java' }\n");
     put(temp.path(), "a.jar", "");
@@ -116,17 +116,12 @@ fn gradle_sync_keeps_interleaved_project_and_file_dependencies() {
         "Gradle oracle: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let lib_root = temp
-        .path()
-        .canonicalize()
-        .expect("real fixture directory")
-        .join("lib");
     let oracle: Vec<_> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.strip_prefix("GATE_PATH="))
         .map(|path| {
             let path = Path::new(path);
-            if path.starts_with(&lib_root) || path.starts_with(temp.path().join("lib")) {
+            if path.starts_with("lib") {
                 "lib".to_owned()
             } else {
                 path.file_name()
