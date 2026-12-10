@@ -1884,6 +1884,348 @@ fn comment_output_boundary_controls_eof_and_crlf() {
     );
 }
 
+fn source_non_trivia_tokens(src: &str) -> Vec<(SyntaxKind, String)> {
+    let parsed = jux_syntax::parse(src, ParseMode::Full);
+    assert!(
+        parsed.errors().is_empty(),
+        "expected valid Java without syntax errors: {:?}\n{src}",
+        parsed.errors()
+    );
+    parsed
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|elem| match elem {
+            SyntaxElement::Token(tok) if tok.kind() != SyntaxKind::Eof => {
+                Some((tok.kind(), tok.text().to_owned()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn options_with_width(preset: StylePreset, line_width: usize) -> FormatOptions {
+    let mut opts = FormatOptions::from_preset(preset);
+    opts.line_width = line_width;
+    opts
+}
+
+#[test]
+fn field_spacing_stable_wrapped_initializer_wide_and_narrow_across_presets() {
+    let input = concat!(
+        "public class Config {\n",
+        "  private static final String ENDPOINT = \"https://api.example.com/v1/items\";\n",
+        "  private int retries = 3;\n",
+        "}\n",
+    );
+    let expected_tokens = source_non_trivia_tokens(input);
+
+    for preset in [
+        StylePreset::Google,
+        StylePreset::Palantir,
+        StylePreset::Standard,
+    ] {
+        // Wide width: initializer stays single-line, consecutive fields remain adjacent.
+        let wide_opts = options_with_width(preset, 120);
+        let wide = format_and_verify_idempotent(input, &wide_opts);
+        assert_eq!(source_non_trivia_tokens(&wide), expected_tokens);
+        assert!(
+            wide.contains("ENDPOINT = \"https://api.example.com/v1/items\";\n"),
+            "[{preset:?} wide] expected single-line initializer:\n{wide}"
+        );
+        assert!(
+            !wide.contains(";\n\n"),
+            "[{preset:?} wide] consecutive fields must stay adjacent:\n{wide}"
+        );
+
+        // Narrow width: first pass wraps the single-line initializer onto multiple lines,
+        // keeps tokens identical, keeps fields adjacent, and is stable on pass 2.
+        let narrow_opts = options_with_width(preset, 45);
+        let narrow = format_and_verify_idempotent(input, &narrow_opts);
+        assert_eq!(source_non_trivia_tokens(&narrow), expected_tokens);
+        assert!(
+            narrow.lines().count() > input.lines().count(),
+            "[{preset:?} narrow] first pass must wrap initializer:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("ENDPOINT =\n"),
+            "[{preset:?} narrow] expected line break after `=`:\n{narrow}"
+        );
+        assert!(
+            !narrow.contains(";\n\n"),
+            "[{preset:?} narrow] wrapped field must stay adjacent to next field:\n{narrow}"
+        );
+    }
+}
+
+#[test]
+fn field_spacing_stable_short_and_annotated_fields() {
+    let presets = [
+        StylePreset::Google,
+        StylePreset::Palantir,
+        StylePreset::Standard,
+    ];
+    let widths = [120usize, 45usize];
+
+    // 1. Short fields without modifiers stay compact.
+    let short_fields = "class ShortFields {\n  int a = 1;\n  int b = 2;\n}\n";
+    let short_tokens = source_non_trivia_tokens(short_fields);
+    for preset in presets {
+        for width in widths {
+            let out =
+                format_and_verify_idempotent(short_fields, &options_with_width(preset, width));
+            assert_eq!(source_non_trivia_tokens(&out), short_tokens);
+            assert!(
+                !out.contains("int a = 1;\n\n"),
+                "[{preset:?} w={width}] short fields must stay adjacent:\n{out}"
+            );
+        }
+    }
+
+    // 2. Annotated fields (single-line input that wraps on pass 1 + multiline annotated field).
+    let annotated_fields = concat!(
+        "class AnnotatedFields {\n",
+        "  @Deprecated private int legacy = 1;\n",
+        "  @SuppressWarnings(\"unused\")\n",
+        "  private int current = 2;\n",
+        "  private int plain = 3;\n",
+        "}\n",
+    );
+    let annotated_tokens = source_non_trivia_tokens(annotated_fields);
+    for preset in presets {
+        for width in widths {
+            let out =
+                format_and_verify_idempotent(annotated_fields, &options_with_width(preset, width));
+            assert_eq!(source_non_trivia_tokens(&out), annotated_tokens);
+            assert!(
+                out.contains("@Deprecated\n"),
+                "[{preset:?} w={width}] first pass must wrap declaration annotation:\n{out}"
+            );
+            assert!(
+                !out.contains(";\n\n"),
+                "[{preset:?} w={width}] annotated consecutive fields must stay adjacent:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn field_spacing_stable_explicit_blanks_javadoc_and_methods() {
+    let presets = [
+        StylePreset::Google,
+        StylePreset::Palantir,
+        StylePreset::Standard,
+    ];
+    let widths = [120usize, 45usize];
+
+    // 1. Explicit single blank line between fields is preserved, while a normal newline is not
+    //    promoted to a blank line (including with trailing comments across the CST trivia split).
+    let blank_separated = concat!(
+        "class BlankSeparatedFields {\n",
+        "  int a = 1;\n",
+        "\n",
+        "  int b = 2;\n",
+        "  int c = 3; // trailing note\n",
+        "  int d = 4; // trailing before blank\n",
+        "\n",
+        "  int e = 5;\n",
+        "}\n",
+    );
+    let blank_tokens = source_non_trivia_tokens(blank_separated);
+    for preset in presets {
+        for width in widths {
+            let out =
+                format_and_verify_idempotent(blank_separated, &options_with_width(preset, width));
+            assert_eq!(source_non_trivia_tokens(&out), blank_tokens);
+            assert!(
+                out.contains("int a = 1;\n\n"),
+                "[{preset:?} w={width}] explicit blank line between fields must be preserved:\n{out}"
+            );
+            assert!(
+                !out.contains("int b = 2;\n\n"),
+                "[{preset:?} w={width}] single newline must not become a blank line:\n{out}"
+            );
+            assert!(
+                !out.contains("// trailing note\n\n"),
+                "[{preset:?} w={width}] single newline after trailing comment must not become a blank line:\n{out}"
+            );
+            assert!(
+                out.contains("// trailing before blank\n\n"),
+                "[{preset:?} w={width}] blank line after trailing comment must be preserved:\n{out}"
+            );
+        }
+    }
+
+    // 2. Subsequent field with Javadoc or Markdown Javadoc keeps a separating blank line.
+    let javadoc_fields = concat!(
+        "class JavadocFields {\n",
+        "  private int first = 1;\n",
+        "  /** Second field doc. */\n",
+        "  private int second = 2;\n",
+        "  /// Third field markdown doc.\n",
+        "  private int third = 3;\n",
+        "}\n",
+    );
+    let javadoc_tokens = source_non_trivia_tokens(javadoc_fields);
+    for preset in presets {
+        for width in widths {
+            let out =
+                format_and_verify_idempotent(javadoc_fields, &options_with_width(preset, width));
+            assert_eq!(source_non_trivia_tokens(&out), javadoc_tokens);
+            assert!(
+                out.contains("private int first = 1;\n\n"),
+                "[{preset:?} w={width}] Javadoc field must be preceded by a blank line:\n{out}"
+            );
+            assert!(
+                out.contains("private int second = 2;\n\n"),
+                "[{preset:?} w={width}] Markdown Javadoc field must be preceded by a blank line:\n{out}"
+            );
+        }
+    }
+
+    // 3. Two consecutive methods always keep a separating blank line.
+    let methods = concat!(
+        "class Methods {\n",
+        "  int one() { return 1; }\n",
+        "  int two() { return 2; }\n",
+        "}\n",
+    );
+    let method_tokens = source_non_trivia_tokens(methods);
+    for preset in presets {
+        for width in widths {
+            let out = format_and_verify_idempotent(methods, &options_with_width(preset, width));
+            assert_eq!(source_non_trivia_tokens(&out), method_tokens);
+            assert!(
+                out.contains("}\n\n"),
+                "[{preset:?} w={width}] consecutive methods must have a blank line between them:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn field_spacing_stable_compact_source_consecutive_fields() {
+    let input = concat!(
+        "String endpoint = \"https://api.example.com/v1/compact\";\n",
+        "int retries = 3;\n",
+        "\n",
+        "int grouped = 4;\n",
+        "/** Documented field. */\n",
+        "int documented = 5;\n",
+        "void main() {\n",
+        "  IO.println(endpoint);\n",
+        "}\n",
+    );
+    let expected_tokens = source_non_trivia_tokens(input);
+
+    for preset in [
+        StylePreset::Google,
+        StylePreset::Palantir,
+        StylePreset::Standard,
+    ] {
+        let wide = format_and_verify_idempotent(input, &options_with_width(preset, 120));
+        assert_eq!(source_non_trivia_tokens(&wide), expected_tokens);
+        assert!(
+            wide.contains("endpoint = \"https://api.example.com/v1/compact\";\nint retries = 3;"),
+            "[{preset:?} wide] compact consecutive fields must stay adjacent:\n{wide}"
+        );
+        assert!(
+            wide.contains("int retries = 3;\n\nint grouped = 4;"),
+            "[{preset:?} wide] explicit blank line between compact fields must be preserved:\n{wide}"
+        );
+        assert!(
+            wide.contains("int grouped = 4;\n\n/** Documented field. */"),
+            "[{preset:?} wide] documented compact field must have a preceding blank line:\n{wide}"
+        );
+
+        let narrow = format_and_verify_idempotent(input, &options_with_width(preset, 40));
+        assert_eq!(source_non_trivia_tokens(&narrow), expected_tokens);
+        assert!(
+            narrow.contains("endpoint =\n"),
+            "[{preset:?} narrow] first pass must wrap compact field initializer:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("\"https://api.example.com/v1/compact\";\nint retries = 3;"),
+            "[{preset:?} narrow] wrapped compact field must stay adjacent to next field:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("int retries = 3;\n\nint grouped = 4;"),
+            "[{preset:?} narrow] explicit blank line between compact fields must be preserved:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("int grouped = 4;\n\n/** Documented field. */"),
+            "[{preset:?} narrow] documented compact field must have a preceding blank line:\n{narrow}"
+        );
+    }
+}
+
+#[test]
+fn field_spacing_stable_annotation_type_elements() {
+    let input = concat!(
+        "public @interface ServiceConfig {\n",
+        "  String[] endpoints() default {\"alpha\", \"beta\", \"gamma\", \"delta\"};\n",
+        "  @Deprecated int retries() default 3;\n",
+        "  boolean enabled() default true;\n",
+        "\n",
+        "  String group() default \"default\";\n",
+        "  /** Timeout in milliseconds. */\n",
+        "  long timeoutMs() default 1000L;\n",
+        "}\n",
+    );
+    let expected_tokens = source_non_trivia_tokens(input);
+
+    for preset in [
+        StylePreset::Google,
+        StylePreset::Palantir,
+        StylePreset::Standard,
+    ] {
+        let wide = format_and_verify_idempotent(input, &options_with_width(preset, 120));
+        assert_eq!(source_non_trivia_tokens(&wide), expected_tokens);
+        assert!(
+            wide.contains("@Deprecated\n"),
+            "[{preset:?} wide] annotation on element must wrap onto its own line:\n{wide}"
+        );
+        assert!(
+            !wide.contains("\"delta\"};\n\n"),
+            "[{preset:?} wide] consecutive annotation elements must stay adjacent:\n{wide}"
+        );
+        assert!(
+            !wide.contains("retries() default 3;\n\n"),
+            "[{preset:?} wide] annotated element must stay adjacent to next element:\n{wide}"
+        );
+        assert!(
+            wide.contains("enabled() default true;\n\n"),
+            "[{preset:?} wide] explicit blank line between annotation elements must be preserved:\n{wide}"
+        );
+        assert!(
+            wide.contains("group() default \"default\";\n\n"),
+            "[{preset:?} wide] Javadoc annotation element must have a preceding blank line:\n{wide}"
+        );
+
+        let narrow = format_and_verify_idempotent(input, &options_with_width(preset, 45));
+        assert_eq!(source_non_trivia_tokens(&narrow), expected_tokens);
+        assert!(
+            narrow.lines().count() > wide.lines().count(),
+            "[{preset:?} narrow] first pass must wrap long annotation element default:\n{narrow}"
+        );
+        assert!(
+            !narrow.contains("};\n\n"),
+            "[{preset:?} narrow] wrapped annotation element must stay adjacent to next element:\n{narrow}"
+        );
+        assert!(
+            !narrow.contains("retries() default 3;\n\n"),
+            "[{preset:?} narrow] annotated element must stay adjacent to next element:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("enabled() default true;\n\n"),
+            "[{preset:?} narrow] explicit blank line between annotation elements must be preserved:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("group() default \"default\";\n\n"),
+            "[{preset:?} narrow] Javadoc annotation element must have a preceding blank line:\n{narrow}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

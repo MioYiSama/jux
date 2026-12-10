@@ -785,9 +785,7 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                 parts.push(sep);
             } else if let Some(prev) = prev_node {
                 let want_blank = blank_line_between(prev, item)
-                    || item
-                        .first_token()
-                        .is_some_and(|t| has_leading_blank_line_after(&t, last_protected_end));
+                    || has_blank_line_between_after(prev, item, last_protected_end);
                 if want_blank {
                     parts.push(self.b.empty_line());
                 } else {
@@ -950,11 +948,23 @@ impl<'a, 'src> FormatContext<'a, 'src> {
     }
 }
 
-/// Returns `true` if `tok`'s leading trivia after `after` (or from the start when
-/// `after` is `None`) begins with at least one blank line before the next comment or token.
-pub(super) fn has_leading_blank_line_after(tok: &SyntaxToken, after: Option<Utf8Offset>) -> bool {
-    let mut newlines = 0usize;
-    for piece in tok.leading_trivia() {
+/// Returns `true` if at least one blank line separates `prev` and `curr` after `after`
+/// (or from the start when `after` is `None`) before any leading comments on `curr`.
+///
+/// Because the CST attaches the first line terminator after a token as `trailing_trivia`
+/// and any subsequent blank lines as `leading_trivia` on the next token, a single blank
+/// line between adjacent tokens contributes one newline to each side of the boundary.
+pub(super) fn has_blank_line_between_after(
+    prev: &SyntaxNode,
+    curr: &SyntaxNode,
+    after: Option<Utf8Offset>,
+) -> bool {
+    let Some(curr_first) = curr.first_token() else {
+        return false;
+    };
+
+    let mut leading_newlines = 0usize;
+    for piece in curr_first.leading_trivia() {
         if let Some(limit) = after
             && piece.range().start() < limit
         {
@@ -962,21 +972,39 @@ pub(super) fn has_leading_blank_line_after(tok: &SyntaxToken, after: Option<Utf8
         }
         match piece.kind() {
             SyntaxKind::Newline => {
-                newlines += 1;
-                if newlines >= 2 {
+                leading_newlines += 1;
+                if leading_newlines >= 2 {
                     return true;
                 }
             }
             SyntaxKind::Whitespace => {}
+            _ => break,
+        }
+    }
+
+    if leading_newlines == 0 {
+        return false;
+    }
+
+    let Some(prev_last) = prev.last_token() else {
+        return false;
+    };
+    if prev_last.full_range().end() != curr_first.full_range().start() {
+        return false;
+    }
+
+    for piece in prev_last.trailing_trivia().into_iter().rev() {
+        if let Some(limit) = after
+            && piece.range().start() < limit
+        {
+            continue;
+        }
+        match piece.kind() {
+            SyntaxKind::Newline => return true,
+            SyntaxKind::Whitespace => {}
             _ => return false,
         }
     }
-    false
-}
 
-/// Checks whether a CST node represents a single-line construct (contains no newlines in its source).
-pub(super) fn is_multiline_node(node: &SyntaxNode, src: &str) -> bool {
-    node.text_range()
-        .slice(src)
-        .is_some_and(|s| s.contains('\n') || s.contains('\r'))
+    false
 }

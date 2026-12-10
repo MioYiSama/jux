@@ -6,7 +6,7 @@ use jux_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::comments::has_leading_blank_line;
 use crate::doc::Doc;
-use crate::format::{FormatContext, has_leading_blank_line_after, is_multiline_node};
+use crate::format::{FormatContext, has_blank_line_between_after};
 use crate::options::ImportGroup;
 
 /// Controls whether declaration annotations sit on their own lines or inline.
@@ -84,17 +84,16 @@ pub(super) fn format_source_file<'a>(
         if let Some(sep) = pending_sep.take() {
             parts.push(sep);
         } else if !parts.is_empty() {
-            // In JEP 512 compact source files, consecutive simple fields stay compact unless blank-lined.
+            // In JEP 512 compact source files, consecutive fields stay compact unless
+            // separated by an explicit blank line or leading comments/Javadoc.
             if let Some(prev) = prev_node
                 && root.kind() == SyntaxKind::CompactCompilationUnit
                 && prev.kind() == SyntaxKind::FieldDecl
                 && node.kind() == SyntaxKind::FieldDecl
-                && !is_multiline_node(prev, ctx.src)
-                && !is_multiline_node(node, ctx.src)
-                && !node.first_token().is_some_and(|t| {
-                    has_leading_blank_line_after(&t, last_protected_end)
-                        || ctx.comments.has_unformatted_leading_comments(&t)
-                })
+                && !has_blank_line_between_after(prev, node, last_protected_end)
+                && !node
+                    .first_token()
+                    .is_some_and(|t| ctx.comments.has_unformatted_leading_comments(&t))
             {
                 parts.push(ctx.b.hard_line());
             } else {
@@ -523,10 +522,7 @@ pub(super) fn format_type_list_clause<'a>(
 
 /// Formats `{ member* }` class, interface, record, or anonymous class body.
 pub(super) fn format_class_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
-    let src = ctx.src;
-    format_braced_member_body(ctx, node, |prev, curr| {
-        should_blank_line_members(prev, curr, src)
-    })
+    format_braced_member_body(ctx, node, should_blank_line_members)
 }
 
 /// Formats `{ annotation_elem* }` body of an `@interface`.
@@ -534,39 +530,36 @@ pub(super) fn format_annotation_body<'a>(
     ctx: &mut FormatContext<'a, '_>,
     node: &SyntaxNode,
 ) -> Doc<'a> {
-    let src = ctx.src;
-    format_braced_member_body(ctx, node, |prev, curr| {
-        should_blank_line_members(prev, curr, src)
-    })
+    format_braced_member_body(ctx, node, should_blank_line_members)
 }
 
-fn should_blank_line_members(prev: &SyntaxNode, curr: &SyntaxNode, src: &str) -> bool {
+fn should_blank_line_members(prev: &SyntaxNode, curr: &SyntaxNode) -> bool {
     if matches!(prev.kind(), SyntaxKind::EmptyDecl) || matches!(curr.kind(), SyntaxKind::EmptyDecl)
     {
         return false;
     }
-    // Consecutive single-line fields without Javadoc/leading comments stay adjacent.
-    if prev.kind() == SyntaxKind::FieldDecl
-        && curr.kind() == SyntaxKind::FieldDecl
-        && !is_multiline_node(prev, src)
-        && !is_multiline_node(curr, src)
-        && !curr.first_token().is_some_and(|t| {
-            t.leading_trivia().iter().any(|p| {
-                p.kind() == SyntaxKind::DocComment || p.kind() == SyntaxKind::MarkdownDocComment
-            })
+    // Consecutive fields or annotation elements stay compact unless the next member
+    // carries a Javadoc comment (explicit blank lines are preserved separately).
+    let compact_pair = matches!(
+        (prev.kind(), curr.kind()),
+        (SyntaxKind::FieldDecl, SyntaxKind::FieldDecl)
+            | (
+                SyntaxKind::AnnotationElemDecl,
+                SyntaxKind::AnnotationElemDecl
+            )
+    );
+    !compact_pair || has_leading_doc_comment(curr)
+}
+
+fn has_leading_doc_comment(node: &SyntaxNode) -> bool {
+    node.first_token().is_some_and(|t| {
+        t.green().leading_trivia().iter().any(|p| {
+            matches!(
+                p.kind(),
+                SyntaxKind::DocComment | SyntaxKind::MarkdownDocComment
+            )
         })
-    {
-        return false;
-    }
-    // Consecutive single-line annotation elements stay adjacent unless separated in source.
-    if prev.kind() == SyntaxKind::AnnotationElemDecl
-        && curr.kind() == SyntaxKind::AnnotationElemDecl
-        && !is_multiline_node(prev, src)
-        && !is_multiline_node(curr, src)
-    {
-        return false;
-    }
-    true
+    })
 }
 
 fn format_braced_member_body<'a>(
@@ -791,11 +784,8 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
         if !constants.is_empty() || !body_parts.is_empty() {
             body_parts.push(ctx.b.empty_line());
         }
-        let src = ctx.src;
-        let (list_doc, list_end) = ctx
-            .format_statement_like_list_with_end(&members, |prev, curr| {
-                should_blank_line_members(prev, curr, src)
-            });
+        let (list_doc, list_end) =
+            ctx.format_statement_like_list_with_end(&members, should_blank_line_members);
         body_parts.push(list_doc);
         emitted_end = list_end;
     }
