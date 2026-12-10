@@ -26,12 +26,10 @@
 
 ### 1.2 Hardlink Proxy 路由架构（借鉴 `rustup`）
 
-安装 `jux` 后，`$JUX_HOME/bin` 目录（加入 `PATH` 最前方）包含指向同一个 `jux` 主二进制的硬链接（在不支持硬链接的文件系统回退为符号链接）：
+运行 `jux jdk setup-proxies` 后，将命令输出的代理目录加入 `PATH` 最前方。目录默认在 XDG 或 Windows AppData 的 jux 数据目录中，详见[目录布局](04-jdk-pkg-and-build.md#12-安全下载原子安装与目录布局)。代理优先使用指向 `jux` 的硬链接；不支持时回退为符号链接或复制：
 
 ```text
-$JUX_HOME/bin/
-├── jux      (主二进制)
-├── juxx     -> hardlink to jux (等价于 `jux x`)
+代理目录/
 ├── java     -> hardlink to jux
 ├── javac    -> hardlink to jux
 ├── jar      -> hardlink to jux
@@ -55,7 +53,7 @@ flowchart LR
     C -- 否 --> D{"3. 目录向上查找配置文件"}
     D -- "jux.toml [toolchain]" --> P3["读取 toolchain.java + vendor"]
     D -- ".java-version / .sdkmanrc" --> P4["兼容读取存量版本声明"]
-    D -- 未找到 --> E["4. 全局默认 ($JUX_HOME/config.toml)"]
+    D -- 未找到 --> E["4. 全局默认 (config.toml)"]
     P1 --> F["定位本地 JDK 路径"]
     P2 --> F
     P3 --> F

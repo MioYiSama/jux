@@ -7,11 +7,32 @@
 //! both CLI auto-fixes and LSP code actions so editor and CI behavior stay
 //! byte-for-byte identical.
 
+mod checkstyle_xml;
 mod diagnostic;
 mod edit;
+mod json;
 mod render;
+mod sarif;
+mod structured;
 
+pub use checkstyle_xml::render_diagnostics_checkstyle_xml;
 pub use diagnostic::{Diagnostic, DiagnosticCode, FileSpan, RelatedSpan, Severity};
+pub use json::render_diagnostics_json;
+pub use sarif::{RuleDescriptor, render_diagnostics_sarif};
+
+/// Output backend for a collection of diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OutputFormat {
+    /// Human-readable terminal output.
+    #[default]
+    Tty,
+    /// Jux JSON output.
+    Json,
+    /// SARIF 2.1.0 output.
+    Sarif,
+    /// Checkstyle XML output.
+    CheckstyleXml,
+}
 pub use edit::{Applicability, ApplyEditError, CodeFix, FileTextEdit, TextEdit, apply_text_edits};
 pub use render::{
     ColorMode, RenderOptions, SingleFileSource, SourceFileView, SourceLookup, render_diagnostic,

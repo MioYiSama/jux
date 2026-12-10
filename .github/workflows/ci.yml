@@ -50,6 +50,17 @@ jobs:
           cargo test -p jux_fmt --test formatter_gates
           cargo test -p jux_fmt --test text_block_semantics
           cargo test -p jux_cli --test cli_fmt
+      - name: M1B Non-ASCII Diagnostics, SARIF & Fix Gate
+        run: |
+          cargo test --locked -p jux_diagnostics --test multi_format_non_ascii
+          cargo test --locked -p jux_lint -p jux_migrate
+          cargo test --locked -p jux_cli --test cli_lint
+      - name: M1B Single-Flight Install & CERNET Mirror Routing Gate
+        run: |
+          cargo test --locked -p jux_cache --test single_flight_and_cas
+          cargo test --locked -p jux_jdk
+      - name: M1B Hardlink Proxy < 5ms Overhead Gate
+        run: cargo test --locked --release -p jux_cli --test cli_proxy_and_jdk -- --nocapture
       - name: Doc
         if: matrix.os == 'ubuntu-latest'
         run: cargo doc --workspace --all-features --no-deps
@@ -102,6 +113,28 @@ jobs:
           test "$(git -C .corpus/input rev-parse HEAD)" = "${{ matrix.sha }}"
           cargo test --locked -p jux_syntax --test java_corpus pinned_external_corpus_round_trips -- --ignored --exact --nocapture
           cargo test --locked -p jux_fmt --test corpus_idempotency pinned_external_corpus_idempotent_and_comment_lossless -- --ignored --exact --nocapture
+      - name: M1B read-only lint corpus throughput gate
+        env:
+          JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
+          JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, time
+
+          start = time.monotonic()
+          lint = subprocess.run(
+              ['target/debug/jux', 'lint', '--format', 'json', os.environ['JUX_CORPUS_DIR']],
+              capture_output=True, timeout=90,
+          )
+          elapsed = time.monotonic() - start
+          if lint.returncode not in (0, 1) or lint.stderr:
+              raise SystemExit(f'lint failed ({lint.returncode}): {lint.stderr.decode(errors="replace")}')
+          report = json.loads(lint.stdout)
+          if not report['diagnostics']:
+              raise SystemExit('expected non-empty diagnostics in the pinned Java corpus')
+          print(f'Linted {os.environ["JUX_EXPECTED_FILES"]}-file corpus in {elapsed:.2f}s; '
+                f'{report["summary"]["total"]} diagnostics')
+          PY
       - name: Setup JDK 21 (Temurin) for Guava test toolchain
         id: guava-java-21
         if: matrix.name == 'guava'

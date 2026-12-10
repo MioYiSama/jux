@@ -143,7 +143,7 @@ flowchart LR
   - `jux_diagnostics` 补齐 JSON、SARIF 2.1.0、Checkstyle XML 输出；`jux migrate --from checkstyle`。
 - [ ] **1B.2 JDK 管理器与 Hardlink Proxy（`jux jdk`）**
   - 稀疏静态 JDK 索引（Temurin / Corretto / Zulu / GraalVM / OpenJDK LTS 及隔离 EA 通道，支持企业镜像覆写）。
-  - **中国大陆自动检测与镜像加速**：自动检测用户是否位于中国大陆（遵循显式配置 `JUX_JDK_MIRROR` / `config.toml` 优先，其次结合本地环境与轻量网络探测）；命中时优先通过 `https://mirrors.cernet.edu.cn/list/openjdk` 下载对应 OpenJDK/Temurin 发行包，镜像缺失（如冷门发行商/EA 版本）或异常时自动回退上游官方源，全程强制执行一致的 SHA-256 校验。
+  - **中国大陆自动检测与镜像加速**：自动检测用户是否位于中国大陆（遵循显式配置 `JUX_JDK_MIRROR` / `config.toml` 优先，其次结合本地环境与轻量网络探测）；命中时优先使用 CERNET MirrorZ 的二进制 302 端点：Temurin 为 `https://mirrors.cernet.edu.cn/Adoptium/<major>/jdk/<arch>/<os>/<file>`，OpenJDK 为 `https://mirrors.cernet.edu.cn/openjdk/<version>/<file>`。镜像缺失或异常时回退上游；若下载内容的 SHA-256 不匹配，则直接拒绝安装，不再回退。
   - 流式下载（`reqwest` + `rustls`，仅网络命令惰性初始化 Tokio）+ SHA-256 实时校验 + `flate2(zlib-rs)`/`tar` 临时目录解压 + 原子 `rename` 发布 + 跨进程文件锁单飞协调（`fs4` 或 MSRV 1.89+ `std::fs::File::lock`，自动归一化 macOS `Contents/Home`）。
   - `jux_cli` 入口最前端实现 `argv[0]` Hardlink Proxy 路由（`+spec` → `JUX_JDK` → `jux.toml`/`.java-version`/`.sdkmanrc` → 全局默认；Unix `execve` 零开销替换）。
 
@@ -153,7 +153,7 @@ flowchart LR
 
 #### Go/No-Go 验收门禁
 1. 非 ASCII（中文 + 4 字节 Emoji）黄金测例下，TTY 下划线、SARIF 范围与 `--fix` 替换 100% 精准对齐。
-2. **并发安装与镜像路由可观测语义**：多进程同时触发同一 JDK 安装时，**最终只发布一份完整目录，所有等待者获得同一有效路径；中途强杀或校验失败不留下任何可被误认为成功的半成品目录**；在 Mock 区域检测下验证中国大陆自动路由至 `https://mirrors.cernet.edu.cn/list/openjdk`、镜像缺失时回退上游、显式配置可覆写，且 SHA-256 不匹配一律拒绝。
+2. **并发安装与镜像路由可观测语义**：多进程同时触发同一 JDK 安装时，**最终只发布一份完整目录，所有等待者获得同一有效路径；中途强杀或校验失败不留下任何可被误认为成功的半成品目录**；使用可注入的区域检测验证中国大陆自动选择 `/Adoptium/…` 或 `/openjdk/…` 端点、镜像缺失时回退上游、显式配置可覆写，且 SHA-256 不匹配一律拒绝。
 3. macOS / Linux / Windows 三平台单二进制发布，Proxy 额外转发开销 `< 5 ms`。
 
 ---

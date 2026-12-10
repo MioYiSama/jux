@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "releases": [
+    {
+      "vendor": "corretto",
+      "version": "17.0.21.1.2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://corretto.aws/downloads/resources/17.0.21.1.2/amazon-corretto-17.0.21.1.2-linux-aarch64.tar.gz",
+      "sha256": "f58bea1d8fca5788081a438e46997af0fe62491ef29b6ba4d9258cbfe8eeb5bb"
+    },
+    {
+      "vendor": "corretto",
+      "version": "21.0.13.1.2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://corretto.aws/downloads/resources/21.0.13.1.2/amazon-corretto-21.0.13.1.2-linux-aarch64.tar.gz",
+      "sha256": "55751c47c7e3be3b33af43ccdcf3a6f4814d308390b7400477594d421bd16a53"
+    },
+    {
+      "vendor": "corretto",
+      "version": "25.0.5.1.2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://corretto.aws/downloads/resources/25.0.5.1.2/amazon-corretto-25.0.5.1.2-linux-aarch64.tar.gz",
+      "sha256": "9370d3e5bcf0d165e6be4a78c3f6b57160af16d3033319af583800251eb91df2"
+    },
+    {
+      "vendor": "graalvm",
+      "version": "21.0.2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-21.0.2/graalvm-community-jdk-21.0.2_linux-aarch64_bin.tar.gz",
+      "sha256": "a34be691ce68f0acf4655c7c6c63a9a49ed276a11859d7224fd94fc2f657cd7a"
+    },
+    {
+      "vendor": "graalvm",
+      "version": "25.0.5.1",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/graalvm-community-jdk-25i6-25.0.5.1_linux-aarch64_bin.tar.gz",
+      "sha256": "d8e6edf0009bb5d70c6a670eb030d36aa804795427306434c0f7f63c01435307"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "28-ea+27",
+      "channel": "ea",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://download.java.net/java/early_access/jdk28/27/GPL/openjdk-28-ea+27_linux-aarch64_bin.tar.gz",
+      "sha256": "62a878d0bebddab0c58ccc1f37971b39668e628651ca39b62b844655ff450eb2"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "21.0.2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://download.java.net/java/GA/jdk21.0.2/f2283984656d49d69e91c558476027ac/13/GPL/openjdk-21.0.2_linux-aarch64_bin.tar.gz",
+      "sha256": "08db1392a48d4eb5ea5315cf8f18b89dbaf36cda663ba882cf03c704c9257ec2",
+      "cernet_mirror_path": "/openjdk/21.0.2/openjdk-21.0.2_linux-aarch64_bin.tar.gz"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "25.0.2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://download.java.net/java/GA/jdk25.0.2/b1e0dfa218384cb9959bdcb897162d4e/10/GPL/openjdk-25.0.2_linux-aarch64_bin.tar.gz",
+      "sha256": "671208d205e70c9805da45a483f670d49dd64654990a7b7223ccffb2abb070dd",
+      "cernet_mirror_path": "/openjdk/25.0.2/openjdk-25.0.2_linux-aarch64_bin.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "11.0.33.1+1",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin11-binaries/releases/download/jdk-11.0.33.1%2B1/OpenJDK11U-jdk_aarch64_linux_hotspot_11.0.33.1_1.tar.gz",
+      "sha256": "275b8e9f4c8892d6cbe1a2009e39124d46f8a22944c9b5722c81edd327947692",
+      "cernet_mirror_path": "/Adoptium/11/jdk/aarch64/linux/OpenJDK11U-jdk_aarch64_linux_hotspot_11.0.33.1_1.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "17.0.21.1+2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.21.1_2.tar.gz",
+      "sha256": "1d808f4b558e9de63d8ba3ead21ffc8b9de204894eff3c19d52c1480aa17cc58",
+      "cernet_mirror_path": "/Adoptium/17/jdk/aarch64/linux/OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.21.1_2.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "21.0.13.1+2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13.1_2.tar.gz",
+      "sha256": "8c72816a6b308842d5ed1f13e5826b69c567da4784f7238d7e800efa71fe54b1",
+      "cernet_mirror_path": "/Adoptium/21/jdk/aarch64/linux/OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13.1_2.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "25.0.5.1+2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz",
+      "sha256": "c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984",
+      "cernet_mirror_path": "/Adoptium/25/jdk/aarch64/linux/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "8.0.514+01",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin8-binaries/releases/download/jdk8u514-b01/OpenJDK8U-jdk_aarch64_linux_hotspot_8u514b01.tar.gz",
+      "sha256": "41e3284f630ba8d3543e7f7395ae433406bedff926c23ce70a97373aa8930f92",
+      "cernet_mirror_path": "/Adoptium/8/jdk/aarch64/linux/OpenJDK8U-jdk_aarch64_linux_hotspot_8u514b01.tar.gz"
+    },
+    {
+      "vendor": "zulu",
+      "version": "17.0.21.1+2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu17.70.201-ca-jdk17.0.21.1-linux_aarch64.tar.gz",
+      "sha256": "bf8a41fb9d469e6d645cd64d9bd4726a35d496ff821e812c42046e6fe77b4587"
+    },
+    {
+      "vendor": "zulu",
+      "version": "21.0.13.1+2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu21.54.201-ca-jdk21.0.13.1-linux_aarch64.tar.gz",
+      "sha256": "7a4683412f5eeee90261ac7eda8d7a96076d794656cb5078d8f0fb38bf2db554"
+    },
+    {
+      "vendor": "zulu",
+      "version": "25.0.5.1+2",
+      "channel": "ga",
+      "os": "linux",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu25.38.201-ca-jdk25.0.5.1-linux_aarch64.tar.gz",
+      "sha256": "7f0c356813de315dbac44d1a2a2d61a5cab9d6ac8f2cdff6e32c994be5c02da1"
+    }
+  ]
+}

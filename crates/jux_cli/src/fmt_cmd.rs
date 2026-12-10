@@ -14,6 +14,10 @@ use ignore::WalkBuilder;
 use jux_fmt::{FormatOptions, FormatSession, StylePreset};
 use similar::TextDiff;
 
+use crate::file_io::replace_file_safely;
+#[cfg(test)]
+use crate::file_io::replace_file_with_writer;
+
 /// Format Java source files without a JVM or project model.
 #[derive(Debug, Args)]
 pub(crate) struct FmtArgs {
@@ -503,65 +507,6 @@ fn resolve_file_options(
     }
 
     Ok(opts)
-}
-
-fn replace_file_safely(path: &Path, content: &[u8]) -> io::Result<()> {
-    replace_file_with_writer(path, |file| {
-        file.write_all(content)?;
-        file.flush()
-    })
-}
-
-fn replace_file_with_writer<F>(path: &Path, write_content: F) -> io::Result<()>
-where
-    F: FnOnce(&mut fs::File) -> io::Result<()>,
-{
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to write to symbolic link target",
-        ));
-    }
-    if !metadata.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "target is not a regular file",
-        ));
-    }
-
-    let original_permissions = metadata.permissions();
-    if original_permissions.readonly() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "target file is read-only",
-        ));
-    }
-
-    // Verify OS-level write permission without truncating or modifying the
-    // target, and close the handle before persisting so Windows rename does
-    // not encounter a sharing violation.
-    drop(fs::OpenOptions::new().write(true).open(path)?);
-
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    let mut temp = tempfile::Builder::new()
-        .prefix(".jux-fmt-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-
-    write_content(temp.as_file_mut())?;
-    temp.as_file_mut().flush()?;
-    temp.as_file().set_permissions(original_permissions)?;
-
-    // `NamedTempFile::persist` replaces an existing target without deleting
-    // the original first. On failure, `PersistError::file` drops here and
-    // removes the temporary file.
-    temp.persist(path).map_err(|err| err.error)?;
-    Ok(())
 }
 
 fn build_unified_diff(path: &Path, original: &str, formatted: &str) -> String {

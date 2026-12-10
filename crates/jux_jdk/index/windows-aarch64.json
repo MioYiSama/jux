@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "releases": [
+    {
+      "vendor": "zulu",
+      "version": "17.0.21.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu17.70.201-ca-jdk17.0.21.1-win_aarch64.zip",
+      "sha256": "023bddb8cde87e8c44f5573c3187568692f869f51147967e855ee16b71cdfa43"
+    },
+    {
+      "vendor": "zulu",
+      "version": "21.0.13.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu21.54.201-ca-jdk21.0.13.1-win_aarch64.zip",
+      "sha256": "904e945c83627646b44e00a7a7152e5fe50d33dd00775f60e6167e9916f8da40"
+    },
+    {
+      "vendor": "zulu",
+      "version": "25.0.5.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu25.38.201-ca-jdk25.0.5.1-win_aarch64.zip",
+      "sha256": "c37778de9e4bbb05aa5357251b36430e371c3ed001784f3792fe4cd4defcefdd"
+    }
+  ]
+}

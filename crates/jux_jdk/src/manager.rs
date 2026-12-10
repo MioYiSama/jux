@@ -1,0 +1,549 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use jux_base::Sha256Digest;
+use jux_cache::{FileLockGuard, JuxDirs};
+use serde::{Deserialize, Serialize};
+use toml::Table;
+
+use crate::{JdkError, JdkRelease, Result, ToolchainRequest, index, install, spec::version_key};
+
+/// Persistent user-level JDK settings.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct GlobalConfig {
+    /// Default toolchain specification.
+    pub default_jdk: Option<String>,
+    /// Mirror preference (`cernet`, `upstream`, or a mirror base URL).
+    pub jdk_mirror: Option<String>,
+    /// Optional remote sparse index URL.
+    pub jdk_index_url: Option<String>,
+    /// Whether commands may install missing toolchains.
+    pub auto_install: Option<bool>,
+}
+
+/// A completed managed installation or an adopted JDK.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct InstalledJdk {
+    /// Stable installation identifier.
+    pub id: String,
+    /// Distribution name.
+    pub vendor: String,
+    /// Full version.
+    pub version: String,
+    /// Release channel, `ga` or `ea`.
+    pub channel: String,
+    /// Normalized Java home.
+    pub home: PathBuf,
+    /// Whether the home belongs to the user rather than jux.
+    #[serde(default)]
+    pub adopted: bool,
+}
+
+/// Access to the local installation store and configured index.
+#[derive(Debug)]
+pub struct JdkManager {
+    pub(crate) dirs: JuxDirs,
+}
+
+impl JdkManager {
+    /// Discovers the configured Jux directories.
+    ///
+    /// # Errors
+    /// Returns an error if the home directory cannot be determined.
+    pub fn discover() -> Result<Self> {
+        Ok(Self {
+            dirs: JuxDirs::discover()?,
+        })
+    }
+
+    /// Loads global configuration without contacting the network.
+    ///
+    /// # Errors
+    /// Returns an error if the configuration cannot be read or parsed.
+    pub fn config(&self) -> Result<GlobalConfig> {
+        match fs::read_to_string(self.dirs.config_file()) {
+            Ok(text) => Ok(toml::from_str(&text)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GlobalConfig::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Lists completed installations without accessing the network.
+    ///
+    /// # Errors
+    /// Returns an error if the installation directory cannot be read.
+    pub fn list(&self) -> Result<Vec<InstalledJdk>> {
+        let entries = match fs::read_dir(self.dirs.jdks_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut result = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with('.') || !entry.file_type()?.is_dir()
+            {
+                continue;
+            }
+            let Ok(data) = fs::read(entry.path().join(".jux-jdk-meta.json")) else {
+                continue;
+            };
+            let Ok(jdk) = serde_json::from_slice::<InstalledJdk>(&data) else {
+                continue;
+            };
+            if entry.file_name() != std::ffi::OsStr::new(&jdk.id) {
+                continue;
+            }
+            if java_path(&jdk.home).is_file() {
+                result.push(jdk);
+            }
+        }
+        result.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(result)
+    }
+
+    /// Loads the embedded and configured sparse index.
+    ///
+    /// # Errors
+    /// Returns an error if the configured index cannot be loaded or validated.
+    pub fn available(&self) -> Result<Vec<JdkRelease>> {
+        self.available_with(&self.config()?)
+    }
+
+    fn available_with(&self, config: &GlobalConfig) -> Result<Vec<JdkRelease>> {
+        let environment = env_setting("JUX_JDK_INDEX_URL")?;
+        index::load(
+            &self.dirs,
+            environment.as_deref().or(config.jdk_index_url.as_deref()),
+        )
+    }
+
+    /// Installs the newest matching indexed release.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid request, failed download or unsafe archive.
+    pub fn install(&self, spec: &str) -> Result<InstalledJdk> {
+        self.install_with_detector(spec, &index::SystemRegionDetector)
+    }
+
+    /// Installs a release using the supplied region detector.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid request, failed download or unsafe archive.
+    pub fn install_with_detector(
+        &self,
+        spec: &str,
+        detector: &dyn index::RegionDetector,
+    ) -> Result<InstalledJdk> {
+        let request: ToolchainRequest = spec.parse()?;
+        let config = self.config()?;
+        let release = self
+            .available_with(&config)?
+            .into_iter()
+            .filter(|r| request.matches(&r.vendor, &r.version, &r.channel))
+            .max_by(|a, b| release_order(&a.vendor, &a.version, &b.vendor, &b.version))
+            .ok_or_else(|| JdkError::NotFound(spec.into()))?;
+        install::install(self, &release, &config, detector)
+    }
+
+    /// Adopts an existing Java home without changing it.
+    ///
+    /// # Errors
+    /// Returns an error if the directory is not a JDK or metadata cannot be written.
+    pub fn adopt(&self, path: &Path) -> Result<InstalledJdk> {
+        let home = normalize_home(path)?.canonicalize()?;
+        let mut jdk = inspect(&home)?;
+        jdk.adopted = true;
+        // Distinct homes with identical release versions must remain independently removable.
+        let hash = Sha256Digest::hash(home.as_os_str().as_encoded_bytes()).to_hex();
+        jdk.id = format!(
+            "{}-{}-adopted-{}",
+            safe(&jdk.vendor),
+            safe(&jdk.version),
+            &hash[..12]
+        );
+        let parent = self.dirs.jdks_dir();
+        let target = parent.join(&jdk.id);
+        let _guard =
+            FileLockGuard::acquire(self.dirs.jdk_locks_dir().join(format!("{}.lock", jdk.id)))?;
+        if target.exists() {
+            let existing: InstalledJdk =
+                serde_json::from_slice(&fs::read(target.join(".jux-jdk-meta.json"))?)?;
+            if existing.adopted && existing.home == jdk.home {
+                return Ok(existing);
+            }
+            return Err(JdkError::Invalid(format!(
+                "installation already exists: {}",
+                target.display()
+            )));
+        }
+        let prefix = format!(".tmp-{}~", jdk.id);
+        jux_cache::StagingDir::cleanup_stale(&parent, &prefix)?;
+        let stage = jux_cache::StagingDir::new_in(&parent, &prefix)?;
+        index::atomic_write(
+            &stage.path().join(".jux-jdk-meta.json"),
+            &serde_json::to_vec(&jdk)?,
+        )?;
+        stage.publish_atomic(&target)?;
+        Ok(jdk)
+    }
+
+    /// Discovers existing JDKs in conventional system locations.
+    ///
+    /// # Errors
+    /// Returns an error when an accessible system directory cannot be enumerated.
+    pub fn discover_system(&self) -> Result<Vec<InstalledJdk>> {
+        let mut roots = vec![
+            PathBuf::from("/Library/Java/JavaVirtualMachines"),
+            PathBuf::from("/usr/lib/jvm"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            roots.push(PathBuf::from(home).join(".sdkman/candidates/java"));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            let p = PathBuf::from(program_files);
+            roots.push(p.join("Java"));
+            roots.push(p.join("Eclipse Adoptium"));
+        }
+        let mut found = Vec::new();
+        for root in roots {
+            let entries = match fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let path = entry?.path();
+                if let Ok(home) =
+                    normalize_home(&path).and_then(|p| p.canonicalize().map_err(Into::into))
+                    && !found.iter().any(|jdk: &InstalledJdk| jdk.home == home)
+                    && let Ok(jdk) = inspect(&home)
+                {
+                    found.push(jdk);
+                }
+            }
+        }
+        found.sort_by(|a, b| a.home.cmp(&b.home));
+        Ok(found)
+    }
+
+    /// Removes a managed installation or unregisters an adopted JDK.
+    ///
+    /// # Errors
+    /// Returns an error when the request is ambiguous, absent, or removal fails.
+    pub fn uninstall(&self, spec: &str) -> Result<()> {
+        let entries = self.list()?;
+        let mut matches: Vec<_> = entries.iter().filter(|j| j.id == spec).collect();
+        if matches.is_empty() {
+            let request: ToolchainRequest = spec.parse()?;
+            matches = entries
+                .iter()
+                .filter(|j| request.matches(&j.vendor, &j.version, &j.channel))
+                .collect();
+        }
+        if matches.len() != 1 {
+            return Err(JdkError::Invalid(format!(
+                "expected one installed JDK for {spec}, found {}",
+                matches.len()
+            )));
+        }
+        let jdk = matches[0];
+        let _guard =
+            FileLockGuard::acquire(self.dirs.jdk_locks_dir().join(format!("{}.lock", jdk.id)))?;
+        fs::remove_dir_all(self.dirs.jdks_dir().join(&jdk.id))?;
+        Ok(())
+    }
+
+    /// Sets the user default while preserving other configuration fields.
+    ///
+    /// # Errors
+    /// Returns an error if the specification or configuration is invalid.
+    pub fn set_default(&self, spec: &str) -> Result<()> {
+        let _: ToolchainRequest = spec.parse()?;
+        let path = self.dirs.config_file();
+        let _guard = FileLockGuard::acquire(path.with_extension("lock"))?;
+        let mut value: toml::Value = match fs::read_to_string(&path) {
+            Ok(s) => toml::from_str(&s)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Value::Table(Table::new()),
+            Err(e) => return Err(e.into()),
+        };
+        value
+            .as_table_mut()
+            .ok_or_else(|| JdkError::Invalid("configuration is not a table".into()))?
+            .insert("default_jdk".into(), toml::Value::String(spec.into()));
+        index::atomic_write(&path, toml::to_string_pretty(&value)?.as_bytes())
+    }
+
+    /// Pins a toolchain in a project's `jux.toml`, preserving other settings.
+    ///
+    /// # Errors
+    /// Returns an error if the specification or project configuration is invalid.
+    pub fn pin(&self, project: &Path, spec: &str) -> Result<()> {
+        let _: ToolchainRequest = spec.parse()?;
+        let path = project.join("jux.toml");
+        let mut value: toml::Value = match fs::read_to_string(&path) {
+            Ok(s) => toml::from_str(&s)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Value::Table(Table::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let root = value
+            .as_table_mut()
+            .ok_or_else(|| JdkError::Invalid("project config is not a table".into()))?;
+        let toolchain = root
+            .entry("toolchain")
+            .or_insert_with(|| toml::Value::Table(Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| JdkError::Invalid("toolchain is not a table".into()))?;
+        // The new spec determines both vendor and channel independently of the old pin.
+        toolchain.remove("vendor");
+        toolchain.remove("preview");
+        toolchain.insert("jdk".into(), toml::Value::String(spec.into()));
+        index::atomic_write(&path, toml::to_string_pretty(&value)?.as_bytes())
+    }
+
+    /// Resolves a toolchain locally, without network or async runtime initialization.
+    ///
+    /// # Errors
+    /// Returns an error when the selected toolchain is invalid or not installed.
+    pub fn resolve(&self, cwd: &Path, explicit: Option<&str>) -> Result<InstalledJdk> {
+        let spec = self.selected_spec(cwd, explicit)?;
+        self.resolve_spec(&spec)
+    }
+
+    /// Resolves a toolchain, installing it only if global `auto_install` is enabled.
+    /// Unlike [`Self::resolve`], this is intended for interactive management commands.
+    ///
+    /// # Errors
+    /// Returns configuration, resolution, or installation errors.
+    pub fn resolve_or_install(&self, cwd: &Path, explicit: Option<&str>) -> Result<InstalledJdk> {
+        let spec = self.selected_spec(cwd, explicit)?;
+        match self.resolve_spec(&spec) {
+            Err(JdkError::NotFound(_)) if self.config()?.auto_install == Some(true) => {
+                self.install(&spec)
+            }
+            result => result,
+        }
+    }
+
+    fn selected_spec<'spec>(
+        &self,
+        cwd: &Path,
+        explicit: Option<&'spec str>,
+    ) -> Result<std::borrow::Cow<'spec, str>> {
+        if let Some(spec) = explicit {
+            return Ok(spec.into());
+        }
+        let selected = match env_setting("JUX_JDK")? {
+            Some(spec) => Some(spec),
+            None => match project_spec(cwd)? {
+                Some(spec) => Some(spec),
+                None => self.config()?.default_jdk,
+            },
+        };
+        selected
+            .map(Into::into)
+            .ok_or_else(|| JdkError::NotFound("no default toolchain configured".into()))
+    }
+
+    fn resolve_spec(&self, spec: &str) -> Result<InstalledJdk> {
+        let request: ToolchainRequest = spec.parse()?;
+        self.list()?
+            .into_iter()
+            .filter(|j| request.matches(&j.vendor, &j.version, &j.channel))
+            .max_by(|a, b| {
+                release_order(&a.vendor, &a.version, &b.vendor, &b.version)
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .ok_or_else(|| JdkError::NotFound(spec.to_owned()))
+    }
+
+    /// Resolves an installed tool to its executable path, locally only.
+    ///
+    /// # Errors
+    /// Returns an error if no JDK or executable matches.
+    pub fn resolve_tool(&self, cwd: &Path, explicit: Option<&str>, tool: &str) -> Result<PathBuf> {
+        if tool.is_empty() || !tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(JdkError::Invalid("invalid tool name".into()));
+        }
+        let jdk = self.resolve(cwd, explicit)?;
+        let name = if cfg!(windows) {
+            format!("{tool}.exe")
+        } else {
+            tool.to_owned()
+        };
+        let path = jdk.home.join("bin").join(name);
+        if !path.is_file() {
+            return Err(JdkError::NotFound(path.display().to_string()));
+        }
+        Ok(path)
+    }
+}
+
+fn env_setting(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(JdkError::Invalid(format!("{name} is not valid UTF-8")))
+        }
+    }
+}
+
+fn release_order(
+    vendor: &str,
+    version: &str,
+    other_vendor: &str,
+    other_version: &str,
+) -> std::cmp::Ordering {
+    version_key(version)
+        .cmp(&version_key(other_version))
+        .then_with(|| (vendor == "temurin").cmp(&(other_vendor == "temurin")))
+        .then_with(|| other_vendor.cmp(vendor))
+        .then_with(|| version.cmp(other_version))
+}
+
+pub(crate) fn safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+pub(crate) fn java_path(home: &Path) -> PathBuf {
+    home.join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" })
+}
+pub(crate) fn normalize_home(path: &Path) -> Result<PathBuf> {
+    if java_path(path).is_file() {
+        return Ok(path.to_owned());
+    }
+    let mac = path.join("Contents/Home");
+    if java_path(&mac).is_file() {
+        return Ok(mac);
+    }
+    Err(JdkError::Invalid(format!(
+        "not a JDK home: {}",
+        path.display()
+    )))
+}
+fn inspect(home: &Path) -> Result<InstalledJdk> {
+    let release = fs::read_to_string(home.join("release"))?;
+    let field = |key: &str| {
+        release.lines().find_map(|line| {
+            line.strip_prefix(key)
+                .and_then(|s| s.strip_prefix('='))
+                .map(|s| s.trim().trim_matches('"').to_owned())
+        })
+    };
+    let version = field("JAVA_VERSION")
+        .ok_or_else(|| JdkError::Invalid("JDK release lacks JAVA_VERSION".into()))?;
+    let implementor = field("IMPLEMENTOR")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let vendor = if implementor.contains("adoptium") || implementor.contains("temurin") {
+        "temurin"
+    } else if implementor.contains("amazon") || implementor.contains("corretto") {
+        "corretto"
+    } else if implementor.contains("azul") || implementor.contains("zulu") {
+        "zulu"
+    } else if implementor.contains("graal") {
+        "graalvm"
+    } else {
+        "openjdk"
+    }
+    .to_owned();
+    let channel = if version.contains("-ea") { "ea" } else { "ga" }.to_owned();
+    Ok(InstalledJdk {
+        id: format!("{}-{}", safe(&vendor), safe(&version)),
+        vendor,
+        version,
+        channel,
+        home: home.to_owned(),
+        adopted: true,
+    })
+}
+fn project_toolchain(section: &toml::Value) -> Result<Option<String>> {
+    if let Some(spec) = section.as_str() {
+        return Ok(Some(spec.to_owned()));
+    }
+    let table = section
+        .as_table()
+        .ok_or_else(|| JdkError::Invalid("toolchain must be a table".into()))?;
+    let string = |key: &str| {
+        table
+            .get(key)
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| JdkError::Invalid(format!("toolchain.{key} must be a string")))
+            })
+            .transpose()
+    };
+    let spec = string("jdk")?.or(string("java")?).or(string("version")?);
+    let preview = table
+        .get("preview")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| JdkError::Invalid("toolchain.preview must be a boolean".into()))
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let vendor = string("vendor")?;
+    Ok(spec.map(|spec| {
+        let mut request = String::new();
+        if let Some(vendor) = vendor {
+            request.push_str(vendor);
+            request.push('-');
+        }
+        request.push_str(spec);
+        if preview && !spec.contains("-ea") {
+            request.push_str("-ea");
+        }
+        request
+    }))
+}
+
+fn project_spec(cwd: &Path) -> Result<Option<String>> {
+    for dir in cwd.ancestors() {
+        let path = dir.join("jux.toml");
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let value: toml::Value = toml::from_str(&text)?;
+                let section = value
+                    .get("toolchain")
+                    .or_else(|| value.get("workspace").and_then(|w| w.get("toolchain")));
+                if let Some(section) = section
+                    && let Some(spec) = project_toolchain(section)?
+                {
+                    return Ok(Some(spec));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        for name in [".java-version", ".sdkmanrc"] {
+            match fs::read_to_string(dir.join(name)) {
+                Ok(text) => {
+                    let s = if name == ".sdkmanrc" {
+                        text.lines().find_map(|l| l.trim().strip_prefix("java="))
+                    } else {
+                        text.lines().next().map(str::trim)
+                    };
+                    if let Some(s) = s.filter(|s| !s.is_empty()) {
+                        return Ok(Some(s.to_owned()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(None)
+}

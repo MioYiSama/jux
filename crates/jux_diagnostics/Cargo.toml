@@ -11,13 +11,11 @@ workspace = true
 
 [features]
 default = []
-serde = ["dep:serde", "jux_base/serde"]
+serde = ["jux_base/serde"]
 
 [dependencies]
-jux_base.workspace = true
-serde = { workspace = true, optional = true }
+jux_base = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 unicode-width.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

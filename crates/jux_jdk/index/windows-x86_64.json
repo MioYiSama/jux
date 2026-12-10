@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "releases": [
+    {
+      "vendor": "corretto",
+      "version": "17.0.21.1.2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://corretto.aws/downloads/resources/17.0.21.1.2/amazon-corretto-17.0.21.1.2-windows-x64-jdk.zip",
+      "sha256": "2c8f079d861a42574718085186dccd0a15376dd6922f6abd395b4be436d780c2"
+    },
+    {
+      "vendor": "corretto",
+      "version": "21.0.13.1.2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://corretto.aws/downloads/resources/21.0.13.1.2/amazon-corretto-21.0.13.1.2-windows-x64-jdk.zip",
+      "sha256": "e91d8d38fe7af1e13ddde5c65d6c0cdd62d68fe091e9003464f5b45c422fb683"
+    },
+    {
+      "vendor": "corretto",
+      "version": "25.0.5.1.2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://corretto.aws/downloads/resources/25.0.5.1.2/amazon-corretto-25.0.5.1.2-windows-x64-jdk.zip",
+      "sha256": "7536e55e8cd5f43ad2f91ece72255afb55cd1d467406c3019c49f518675ce24f"
+    },
+    {
+      "vendor": "graalvm",
+      "version": "21.0.2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-21.0.2/graalvm-community-jdk-21.0.2_windows-x64_bin.zip",
+      "sha256": "e17b7bead097bf372a5c75df17815b0a2f30b777a019d25eff7706b21421f7fa"
+    },
+    {
+      "vendor": "graalvm",
+      "version": "25.0.5.1",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/graalvm-community-jdk-25i6-25.0.5.1_windows-x64_bin.zip",
+      "sha256": "1f534c46337f838880553c47f973a3d769b4058036288afcec930e2abddf06a1"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "28-ea+27",
+      "channel": "ea",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://download.java.net/java/early_access/jdk28/27/GPL/openjdk-28-ea+27_windows-x64_bin.zip",
+      "sha256": "2005a92b1366dcccd9eca11a37a00b620aca60f64e52bb3a97421ed145829109"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "21.0.2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://download.java.net/java/GA/jdk21.0.2/f2283984656d49d69e91c558476027ac/13/GPL/openjdk-21.0.2_windows-x64_bin.zip",
+      "sha256": "b6c17e747ae78cdd6de4d7532b3164b277daee97c007d3eaa2b39cca99882664",
+      "cernet_mirror_path": "/openjdk/21.0.2/openjdk-21.0.2_windows-x64_bin.zip"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "25.0.2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://download.java.net/java/GA/jdk25.0.2/b1e0dfa218384cb9959bdcb897162d4e/10/GPL/openjdk-25.0.2_windows-x64_bin.zip",
+      "sha256": "74784a0c07258f32d36e9224dd79187c566d831c30d47dc06888d4212087331d",
+      "cernet_mirror_path": "/openjdk/25.0.2/openjdk-25.0.2_windows-x64_bin.zip"
+    },
+    {
+      "vendor": "temurin",
+      "version": "11.0.33.1+1",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://github.com/adoptium/temurin11-binaries/releases/download/jdk-11.0.33.1%2B1/OpenJDK11U-jdk_x64_windows_hotspot_11.0.33.1_1.zip",
+      "sha256": "e4018284a707cbf7b76ac0daaaa8cfad256fb3282a4b0c1d8b2da2e8f3d14fcb",
+      "cernet_mirror_path": "/Adoptium/11/jdk/x64/windows/OpenJDK11U-jdk_x64_windows_hotspot_11.0.33.1_1.zip"
+    },
+    {
+      "vendor": "temurin",
+      "version": "17.0.21.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_windows_hotspot_17.0.21.1_2.zip",
+      "sha256": "eafba0944f777abdc74d5aad16049c9b5a1275b6ce99e2939ba9f7f3e6f08c87",
+      "cernet_mirror_path": "/Adoptium/17/jdk/x64/windows/OpenJDK17U-jdk_x64_windows_hotspot_17.0.21.1_2.zip"
+    },
+    {
+      "vendor": "temurin",
+      "version": "21.0.13.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip",
+      "sha256": "bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2",
+      "cernet_mirror_path": "/Adoptium/21/jdk/x64/windows/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip"
+    },
+    {
+      "vendor": "temurin",
+      "version": "25.0.5.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip",
+      "sha256": "849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b",
+      "cernet_mirror_path": "/Adoptium/25/jdk/x64/windows/OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip"
+    },
+    {
+      "vendor": "temurin",
+      "version": "8.0.514+01",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://github.com/adoptium/temurin8-binaries/releases/download/jdk8u514-b01/OpenJDK8U-jdk_x64_windows_hotspot_8u514b01.zip",
+      "sha256": "c26f8d03fdebd096851fd1affedf1bffea065073931caa898ea4af64d06e8a47",
+      "cernet_mirror_path": "/Adoptium/8/jdk/x64/windows/OpenJDK8U-jdk_x64_windows_hotspot_8u514b01.zip"
+    },
+    {
+      "vendor": "zulu",
+      "version": "17.0.21.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu17.70.201-ca-jdk17.0.21.1-win_x64.zip",
+      "sha256": "78865bdbc82b1164e475c36d471f53880250a768385bc8e4132598d75b58bc36"
+    },
+    {
+      "vendor": "zulu",
+      "version": "21.0.13.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu21.54.201-ca-jdk21.0.13.1-win_x64.zip",
+      "sha256": "14e7a0395df4f09b508d50aa65a858650d59eb8d2221df57b4742d0830f3a3a0"
+    },
+    {
+      "vendor": "zulu",
+      "version": "25.0.5.1+2",
+      "channel": "ga",
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu25.38.201-ca-jdk25.0.5.1-win_x64.zip",
+      "sha256": "01c1c4cfe8c0e04a22a46d3cd1ddd18b9db9fb2a1b0a88ffd90e0aa57420845e"
+    }
+  ]
+}

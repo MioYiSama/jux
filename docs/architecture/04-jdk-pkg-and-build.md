@@ -12,22 +12,22 @@
 
 直接实时查询上游多厂商 API（Foojay Disco / Adoptium / Zulu / Corretto / GraalVM / OpenJDK EA）易受限流与网络抖动影响。`jux_jdk` 采用类 Cargo Sparse Index 的**静态分片索引架构**：
 
-- 官方维护定时同步任务（GitHub Actions / CDN），将各主流发行商的 JDK 元数据按 `(os, arch, major)` 分片生成精简 JSON 索引（单文件 `< 15KB`，含版本号、下载镜像 URL、精确 SHA-256、LTS/EA 标记、是否含 Valhalla 预览支持），支持 HTTP `ETag` 缓存与企业内网私有镜像覆盖（`JUX_JDK_INDEX_URL`）。
-- **区域自适应镜像路由（中国大陆默认 CERNET 加速）**：按优先级 `显式镜像配置（JUX_JDK_MIRROR / config.toml）` → `自动区域检测（中国大陆）` → `上游官方源` 决策下载地址；当自动检测到用户位于中国大陆且目标发行包在镜像站存在时，优先通过 `https://mirrors.cernet.edu.cn/list/openjdk` 下载；若镜像站未收录（如特定 EA/冷门发行商）或请求失败，自动回退上游官方源，**无论来源如何均严格校验同一份上游 SHA-256**。
-- 支持全生命周期通道：LTS（17 / 21 / 25 / 29）、最新 GA、以及 Early-Access / Project Valhalla 构建通道（如 `java = "29-ea+valhalla"`）。
+- 编译期内嵌按 `(os, arch)` 分片的基线索引，记录发行商、版本、GA/EA 通道、官方下载地址和 SHA-256。可通过 `JUX_JDK_INDEX_URL` 或全局配置覆写同平台分片；HTTP 使用 `ETag` 缓存，也支持 `file://` 本地索引。只列出上游实际发布且有可核对校验和的归档。
+- **区域自适应镜像路由（中国大陆默认 CERNET 加速）**：优先级为 `JUX_JDK_MIRROR` → 全局 `jdk_mirror` → 区域检测 → 官方源。CERNET MirrorZ 使用二进制 302 端点：Temurin 为 `https://mirrors.cernet.edu.cn/Adoptium/<major>/jdk/<arch>/<os>/<file>`，OpenJDK 为 `https://mirrors.cernet.edu.cn/openjdk/<version>/<file>`。镜像缺失、服务端错误或连接中断时回退；**SHA-256 不匹配直接拒绝，不尝试其他来源**。未显式配置镜像且本地信号无法识别中国大陆时，最多用 800 ms 向 `ipapi.co` 查询国家代码，成功结果缓存 24 小时；显式设置 `JUX_JDK_MIRROR=upstream` 可跳过探测。
+- 默认只匹配 GA（包括 LTS）；请求 `openjdk-28-ea` 或配置 `preview = true` 才选择 EA。Proxy 只使用已安装或纳管的 JDK，不联网；设置全局 `auto_install = true` 后，`jux jdk path` 才会按需安装缺少的版本。
 
 ### 1.2 安全下载、原子安装与目录布局
 
-```text
-$JUX_HOME/
-├── bin/                            # Hardlink Proxy (jux, java, javac, jar, ...)
-├── config.toml                     # 用户全局偏好 (默认 JDK, 镜像源, 代理)
-├── jdks/
-│   ├── temurin-21.0.5+11/          # 完整隔离的 JDK 根目录 (只读不可变)
-│   ├── temurin-29.0.1+8/
-│   └── .tmp-<ulid>/                # 原子解压临时目录 (校验通过后原子 rename)
-└── cache/                          # 全局 CAS 与构建缓存 (见第 3 节)
-```
+| 用途 | Linux / macOS（XDG） | Windows |
+| --- | --- | --- |
+| JDK 安装 | `$XDG_DATA_HOME/jux/jdks/`，默认 `~/.local/share/jux/jdks/` | `%LOCALAPPDATA%\jux\jdks\` |
+| Java 代理 | `$XDG_DATA_HOME/jux/bin/`，默认 `~/.local/share/jux/bin/` | `%LOCALAPPDATA%\jux\bin\` |
+| 全局配置 | `$XDG_CONFIG_HOME/jux/config.toml`，默认 `~/.config/jux/config.toml` | `%APPDATA%\jux\config.toml` |
+| 缓存 | `$XDG_CACHE_HOME/jux/`，默认 `~/.cache/jux/` | `%LOCALAPPDATA%\jux\cache\` |
+
+XDG 变量为空或不是绝对路径时使用默认值。Windows 的 AppData 变量未设置时使用 `%USERPROFILE%\AppData\Local` 或 `%USERPROFILE%\AppData\Roaming`。
+
+显式设置 `JUX_HOME` 可将 `jdks/`、`bin/`、`config.toml` 和 `cache/` 放回同一目录；`JUX_CACHE_DIR`（其次 `JUX_CACHE`）可单独覆盖缓存位置。原 `~/.jux` 不会自动迁移；需继续使用旧安装时，将 `JUX_HOME` 指向该目录。
 
 - **下载与校验流水线**：HTTP 客户端强制使用 `reqwest` + **`rustls`**（零 OpenSSL 链接依赖，仅在网络命令中惰性初始化 Tokio Runtime）；流式分片下载 → 实时计算 SHA-256 摘要（零二次磁盘读取） → 校验不匹配直接删除拒绝 → `flate2`（`zlib-rs`）+ `tar` 解压至 `.tmp-<ulid>`（自动剥离 macOS `.tar.gz` 中的 `Contents/Home` 顶层包装差异） → 写入 `.jux-jdk-meta.json` → 原子 `rename` 到目标目录。
 - **并发安全**：对同一目标 JDK 坐标加跨进程建议锁（`fs4` advisory lock；若未来 MSRV 升至 Rust 1.89+ 可直接切换至标准库 `std::fs::File::lock`），确保并发启动的多个 `jux` / IDE 进程不会互相覆盖解压目录。

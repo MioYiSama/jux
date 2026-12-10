@@ -2,17 +2,21 @@
 resolver = "3"
 members = [
     "crates/jux_base",
+    "crates/jux_cache",
     "crates/jux_cli",
     "crates/jux_diagnostics",
     "crates/jux_fmt",
+    "crates/jux_jdk",
     "crates/jux_lexer",
+    "crates/jux_lint",
+    "crates/jux_migrate",
     "crates/jux_spikes",
     "crates/jux_syntax",
 ]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -20,9 +24,13 @@ license = "Apache-2.0 OR MIT"
 [workspace.dependencies]
 # Internal crates
 jux_base = { path = "crates/jux_base" }
+jux_cache = { path = "crates/jux_cache" }
 jux_diagnostics = { path = "crates/jux_diagnostics" }
 jux_fmt = { path = "crates/jux_fmt" }
+jux_jdk = { path = "crates/jux_jdk" }
 jux_lexer = { path = "crates/jux_lexer" }
+jux_lint = { path = "crates/jux_lint" }
+jux_migrate = { path = "crates/jux_migrate" }
 jux_syntax = { path = "crates/jux_syntax" }
 
 # External dependencies
@@ -30,23 +38,34 @@ anyhow = "1.0"
 blake3 = "1.8"
 bumpalo = { version = "3.17", features = ["collections"] }
 clap = { version = "4.5", features = ["derive"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+fs4 = "1.1"
 ignore = "0.4"
+libc = "0.2"
 memchr = "2.8"
 mimalloc = "0.1"
 proptest = "1.12"
+quick-xml = "0.42"
+reflink-copy = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
 rustc-hash = "2.1"
+same-file = "1.0"
 salsa = "0.28"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 similar = "2.7"
 smol_str = "0.3"
+tar = { version = "0.4", default-features = false }
 tempfile = "3.27"
 thiserror = "2.0"
 tikv-jemallocator = "0.6"
+tokio = { version = "1.54", default-features = false, features = ["rt", "time", "net"] }
 toml = "0.8"
+toml_edit = "0.22"
 triomphe = "0.1"
 unicode-width = "0.2"
+windows-sys = "0.61"
 zip = { version = "7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]

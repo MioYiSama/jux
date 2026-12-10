@@ -1,0 +1,237 @@
+//! End-to-end lint, fix, and configuration migration acceptance gates.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const JUX: &str = env!("CARGO_BIN_EXE_jux");
+const SUFFIX: &str = "suspicious/lowercase-long-suffix";
+const JAVA: &str = "class Sample { String s = \"中文🚀\"; long n = 123l; }\n";
+
+fn run(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(JUX)
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("start jux")
+}
+
+fn check_status(output: &Output, expected: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn coordinates_exit_codes_and_fix_survive_the_cli() {
+    let temp = TempDir::new().expect("temp directory");
+    let file = temp.path().join("Sample.java");
+    fs::write(&file, JAVA).expect("Java fixture");
+    let defaults = ["lint", "--preset", "minimal", "--select", SUFFIX];
+    let invoke = |extra: &[&str]| {
+        let mut argv = defaults.to_vec();
+        argv.extend_from_slice(extra);
+        argv.push("Sample.java");
+        run(temp.path(), &argv)
+    };
+    let start = JAVA.find("123l").expect("long literal");
+    let tty = invoke(&["--color", "never"]);
+    check_status(&tty, 0);
+    assert!(String::from_utf8_lossy(&tty.stdout).contains(SUFFIX));
+    check_status(&invoke(&["--deny-warnings"]), 1);
+    let sarif = invoke(&["--format", "sarif"]);
+    check_status(&sarif, 0);
+    let sarif: Value = serde_json::from_slice(&sarif.stdout).expect("SARIF JSON");
+    let result = &sarif["runs"][0]["results"][0];
+    let region = &result["locations"][0]["physicalLocation"]["region"];
+    let edit = &result["fixes"][0]["artifactChanges"][0]["replacements"][0];
+    assert_eq!(
+        region["startColumn"],
+        JAVA[..start].encode_utf16().count() + 1
+    );
+    assert_eq!(region["byteOffset"], start);
+    let edit_start = usize::try_from(
+        edit["deletedRegion"]["byteOffset"]
+            .as_u64()
+            .expect("edit offset"),
+    )
+    .expect("offset fits");
+    let edit_len = usize::try_from(
+        edit["deletedRegion"]["byteLength"]
+            .as_u64()
+            .expect("edit length"),
+    )
+    .expect("length fits");
+    let mut expected = JAVA.to_owned();
+    expected.replace_range(
+        edit_start..edit_start + edit_len,
+        edit["insertedContent"]["text"]
+            .as_str()
+            .expect("inserted source"),
+    );
+    assert_eq!(expected, JAVA.replace("123l", "123L"));
+    let xml = invoke(&["--format", "checkstyle"]);
+    check_status(&xml, 0);
+    assert!(String::from_utf8_lossy(&xml.stdout).contains(&format!("source=\"jux.{SUFFIX}\"")));
+    assert_eq!(fs::read_to_string(&file).expect("unmodified fixture"), JAVA);
+    check_status(&invoke(&["--fix", "--deny-warnings"]), 0);
+    assert_eq!(fs::read_to_string(&file).expect("fixed source"), expected);
+
+    if Command::new("javac")
+        .arg("-version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        let javac = Command::new("javac")
+            .current_dir(temp.path())
+            .arg("-encoding")
+            .arg("UTF-8")
+            .arg("Sample.java")
+            .output()
+            .expect("start javac");
+        check_status(&javac, 0);
+    }
+    check_status(
+        &run(
+            temp.path(),
+            &["lint", "--select", "unknown-rule", "Sample.java"],
+        ),
+        2,
+    );
+    check_status(&run(temp.path(), &["lint", "does-not-exist.java"]), 2);
+    check_status(
+        &run(temp.path(), &["lint", "--unsafe-fixes", "Sample.java"]),
+        2,
+    );
+}
+
+#[test]
+fn configured_walk_is_read_only_and_fix_stdin_keeps_json_off_stdout() {
+    let temp = TempDir::new().expect("temp directory");
+    let root = temp.path();
+    fs::create_dir(root.join("sub")).expect("nested directory");
+    fs::write(root.join(".juxignore"), "Ignored.java\n").expect("juxignore");
+    fs::write(root.join(".gitignore"), "GitIgnored.java\n").expect("gitignore");
+    fs::write(
+        root.join("jux.toml"),
+        format!(
+            "[workspace.lint]\npreset = 'minimal'\n[workspace.lint.rules]\n'{SUFFIX}' = 'error'\n"
+        ),
+    )
+    .expect("workspace config");
+    fs::write(root.join("sub/jux.toml"), "[fmt]\nline-width = 90\n")
+        .expect("unrelated module configuration");
+    let paths = [
+        "sub/A.java",
+        "sub/B.java",
+        "sub/Ignored.java",
+        "sub/GitIgnored.java",
+    ];
+    for path in paths {
+        fs::write(root.join(path), JAVA).expect("Java fixture");
+    }
+    let output = run(root, &["lint", "--format", "json", "--threads", "2", "sub"]);
+    check_status(&output, 1);
+    check_status(&run(root, &["lint", "--ignore", SUFFIX, "sub"]), 0);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("lint JSON");
+    assert_eq!(report["summary"]["error"], 2);
+    for (index, name) in ["A.java", "B.java"].iter().enumerate() {
+        let span = &report["diagnostics"][index]["primary_span"];
+        assert!(span["path"].as_str().expect("source path").ends_with(name));
+        assert_eq!(span["file_id"], index);
+    }
+    for path in paths {
+        assert_eq!(
+            fs::read_to_string(root.join(path)).expect("unmodified file"),
+            JAVA
+        );
+    }
+    let mut child = Command::new(JUX)
+        .current_dir(root)
+        .args([
+            "lint",
+            "--stdin-filename",
+            "sub/Virtual.java",
+            "--fix",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn jux lint");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(JAVA.as_bytes())
+        .expect("write source");
+    let output = child.wait_with_output().expect("read child output");
+    check_status(&output, 0);
+    assert_eq!(output.stdout, JAVA.replace("123l", "123L").as_bytes());
+    let report: Value = serde_json::from_slice(&output.stderr).expect("stderr JSON");
+    assert_eq!(report["summary"]["total"], 0);
+    assert!(!root.join("sub/Virtual.java").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_fix_refuses_a_symbolic_link() {
+    let temp = TempDir::new().expect("temp directory");
+    fs::write(temp.path().join("Real.java"), JAVA).expect("real file");
+    std::os::unix::fs::symlink("Real.java", temp.path().join("Link.java")).expect("create symlink");
+    let output = run(temp.path(), &["lint", "--fix", "Link.java"]);
+    check_status(&output, 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("symbolic link"));
+    assert_eq!(
+        fs::read_to_string(temp.path().join("Real.java")).expect("read untouched target"),
+        JAVA
+    );
+}
+
+#[test]
+fn checkstyle_migration_preserves_existing_config_and_activates_rules() {
+    let temp = TempDir::new().expect("temp directory");
+    let root = temp.path();
+    fs::write(
+        root.join("checkstyle.xml"),
+        r#"<!DOCTYPE module SYSTEM "https://invalid.example/dtd">
+        <module name="Checker">
+          <module name="LineLength"><property name="max" value="101"/></module>
+          <module name="TreeWalker"><module name="UpperEll"/><module name="UnusedImports"/></module>
+        </module>"#,
+    )
+    .expect("XML fixture");
+    fs::write(root.join(".editorconfig"), "[*]\nindent_size = 3\n").expect("EditorConfig fixture");
+    let existing = "[fmt]\nline-width = 92\n[toolchain]\njava = '21'\n";
+    fs::write(root.join("jux.toml"), existing).expect("existing TOML");
+    fs::write(root.join("Sample.java"), JAVA).expect("Java fixture");
+    let dry = run(root, &["migrate", "--from", "checkstyle", "--dry-run"]);
+    check_status(&dry, 0);
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("UnusedImports"));
+    assert_eq!(
+        fs::read_to_string(root.join("jux.toml")).expect("dry-run retains config"),
+        existing
+    );
+    let written = run(root, &["migrate", "--from", "checkstyle"]);
+    check_status(&written, 0);
+    let config = fs::read(root.join("jux.toml")).expect("written config");
+    assert_eq!(config, dry.stdout);
+    let toml: toml::Value = String::from_utf8(config)
+        .expect("UTF-8 config")
+        .parse()
+        .expect("valid TOML");
+    assert_eq!(toml["fmt"]["line-width"].as_integer(), Some(92));
+    assert_eq!(toml["fmt"]["indent-width"].as_integer(), Some(3));
+    assert_eq!(toml["toolchain"]["java"].as_str(), Some("21"));
+    check_status(&run(root, &["lint", "Sample.java"]), 1);
+}

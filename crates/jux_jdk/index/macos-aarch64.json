@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "releases": [
+    {
+      "vendor": "corretto",
+      "version": "17.0.21.1.2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://corretto.aws/downloads/resources/17.0.21.1.2/amazon-corretto-17.0.21.1.2-macosx-aarch64.tar.gz",
+      "sha256": "111f743800958e4b013f46a53c7f86dd43a0815a0ca8407a52ed699d2d855b60"
+    },
+    {
+      "vendor": "corretto",
+      "version": "21.0.13.1.2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://corretto.aws/downloads/resources/21.0.13.1.2/amazon-corretto-21.0.13.1.2-macosx-aarch64.tar.gz",
+      "sha256": "3e566c5b2760dc4f2199ac68b09a1b7c5381f228a336f3514a1aad4c113d474a"
+    },
+    {
+      "vendor": "corretto",
+      "version": "25.0.5.1.2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://corretto.aws/downloads/resources/25.0.5.1.2/amazon-corretto-25.0.5.1.2-macosx-aarch64.tar.gz",
+      "sha256": "e81e71c375ae39b85f509d31d17e74edc8e4fd7277c375c7b4b77fe26f73f233"
+    },
+    {
+      "vendor": "graalvm",
+      "version": "21.0.2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-21.0.2/graalvm-community-jdk-21.0.2_macos-aarch64_bin.tar.gz",
+      "sha256": "515e3a93acc7e1938daba83eda4272e5495fd302d7cdd99ec7ebf408ed505ab7"
+    },
+    {
+      "vendor": "graalvm",
+      "version": "25.0.5.1",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/graalvm-community-jdk-25i6-25.0.5.1_macos-aarch64_bin.tar.gz",
+      "sha256": "19ef5175f18fe2a957a5ec4cc3dd263a164e88ae621cf80ee1c715ede72469f0"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "28-ea+27",
+      "channel": "ea",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://download.java.net/java/early_access/jdk28/27/GPL/openjdk-28-ea+27_macos-aarch64_bin.tar.gz",
+      "sha256": "3374996ff9bf1d239b806e4c4ffd7a1b6806b1aeaeb5428b556d5691911a5bc1"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "21.0.2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://download.java.net/java/GA/jdk21.0.2/f2283984656d49d69e91c558476027ac/13/GPL/openjdk-21.0.2_macos-aarch64_bin.tar.gz",
+      "sha256": "b3d588e16ec1e0ef9805d8a696591bd518a5cea62567da8f53b5ce32d11d22e4",
+      "cernet_mirror_path": "/openjdk/21.0.2/openjdk-21.0.2_macos-aarch64_bin.tar.gz"
+    },
+    {
+      "vendor": "openjdk",
+      "version": "25.0.2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://download.java.net/java/GA/jdk25.0.2/b1e0dfa218384cb9959bdcb897162d4e/10/GPL/openjdk-25.0.2_macos-aarch64_bin.tar.gz",
+      "sha256": "7581b0d1752cd5acbf39e286c03f07b6cd6c205b562eb2fe753ff0253cf4c1bf",
+      "cernet_mirror_path": "/openjdk/25.0.2/openjdk-25.0.2_macos-aarch64_bin.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "11.0.33.1+1",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin11-binaries/releases/download/jdk-11.0.33.1%2B1/OpenJDK11U-jdk_aarch64_mac_hotspot_11.0.33.1_1.tar.gz",
+      "sha256": "8e77a0b5f92b261a81d4a91ecb543f683425d6ffd97e254e39f842eb32aff190",
+      "cernet_mirror_path": "/Adoptium/11/jdk/aarch64/mac/OpenJDK11U-jdk_aarch64_mac_hotspot_11.0.33.1_1.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "17.0.21.1+2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.21.1_2.tar.gz",
+      "sha256": "2a88ccb044a8fb00957be93245da6357c11b55717511509d147cbcc5d93b2109",
+      "cernet_mirror_path": "/Adoptium/17/jdk/aarch64/mac/OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.21.1_2.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "21.0.13.1+2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13.1_2.tar.gz",
+      "sha256": "48067f2b7c958ed104a9d8a5749be7d25220b0a356b4d2d1bcfaab3e16ad0b14",
+      "cernet_mirror_path": "/Adoptium/21/jdk/aarch64/mac/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13.1_2.tar.gz"
+    },
+    {
+      "vendor": "temurin",
+      "version": "25.0.5.1+2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz",
+      "sha256": "248353ea41be39d5d2c1c67c7ce0ae4d1668966aacd0c5308464bc1be42f677b",
+      "cernet_mirror_path": "/Adoptium/25/jdk/aarch64/mac/OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz"
+    },
+    {
+      "vendor": "zulu",
+      "version": "17.0.21.1+2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu17.70.201-ca-jdk17.0.21.1-macosx_aarch64.tar.gz",
+      "sha256": "098dbf65069d8e0886aaa7f1fd90adc8d8e41e4b80a1bca8d88e308f3c91f97c"
+    },
+    {
+      "vendor": "zulu",
+      "version": "21.0.13.1+2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu21.54.201-ca-jdk21.0.13.1-macosx_aarch64.tar.gz",
+      "sha256": "f6422095eb0d21b6d974cb5af85c121728dfe4bbda0108b1420978e793575adc"
+    },
+    {
+      "vendor": "zulu",
+      "version": "25.0.5.1+2",
+      "channel": "ga",
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://cdn.azul.com/zulu/bin/zulu25.38.201-ca-jdk25.0.5.1-macosx_aarch64.tar.gz",
+      "sha256": "249d560d50703f71ae7c4f90c872a6e9c691e6207845786d5b18fd28d30b8fa3"
+    }
+  ]
+}
