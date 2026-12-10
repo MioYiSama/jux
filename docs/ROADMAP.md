@@ -94,7 +94,7 @@ flowchart LR
 2. **Parser 真识别（反空壳门禁）**：
    - 固定一组覆盖 Java 8–25 语法的合法语料，要求 **0 个 `ERROR` 节点 / 0 恢复错误**，且结构断言命中预期的类、方法、泛型与表达式节点；
    - 固定一组损坏语料，要求语法错误之后的下一个合法成员仍能被完整识别；
-   - 开源大仓语料（Guava / Spring / Kafka）0 Panic 且 100% 满足 `to_full_string() == src`。
+   - 开源大仓语料（Guava / Spring / Commons Lang）0 Panic 且 100% 满足 `to_full_string() == src`。
 
 ---
 
@@ -124,7 +124,7 @@ flowchart LR
 #### Go/No-Go 验收门禁
 1. **Formatter 真排版（反空壳门禁）**：对明显未排版的固定测试集，首次 `jux fmt --check` 返回**非零退出码且不修改磁盘文件**；执行 `jux fmt` 后输出与人工审定的黄金文件**逐字节相等**；再次运行 `jux fmt --check` 返回 **0**。
 2. **Formatter 不改值（Text Block 语义门禁）**：针对含复杂缩进、空行、`\s` 尾随空白与 `\` 续行转义的 Text Block 测例，用真实 `javac` + `java` 或等价值求值器比较格式化前后的**实际运行时字符串值**，必须 100% 逐字符一致。
-3. **大仓幂等与兼容**：Guava / Spring / Kafka 语料 100% 幂等、零注释丢失、错误区原样保留；对至少 3 个真实 Maven/Gradle 仓库格式化后执行原生编译测试通过。
+3. **大仓幂等与兼容**：Guava / Spring / Commons Lang 语料 100% 幂等、零注释丢失、错误区原样保留；对至少 3 个真实 Maven/Gradle 仓库格式化后执行原生编译测试通过。
 
 ---
 

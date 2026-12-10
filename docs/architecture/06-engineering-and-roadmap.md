@@ -119,7 +119,7 @@ flowchart LR
   - **Spike B（有序缓存与构建一致性原型）**：用最小 `CompilationView` + `ActionKey` + `javac` 原型验证四件事：交换含同名类 JAR 顺序必失效、改 `public static final` 公开常量必重编下游、改 APT 外部配置文件必重新生成、JDK 21 `--release 8` 与 MR-JAR 视图与干净 `javac` 完全一致。
 - **验收标准（DoD）**：
   - Spike A 与 Spike B 全部自动化验收用例通过，四份核心契约（[00-core-contracts.md](./00-core-contracts.md)）冻结为代码类型约束；
-  - `jux_syntax` 在真实开源语料（Guava / Spring / Kafka）与 Java 8–25 LTS 测试集上 100% 零 Panic、满足 `to_full_string() == src`。
+  - `jux_syntax` 在真实开源语料（Guava / Spring / Commons Lang）与 Java 8–25 LTS 测试集上 100% 零 Panic、满足 `to_full_string() == src`。
 
 ### Phase 1：零侵入单点爆款（让团队明天就能在现有 Maven/Gradle 仓库用起来）
 

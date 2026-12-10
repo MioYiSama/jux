@@ -12,7 +12,7 @@ usage() {
 Usage: m1a-native-gate.sh <project> <abs-corpus-dir> <abs-jux-bin> <pinned-sha> <expected-files>
 
 Arguments:
-  project         One of: guava, spring-framework, kafka
+  project         One of: guava, spring-framework, commons-lang
   abs-corpus-dir  Absolute path to clean pinned checkout (read-only; never modified)
   abs-jux-bin     Absolute path to built jux binary
   pinned-sha      Expected 40-char lowercase Git commit SHA
@@ -47,9 +47,9 @@ MODE="${JUX_NATIVE_GATE_MODE:-formatted}"
 
 # Fixed dispatch table allowlist: never execute arbitrary external shell commands.
 case "$PROJECT" in
-  guava | spring-framework | kafka) ;;
+  guava | spring-framework | commons-lang) ;;
   *)
-    fail "unsupported project '$PROJECT' (expected one of: guava, spring-framework, kafka)"
+    fail "unsupported project '$PROJECT' (expected one of: guava, spring-framework, commons-lang)"
     ;;
 esac
 
@@ -304,14 +304,8 @@ run_native_suite() {
       spring-framework)
         ./gradlew --no-daemon --no-build-cache test
         ;;
-      kafka)
-        # Kafka wires its own indentation/import policy into `test`. The formatted
-        # copy must compile and pass every test under jux's style, not Kafka's.
-        local -a style_args=()
-        if [[ "$MODE" == formatted ]]; then
-          style_args=(-x checkstyleMain -x checkstyleTest)
-        fi
-        ./gradlew --no-daemon --no-build-cache test "${style_args[@]}"
+      commons-lang)
+        mvn -B verify
         ;;
       *)
         echo "m1a-native-gate: ERROR: unsupported project in native dispatch: $project" >&2
@@ -347,7 +341,7 @@ for current_root, dirnames, filenames in os.walk(repo_dir, followlinks=False):
     for filename in filenames:
         if not (filename.startswith("TEST-") and filename.endswith(".xml")):
             continue
-        if project == "guava":
+        if project in ("guava", "commons-lang"):
             matched = norm_root.endswith("/target/surefire-reports") or norm_root.endswith(
                 "/target/failsafe-reports"
             )

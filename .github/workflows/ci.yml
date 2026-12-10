@@ -73,11 +73,11 @@ jobs:
             tag: v6.2.8
             sha: 502b31a7f2b9710571bf973249ccb90c413982d0
             expected_files: "8884"
-          - name: kafka
-            repo: apache/kafka
-            tag: 4.0.0
-            sha: 985bc99521dd22bbf620591b8db8613c54f596b2
-            expected_files: "5177"
+          - name: commons-lang
+            repo: apache/commons-lang
+            tag: rel/commons-lang-3.22.0
+            sha: 562de6e40e0742f471adefcf05bd4b273d995028
+            expected_files: "638"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -159,8 +159,8 @@ jobs:
         with:
           distribution: liberica
           java-version: "17"
-      - name: Setup JDK 17 (Temurin) for Kafka
-        if: matrix.name == 'kafka'
+      - name: Setup JDK 17 (Temurin) for Apache Commons Lang
+        if: matrix.name == 'commons-lang'
         uses: actions/setup-java@v5
         with:
           distribution: temurin

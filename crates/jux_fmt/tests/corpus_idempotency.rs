@@ -1,4 +1,4 @@
-//! External real-Java corpus gate (Guava / Spring / Kafka) verifying:
+//! External real-Java corpus gate verifying:
 //! - 0 panics across every `.java` file in `JUX_CORPUS_DIR`
 //! - 0 skipped directory entries or non-UTF-8 files (all I/O & UTF-8 errors propagate with paths)
 //! - 0 comment losses (`format_source_checked`) plus independent output-side re-parse comment check
