@@ -7,8 +7,8 @@ use std::fs;
 use std::path::Path;
 
 use jux_fmt::{
-    FormatOptions, FormatSession, ImportGroup, IndentStyle, LineEnding, StylePreset, format_source,
-    format_source_checked,
+    ConfigError, FormatOptions, FormatSession, ImportGroup, IndentStyle, LineEnding, StylePreset,
+    format_source, format_source_checked,
 };
 use jux_syntax::{ParseMode, SyntaxElement, SyntaxKind, SyntaxNode, parse};
 use proptest::prelude::*;
@@ -1106,6 +1106,49 @@ import-order = ["java", "*", "static"]
     assert_eq!(direct.style, StylePreset::Standard);
     assert_eq!(direct.indent_width, 2);
     assert_eq!(direct.continuation_indent_width, 4);
+}
+
+#[test]
+fn config_resolution_handles_virtual_paths_directories_and_empty_path_error() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let sub = root.join("module/src");
+    fs::create_dir_all(&sub).expect("create module/src");
+
+    fs::write(
+        root.join(".editorconfig"),
+        "root = true\n\n[*.java]\nindent_style = space\nindent_size = 4\nend_of_line = crlf\n",
+    )
+    .expect("write .editorconfig");
+    fs::write(
+        root.join("jux.toml"),
+        "[fmt]\nimport-order = [\"java\", \"*\", \"static\"]\n",
+    )
+    .expect("write jux.toml");
+
+    let existing_file = sub.join("Existing.java");
+    fs::write(&existing_file, "class Existing {}\n").expect("write Existing.java");
+    let expected = FormatOptions::resolve_for_path(&existing_file).expect("resolve existing file");
+
+    // Directory target resolves the same ancestor config as a file inside it.
+    let from_dir = FormatOptions::resolve_for_path(&sub).expect("resolve directory");
+    assert_eq!(from_dir, expected);
+
+    // Non-existent nested virtual path resolves the same ancestor config without creating anything.
+    let virtual_file = sub.join("nonexistent_pkg/New.java");
+    assert!(!virtual_file.exists());
+    let from_virtual = FormatOptions::resolve_for_path(&virtual_file).expect("resolve virtual");
+    assert_eq!(from_virtual, expected);
+    assert!(!virtual_file.exists());
+    assert!(!virtual_file.parent().expect("parent").exists());
+
+    // Empty path cannot be made absolute and maps to `ConfigError::Io`.
+    let empty_err = FormatOptions::resolve_for_path(Path::new(""))
+        .expect_err("empty path must fail with ConfigError::Io");
+    match empty_err {
+        ConfigError::Io { path, .. } => assert_eq!(path, Path::new("")),
+        other => panic!("expected ConfigError::Io for empty path, got {other:?}"),
+    }
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Formatting options, built-in style presets, and `jux.toml` / `.editorconfig` resolution.
 
+use std::borrow::Cow;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::str::FromStr;
 
 use serde::Deserialize;
@@ -252,16 +253,34 @@ impl FormatOptions {
     /// Resolves effective [`FormatOptions`] for `target_path` by walking ancestor
     /// directories for `.editorconfig` and `jux.toml`.
     ///
+    /// Relative paths are anchored against the current working directory via
+    /// [`std::path::absolute`] so ancestor configs above the current directory are
+    /// discovered even when `target_path` does not yet exist on disk.
+    ///
     /// Precedence (lowest to highest): preset defaults < `.editorconfig` < `jux.toml [fmt]`.
     ///
     /// # Errors
-    /// Returns [`ConfigError`] if a discovered `jux.toml` or `.editorconfig` cannot be read
-    /// or contains invalid settings.
+    /// Returns [`ConfigError`] if a relative `target_path` cannot be resolved to an absolute
+    /// path, or if a discovered `jux.toml` or `.editorconfig` cannot be read or contains
+    /// invalid settings.
     pub fn resolve_for_path(target_path: &Path) -> Result<Self, ConfigError> {
-        let start_dir = if target_path.is_dir() {
-            target_path
+        let resolved_target: Cow<'_, Path> = if target_path.is_absolute() {
+            Cow::Borrowed(target_path)
         } else {
-            target_path.parent().unwrap_or_else(|| Path::new("."))
+            Cow::Owned(
+                path::absolute(target_path).map_err(|source| ConfigError::Io {
+                    path: target_path.to_path_buf(),
+                    source,
+                })?,
+            )
+        };
+
+        let start_dir = if resolved_target.is_dir() {
+            resolved_target.as_ref()
+        } else {
+            resolved_target
+                .parent()
+                .unwrap_or_else(|| resolved_target.as_ref())
         };
 
         let mut opts = Self::default();

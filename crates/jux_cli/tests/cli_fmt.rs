@@ -672,3 +672,368 @@ fn safe_target_rejects_explicit_symlink_without_modifying_link_or_target() {
         "Real.java must remain unchanged after mixed run"
     );
 }
+
+const RELATIVE_CONFIG_INPUT: &str = "\
+import static java.lang.Math.max;
+import com.acme.Foo;
+import java.util.List;
+
+class App {
+void f(){int x=max(1,2);}
+}
+";
+
+const RELATIVE_CONFIG_ROOT_EXPECTED: &str = concat!(
+    "import java.util.List;\r\n",
+    "\r\n",
+    "import com.acme.Foo;\r\n",
+    "\r\n",
+    "import static java.lang.Math.max;\r\n",
+    "\r\n",
+    "class App {\r\n",
+    "    void f() {\r\n",
+    "        int x = max(1, 2);\r\n",
+    "    }\r\n",
+    "}\r\n",
+);
+
+fn setup_repo_with_root_config() -> (TempDir, std::path::PathBuf) {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let module_src = repo.join("module/src");
+    fs::create_dir_all(&module_src).expect("create repo/module/src");
+
+    fs::write(
+        repo.join(".editorconfig"),
+        "root = true\n\n[*.java]\nindent_style = space\nindent_size = 4\nend_of_line = crlf\n",
+    )
+    .expect("write root .editorconfig");
+    fs::write(
+        repo.join("jux.toml"),
+        "[fmt]\nimport-order = [\"java\", \"*\", \"static\"]\n",
+    )
+    .expect("write root jux.toml");
+
+    (tmp, repo)
+}
+
+fn run_stdin_fmt(cwd: &std::path::Path, stdin_filename: &std::path::Path, input: &str) -> Vec<u8> {
+    let mut child = Command::new(JUX_BIN)
+        .args(["fmt", "--stdin-filename"])
+        .arg(stdin_filename)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn jux fmt --stdin-filename");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin pipe")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+
+    let out = child.wait_with_output().expect("wait for jux");
+    assert!(
+        out.status.success(),
+        "jux fmt --stdin-filename {} failed: {}",
+        stdin_filename.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn relative_config_direct_file_matches_absolute_and_applies_root_config() {
+    let (_tmp, repo) = setup_repo_with_root_config();
+    let module = repo.join("module");
+    let abs_file = module.join("src/App.java");
+    fs::write(&abs_file, RELATIVE_CONFIG_INPUT).expect("write App.java");
+
+    // Verify `--diff` preserves the user-supplied relative display path.
+    let diff = Command::new(JUX_BIN)
+        .args(["fmt", "--diff", "src/App.java"])
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt --diff with relative path");
+    assert_eq!(diff.status.code(), Some(1), "expected diff exit code 1");
+    let diff_out = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        diff_out.contains("--- a/src/App.java"),
+        "expected relative path in diff header, got:\n{diff_out}"
+    );
+    assert!(
+        diff_out.contains("+++ b/src/App.java"),
+        "expected relative path in diff header, got:\n{diff_out}"
+    );
+
+    // Format using relative path from `module`.
+    let rel_run = Command::new(JUX_BIN)
+        .args(["fmt", "src/App.java"])
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt with relative file");
+    assert!(
+        rel_run.status.success(),
+        "relative file fmt failed: {}",
+        String::from_utf8_lossy(&rel_run.stderr)
+    );
+    let rel_bytes = fs::read(&abs_file).expect("read formatted relative file");
+
+    // Restore input and format using absolute path from `module`.
+    fs::write(&abs_file, RELATIVE_CONFIG_INPUT).expect("restore App.java");
+    let abs_run = Command::new(JUX_BIN)
+        .args(["fmt"])
+        .arg(&abs_file)
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt with absolute file");
+    assert!(
+        abs_run.status.success(),
+        "absolute file fmt failed: {}",
+        String::from_utf8_lossy(&abs_run.stderr)
+    );
+    let abs_bytes = fs::read(&abs_file).expect("read formatted absolute file");
+
+    assert_eq!(
+        rel_bytes, abs_bytes,
+        "relative and absolute file formatting must produce identical bytes"
+    );
+    assert_eq!(
+        rel_bytes,
+        RELATIVE_CONFIG_ROOT_EXPECTED.as_bytes(),
+        "root .editorconfig (CRLF + 4 spaces) and root jux.toml (import-order) must apply"
+    );
+
+    // Also verify a bare filename with no directory separator from `module/src`.
+    fs::write(&abs_file, RELATIVE_CONFIG_INPUT).expect("restore App.java for bare filename");
+    let bare_run = Command::new(JUX_BIN)
+        .args(["fmt", "App.java"])
+        .current_dir(module.join("src"))
+        .output()
+        .expect("run jux fmt with bare filename");
+    assert!(
+        bare_run.status.success(),
+        "bare filename fmt failed: {}",
+        String::from_utf8_lossy(&bare_run.stderr)
+    );
+    assert_eq!(
+        fs::read(&abs_file).expect("read formatted bare file"),
+        abs_bytes,
+        "bare filename formatting must match absolute path formatting"
+    );
+}
+
+#[test]
+fn relative_config_directory_dot_matches_absolute_and_applies_root_config() {
+    let (_tmp, repo) = setup_repo_with_root_config();
+    let module = repo.join("module");
+    let abs_file = module.join("src/App.java");
+    fs::write(&abs_file, RELATIVE_CONFIG_INPUT).expect("write App.java");
+
+    // Format using `.` from `module`.
+    let rel_run = Command::new(JUX_BIN)
+        .args(["fmt", "."])
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt .");
+    assert!(
+        rel_run.status.success(),
+        "relative dir `.` fmt failed: {}",
+        String::from_utf8_lossy(&rel_run.stderr)
+    );
+    let rel_bytes = fs::read(&abs_file).expect("read formatted file after `.`");
+
+    // Restore input and format using absolute module directory.
+    fs::write(&abs_file, RELATIVE_CONFIG_INPUT).expect("restore App.java");
+    let abs_run = Command::new(JUX_BIN)
+        .args(["fmt"])
+        .arg(&module)
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt on absolute module dir");
+    assert!(
+        abs_run.status.success(),
+        "absolute dir fmt failed: {}",
+        String::from_utf8_lossy(&abs_run.stderr)
+    );
+    let abs_bytes = fs::read(&abs_file).expect("read formatted file after absolute dir");
+
+    assert_eq!(
+        rel_bytes, abs_bytes,
+        "directory `.` and absolute directory formatting must produce identical bytes"
+    );
+    assert_eq!(
+        rel_bytes,
+        RELATIVE_CONFIG_ROOT_EXPECTED.as_bytes(),
+        "root config must apply when formatting directory `.`"
+    );
+}
+
+#[test]
+fn relative_config_stdin_filename_nonexistent_matches_absolute() {
+    let (_tmp, repo) = setup_repo_with_root_config();
+    let module = repo.join("module");
+
+    // 1. Non-existent file under an existing relative directory (`src/New.java`).
+    let rel_virtual = std::path::Path::new("src/New.java");
+    let abs_virtual = module.join(rel_virtual);
+    assert!(
+        !abs_virtual.exists(),
+        "virtual target must not exist on disk"
+    );
+
+    let rel_stdout = run_stdin_fmt(&module, rel_virtual, RELATIVE_CONFIG_INPUT);
+    let abs_stdout = run_stdin_fmt(&module, &abs_virtual, RELATIVE_CONFIG_INPUT);
+    assert!(
+        !abs_virtual.exists(),
+        "formatting virtual stdin target must not create the file"
+    );
+    assert_eq!(
+        rel_stdout, abs_stdout,
+        "relative and absolute --stdin-filename must produce identical bytes"
+    );
+    assert_eq!(
+        rel_stdout,
+        RELATIVE_CONFIG_ROOT_EXPECTED.as_bytes(),
+        "root config must apply to non-existent relative --stdin-filename"
+    );
+
+    // 2. Non-existent file whose intermediate parent directory also does not exist.
+    let rel_deep_virtual = std::path::Path::new("src/newpkg/Fresh.java");
+    let abs_deep_virtual = module.join(rel_deep_virtual);
+    assert!(
+        !abs_deep_virtual.parent().expect("parent").exists(),
+        "intermediate virtual directory must not exist on disk"
+    );
+
+    let rel_deep_stdout = run_stdin_fmt(&module, rel_deep_virtual, RELATIVE_CONFIG_INPUT);
+    let abs_deep_stdout = run_stdin_fmt(&module, &abs_deep_virtual, RELATIVE_CONFIG_INPUT);
+    assert_eq!(rel_deep_stdout, abs_deep_stdout);
+    assert_eq!(rel_deep_stdout, RELATIVE_CONFIG_ROOT_EXPECTED.as_bytes());
+}
+
+#[test]
+fn relative_config_nearest_jux_toml_overrides_outer() {
+    let (_tmp, repo) = setup_repo_with_root_config();
+    let module = repo.join("module");
+    let abs_file = module.join("src/App.java");
+
+    // Outer jux.toml sets indent-width = 2 and line-ending = lf.
+    fs::write(
+        repo.join("jux.toml"),
+        "[fmt]\nindent-width = 2\nline-ending = \"lf\"\n",
+    )
+    .expect("overwrite root jux.toml");
+    // Nearest jux.toml in module sets indent-width = 6 (leaving line-ending to root .editorconfig CRLF).
+    fs::write(module.join("jux.toml"), "[fmt]\nindent-width = 6\n").expect("write module jux.toml");
+
+    let input = "class App {\nvoid f(){int x=1;}\n}\n";
+    let expected = concat!(
+        "class App {\r\n",
+        "      void f() {\r\n",
+        "            int x = 1;\r\n",
+        "      }\r\n",
+        "}\r\n",
+    );
+
+    fs::write(&abs_file, input).expect("write App.java");
+    let rel_run = Command::new(JUX_BIN)
+        .args(["fmt", "src/App.java"])
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt with relative file");
+    assert!(
+        rel_run.status.success(),
+        "relative fmt failed: {}",
+        String::from_utf8_lossy(&rel_run.stderr)
+    );
+    let rel_bytes = fs::read(&abs_file).expect("read relative formatted file");
+
+    fs::write(&abs_file, input).expect("restore App.java");
+    let abs_run = Command::new(JUX_BIN)
+        .args(["fmt"])
+        .arg(&abs_file)
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt with absolute file");
+    assert!(
+        abs_run.status.success(),
+        "absolute fmt failed: {}",
+        String::from_utf8_lossy(&abs_run.stderr)
+    );
+    let abs_bytes = fs::read(&abs_file).expect("read absolute formatted file");
+
+    assert_eq!(rel_bytes, abs_bytes);
+    assert_eq!(
+        rel_bytes,
+        expected.as_bytes(),
+        "nearest jux.toml (6 spaces) must beat outer jux.toml while root .editorconfig (CRLF) still applies"
+    );
+}
+
+#[test]
+fn relative_config_inner_editorconfig_root_truncates_outer() {
+    let (_tmp, repo) = setup_repo_with_root_config();
+    let module = repo.join("module");
+    let abs_file = module.join("src/App.java");
+
+    // Inner `.editorconfig` has `root = true` and sets indent_size = 2 without end_of_line.
+    // This must truncate outer `.editorconfig` (CRLF + 4 spaces), while outer `jux.toml`
+    // (import-order) still applies.
+    fs::write(
+        module.join(".editorconfig"),
+        "root = true\n\n[*.java]\nindent_style = space\nindent_size = 2\n",
+    )
+    .expect("write module .editorconfig");
+
+    let expected = "\
+import java.util.List;
+
+import com.acme.Foo;
+
+import static java.lang.Math.max;
+
+class App {
+  void f() {
+    int x = max(1, 2);
+  }
+}
+";
+
+    fs::write(&abs_file, RELATIVE_CONFIG_INPUT).expect("write App.java");
+    let rel_run = Command::new(JUX_BIN)
+        .args(["fmt", "src/App.java"])
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt with relative file");
+    assert!(
+        rel_run.status.success(),
+        "relative fmt failed: {}",
+        String::from_utf8_lossy(&rel_run.stderr)
+    );
+    let rel_bytes = fs::read(&abs_file).expect("read relative formatted file");
+
+    fs::write(&abs_file, RELATIVE_CONFIG_INPUT).expect("restore App.java");
+    let abs_run = Command::new(JUX_BIN)
+        .args(["fmt"])
+        .arg(&abs_file)
+        .current_dir(&module)
+        .output()
+        .expect("run jux fmt with absolute file");
+    assert!(
+        abs_run.status.success(),
+        "absolute fmt failed: {}",
+        String::from_utf8_lossy(&abs_run.stderr)
+    );
+    let abs_bytes = fs::read(&abs_file).expect("read absolute formatted file");
+
+    assert_eq!(rel_bytes, abs_bytes);
+    assert_eq!(
+        rel_bytes,
+        expected.as_bytes(),
+        "inner .editorconfig root=true must truncate outer .editorconfig (no CRLF, 2 spaces) while preserving outer jux.toml"
+    );
+}
