@@ -4,7 +4,7 @@ set -euo pipefail
 # M1A native corpus qualification gate for pinned real-world Java repositories.
 # Formats an isolated disposable copy inside RUNNER_TEMP using explicit batched
 # paths from a NUL-delimited manifest, verifies idempotency and Java-only diffs,
-# runs the pinned upstream native build & test suite, and summarizes JUnit XML
+# runs the pinned upstream native smoke or full suite, and summarizes JUnit XML
 # test reports.
 
 usage() {
@@ -20,7 +20,8 @@ Arguments:
 
 Optional environment variables:
   RUNNER_TEMP           Required absolute path to writable temporary directory
-  JUX_NATIVE_GATE_MODE  "formatted" (default) or "baseline" (unformatted upstream diagnostic)
+  JUX_NATIVE_GATE_MODE   "formatted" (default) or "baseline" (unformatted upstream diagnostic)
+  JUX_NATIVE_GATE_SCOPE  "full" (default) or "smoke" (Guava and Spring only)
 EOF
 }
 
@@ -44,6 +45,7 @@ JUX_BIN="$3"
 EXPECTED_SHA="$4"
 EXPECTED_FILES="$5"
 MODE="${JUX_NATIVE_GATE_MODE:-formatted}"
+SCOPE="${JUX_NATIVE_GATE_SCOPE:-full}"
 
 # Fixed dispatch table allowlist: never execute arbitrary external shell commands.
 case "$PROJECT" in
@@ -58,6 +60,18 @@ case "$MODE" in
   *)
     fail "unsupported JUX_NATIVE_GATE_MODE '$MODE' (expected 'formatted' or 'baseline')"
     ;;
+esac
+
+smoke_classes=()
+case "$SCOPE/$PROJECT" in
+  full/*) ;;
+  smoke/guava)
+    smoke_classes=(com.google.common.base.StringsTest com.google.common.base.SplitterTest)
+    ;;
+  smoke/spring-framework)
+    smoke_classes=(org.springframework.util.StringUtilsTests org.springframework.core.ResolvableTypeTests)
+    ;;
+  *) fail "unsupported native scope '$SCOPE' for $PROJECT" ;;
 esac
 
 # Validate all positional arguments and RUNNER_TEMP strictly.
@@ -175,7 +189,7 @@ if [[ "$manifest_count" -ne "$EXPECTED_FILES" ]]; then
   fail "expected $EXPECTED_FILES .java files in $PROJECT copy, found $manifest_count"
 fi
 
-log "project=$PROJECT mode=$MODE pinned_sha=$EXPECTED_SHA expected_files=$EXPECTED_FILES manifest_files=$manifest_count"
+log "project=$PROJECT mode=$MODE scope=$SCOPE pinned_sha=$EXPECTED_SHA expected_files=$EXPECTED_FILES manifest_files=$manifest_count"
 
 invoke_jux_batch() {
   local jux_mode="$1"
@@ -295,16 +309,29 @@ run_native_suite() {
   local repo_dir="$2"
   (
     cd "$repo_dir"
-    case "$project" in
-      guava)
+    case "$SCOPE/$project" in
+      smoke/guava)
+        test_classes="$(IFS=,; echo "${smoke_classes[*]}")"
+        # The Java 9 module descriptor in guava-testlib needs the packaged Guava JAR.
+        ./mvnw -B -ntp '-P!standard-with-extra-repos' -Dtoolchain.skip -Dsurefire.toolchain.version=21 \
+          -pl guava-tests -am "-Dtest=$test_classes" -Dsurefire.failIfNoSpecifiedTests=false package
+        ;;
+      smoke/spring-framework)
+        test_filters=()
+        for class in "${smoke_classes[@]}"; do
+          test_filters+=(--tests "$class")
+        done
+        ./gradlew --no-daemon --no-build-cache :spring-core:test "${test_filters[@]}"
+        ;;
+      full/guava)
         # Step 1 prepares the reactor only; Step 2 (verify) is mandatory and runs tests on toolchain 21.
         ./mvnw -B -Dtoolchain.skip install -U -DskipTests=true -f pom.xml \
           && ./mvnw -B '-P!standard-with-extra-repos' -Dtoolchain.skip verify -U -Dmaven.javadoc.skip=true -Dsurefire.toolchain.version=21 -f pom.xml
         ;;
-      spring-framework)
+      full/spring-framework)
         ./gradlew --no-daemon --no-build-cache test
         ;;
-      commons-lang)
+      full/commons-lang)
         mvn -B verify
         ;;
       *)
@@ -319,14 +346,13 @@ summarize_native_reports() {
   local project="$1"
   local repo_dir="$2"
   local preexisting_file="$3"
-  python3 - "$project" "$repo_dir" "$preexisting_file" <<'PY'
+  python3 - "$project" "$repo_dir" "$preexisting_file" "${smoke_classes[@]}" <<'PY'
 import os
 import sys
 import xml.etree.ElementTree as ET
 
-project = sys.argv[1]
-repo_dir = sys.argv[2]
-preexisting_file = sys.argv[3]
+project, repo_dir, preexisting_file, *expected_classes = sys.argv[1:]
+missing_classes = set(expected_classes)
 
 with open(preexisting_file, "rb") as fh:
     raw = fh.read()
@@ -410,6 +436,8 @@ for path in report_paths:
         )
         total_skipped += int(skipped_raw)
         for case in suite.findall("testcase"):
+            if case.find("skipped") is None:
+                missing_classes.discard(case.get("classname"))
             if case.find("failure") is not None or case.find("error") is not None:
                 cls = case.attrib.get("classname", "")
                 name = case.attrib.get("name", "<unnamed>")
@@ -447,6 +475,13 @@ if executed_tests <= 0:
     )
     sys.exit(1)
 
+if missing_classes:
+    print(
+        f"m1a-native-gate: ERROR: no executed tests for {', '.join(sorted(missing_classes))}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 if total_failures > 0 or total_errors > 0 or failed_test_names:
     print(
         f"m1a-native-gate: ERROR: native tests reported failures={total_failures}, errors={total_errors}",
@@ -456,14 +491,15 @@ if total_failures > 0 or total_errors > 0 or failed_test_names:
 PY
 }
 
-log "running upstream native build & test suite for $PROJECT in disposable copy..."
+log "running upstream native $SCOPE suite for $PROJECT in disposable copy..."
 native_exit=0
+native_started=$SECONDS
 run_native_suite "$PROJECT" "$canonical_copy" || native_exit=$?
-log "native_suite_exit=$native_exit"
+log "native_suite_exit=$native_exit native_suite_elapsed_seconds=$((SECONDS - native_started))"
 
 report_exit=0
 summarize_native_reports "$PROJECT" "$canonical_copy" "$preexisting_reports" || report_exit=$?
-log "summary: project=$PROJECT mode=$MODE pinned_sha=$EXPECTED_SHA expected_files=$EXPECTED_FILES changed_files=$changed_files second_check_exit=$second_check_exit native_exit=$native_exit report_check_exit=$report_exit"
+log "summary: project=$PROJECT mode=$MODE scope=$SCOPE pinned_sha=$EXPECTED_SHA expected_files=$EXPECTED_FILES changed_files=$changed_files second_check_exit=$second_check_exit native_exit=$native_exit report_check_exit=$report_exit"
 
 if [[ "$native_exit" -ne 0 ]]; then
   fail "upstream native build/test failed for $PROJECT with exit code $native_exit"
