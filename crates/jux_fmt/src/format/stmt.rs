@@ -41,7 +41,17 @@ pub(super) fn format_block<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNod
                     rb_doc,
                 ]);
             }
-            return ctx.b.concat([lbrace_doc, ctx.token(&rb)]);
+            // Keep the handler's closing line distinct in javac's line table.
+            // SpotBugs uses it when inspecting an intentionally empty catch.
+            let separator = if node
+                .parent()
+                .is_some_and(|p| p.kind() == SyntaxKind::CatchClause)
+            {
+                ctx.b.hard_line()
+            } else {
+                Doc::Empty
+            };
+            return ctx.b.concat([lbrace_doc, separator, ctx.token(&rb)]);
         }
         return lbrace_doc;
     }

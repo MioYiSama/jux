@@ -1385,6 +1385,16 @@ fn assert_call_chain_order_preserved(src: &str, expected_tokens: &[&str]) -> (St
 }
 
 #[test]
+fn empty_catch_keeps_a_distinct_closing_line() {
+    let src = "class C { void f() { try { work(); } catch (RuntimeException e) {} } }";
+    let output = format_and_verify_idempotent(src, &FormatOptions::default());
+    assert!(
+        output.contains("catch (RuntimeException e) {\n    }"),
+        "{output}"
+    );
+}
+
+#[test]
 fn enum_constant_blank_lines_remain_stable() {
     let src = r"enum Calls {
   FIRST,
