@@ -185,7 +185,18 @@ preview = true
     assert!(String::from_utf8_lossy(&installed.stdout).contains("21.0.5"));
     let available = fixture.jdk(&["list", "--available"]);
     assert_ok(&available);
-    assert!(String::from_utf8_lossy(&available.stdout).contains("temurin"));
+    let catalog = std::str::from_utf8(&available.stdout).expect("UTF-8 JDK catalog");
+    assert!(
+        catalog.lines().any(|line| {
+            let mut fields = line.splitn(3, '\t');
+            matches!(
+                (fields.next(), fields.next(), fields.next()),
+                (Some(vendor), Some(version), Some("ga"))
+                    if !vendor.is_empty() && version.starts_with("21.")
+            )
+        }),
+        "expected a stable JDK 21 for this platform, got:\n{catalog}"
+    );
 }
 
 #[test]
@@ -278,7 +289,7 @@ fn proxy_setup_reuses_an_identical_copy_without_replacing_other_tools() {
     debug_assertions,
     ignore = "run the startup budget against the release binary"
 )]
-fn release_proxy_overhead_under_five_milliseconds() {
+fn release_proxy_overhead_within_platform_budget() {
     let fixture = Fixture::new();
     let home = fixture.adopt("21.0.5");
     let java = home.join("bin").join(exe("java"));
@@ -319,13 +330,15 @@ fn release_proxy_overhead_under_five_milliseconds() {
         .collect();
     samples.sort_unstable_by(f64::total_cmp);
     let overhead_ms = 1_000.0 * samples[samples.len() / 2];
+    // Windows starts a second process instead of replacing the proxy with exec.
+    let budget_ms = if cfg!(windows) { 20.0 } else { 5.0 };
     assert!(
-        overhead_ms < 5.0,
-        "median paired proxy overhead was {overhead_ms:.3} ms"
+        overhead_ms < budget_ms,
+        "median paired proxy overhead was {overhead_ms:.3} ms (limit: {budget_ms:.0} ms)"
     );
     writeln!(
         std::io::stdout(),
-        "median paired proxy overhead: {overhead_ms:.3} ms"
+        "median paired proxy overhead: {overhead_ms:.3} ms (limit: {budget_ms:.0} ms)"
     )
     .expect("report timing");
 }

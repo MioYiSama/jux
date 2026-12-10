@@ -14,7 +14,7 @@
 ### 1. 全局分配器：`tikv-jemallocator` (Unix) + `mimalloc` (Windows) 作为默认基线，`snmalloc-rs` 降级为 M3B/M4 压测候选
 
 `jux` 存在两类截然不同的工作负载：
-- **短命批处理 CLI（`jux fmt` / `jux lint` / Hardlink Proxy）**：追求极低冷启动开销（`< 15ms`，Proxy `< 5ms`）和低初始 RSS；
+- **短命批处理 CLI（`jux fmt` / `jux lint` / Hardlink Proxy）**：追求极低冷启动开销（`< 15ms`，Proxy：Unix `< 5 ms`、Windows `< 20 ms`）和低初始 RSS；
 - **长驻交互进程（`jux lsp` + Salsa + Rayon）**：MainLoop 写入新 Revision，Rayon Worker 产生大量 `GreenNode` / `BodyHir` / `InferenceResult`，旧快照淘汰时存在**高频跨线程释放小对象**与长驻 RSS 归还 OS 的双重要求（目标 `< 200 MB` RSS）。
 
 | 分配器 | 优势 | 隐性代价与风险 | 审慎结论 |
@@ -90,7 +90,7 @@
 - **高危红线——严禁设置 `panic = "abort"`**：`salsa`（0.28）的协作式抢占取消（`salsa::Cancelled`）依赖栈展开（`catch_unwind`）在工作线程边界拦截取消信号。对含 Salsa 的二进制设置 `panic = "abort"` 会导致每次编辑取消旧查询时直接杀掉整个 LSP 进程！
 - **M4 进一步优化**：在 M4 百万行语料（Guava / Spring / Kafka）上评估 **PGO（Profile-Guided Optimization）** 与 Linux **BOLT**，对分支密集的 Java Parser/TypeChecker 往往可再提速 10–20%。
 
-### 2. Tokio 运行时惰性初始化（保卫 `< 15ms` CLI 冷启动与 `< 5ms` Proxy）
+### 2. Tokio 运行时惰性初始化（控制 CLI 冷启动和 Proxy 转发开销）
 
 - 即使在顶层二进制 `jux_cli` 链接了 `jux_jdk` / `jux_maven`（其内部使用 `tokio` + `reqwest(rustls)`），**绝不在 `main()` 入口无条件初始化 Tokio Runtime 或加载 TLS 根证书**；
 - `argv[0]` Hardlink Proxy 路由位于最前端（甚至早于 `clap` 参数解析）；`jux fmt` / `jux lint` / `jux check` / `jux explain` / `jux lsp` 全程 **0 线程 Tokio 开销**，仅当执行真正触发网络的命令（`jux jdk install`、`jux sync`、`jux add`、`jux x` 缓存未命中）时才惰性构造局部单次 `tokio::runtime::Runtime`。

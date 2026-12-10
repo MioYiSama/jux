@@ -76,7 +76,7 @@
 
 | 维度 | 明确定义的工作范围 | 工程参考目标 |
 | :--- | :--- | :--- |
-| **CLI Proxy 转发开销** | `argv[0]` 路由至已安装本地 JDK 并 `execve`（不含 JVM 自身耗时） | `< 5 ms` |
+| **CLI Proxy 转发开销** | 配对比较直接启动与经 `argv[0]` 代理启动同一探针的耗时，取差值中位数。Unix 使用 `execve`，Windows 创建子进程。 | Unix `< 5 ms`；Windows `< 20 ms` |
 | **JDK `jimage` 目录索引** | 仅读取 `lib/modules` 头部与哈希目录表（**不解压单个 `.class` 签名**） | `< 20 ms` |
 | **单模块热增量重编** | 仅修改单个模块方法体，经已预热 `jux-javacd` 编译 | `< 100 ms`（视模块文件数而定） |
 | **LSP 方法体编辑补全** | 命中 `DeclShape` Early Cutoff 的端到端版本匹配补全（P95） | `< 30–50 ms` |

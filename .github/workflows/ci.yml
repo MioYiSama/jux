@@ -64,7 +64,7 @@ jobs:
         run: |
           cargo test --locked -p jux_cache --test single_flight_and_cas
           cargo test --locked -p jux_jdk
-      - name: M1B Hardlink Proxy < 5ms Overhead Gate
+      - name: M1B Hardlink Proxy Startup Budget Gate
         run: cargo test --locked --release -p jux_cli --test cli_proxy_and_jdk -- --nocapture
       - name: Doc
         if: matrix.os == 'ubuntu-latest'
