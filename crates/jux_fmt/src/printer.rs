@@ -116,6 +116,23 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
     });
 
     while let Some(cmd) = stack.pop() {
+        // A trailing // belongs to its token, not to the next layout break.
+        // Wait through separators so an existing newline is not doubled; use
+        // the following token's indentation when the layout supplies no break.
+        if !line_suffixes.is_empty()
+            && (matches!(cmd.doc, Doc::Text(s) if !s.trim_matches([' ', '\t']).is_empty())
+                || matches!(cmd.doc, Doc::TextBlock(_)))
+            && pending_line_comment_state(&line_suffixes) == PendingLineComment::Active
+        {
+            trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
+            stack.push(cmd);
+            stack.push(Cmd {
+                doc: Doc::HardLine,
+                ..cmd
+            });
+            flush_line_suffixes(&mut stack, &mut line_suffixes);
+            continue;
+        }
         match cmd.doc {
             Doc::Empty | Doc::ExpandParent | Doc::Verbatim("") => {}
             Doc::Text(s) => {
@@ -207,7 +224,12 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                     }
                 }
             },
-            Doc::HardLine => {
+            Doc::LineStart
+                if line_suffixes.is_empty() && {
+                    let before_indent = out.trim_end_matches([' ', '\t']);
+                    before_indent.is_empty() || before_indent.ends_with(['\n', '\r'])
+                } => {}
+            Doc::HardLine | Doc::LineStart => {
                 if line_suffixes.is_empty() {
                     trim_trailing_horizontal_spaces(&mut out);
                     out.push_str(line_ending);
@@ -602,7 +624,7 @@ fn classify_next_on_stack(outer_stack: &[Cmd<'_>]) -> NextAfterFlush {
             | Doc::LineSuffixBoundary
             | Doc::Text("")
             | Doc::Verbatim("") => {}
-            Doc::HardLine | Doc::EmptyLine => return NextAfterFlush::LineBreak,
+            Doc::HardLine | Doc::LineStart | Doc::EmptyLine => return NextAfterFlush::LineBreak,
             Doc::SoftLine => {
                 if cmd.mode == PrintMode::Break {
                     return NextAfterFlush::LineBreak;
@@ -784,7 +806,7 @@ fn fits(
                 }
                 PrintMode::Break => return true,
             },
-            Doc::HardLine | Doc::EmptyLine | Doc::TextBlock(_) => {
+            Doc::HardLine | Doc::LineStart | Doc::EmptyLine | Doc::TextBlock(_) => {
                 return cmd.mode == PrintMode::Break;
             }
             Doc::IfBreak { broken, flat } => {
@@ -847,6 +869,7 @@ fn fits_sequence(cmds: &[Cmd<'_>], mut remaining: usize) -> bool {
             Doc::Empty | Doc::LineSuffix(_) | Doc::LineSuffixBoundary | Doc::SoftLine => {}
             Doc::ExpandParent
             | Doc::HardLine
+            | Doc::LineStart
             | Doc::EmptyLine
             | Doc::TextBlock(_)
             | Doc::LineCommentSuffix(_) => {

@@ -4,9 +4,10 @@
 use jux_base::Utf8Offset;
 use jux_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 
-use crate::comments::has_leading_blank_line;
 use crate::doc::Doc;
-use crate::format::{FormatContext, has_blank_line_between_after};
+use crate::format::{
+    FormatContext, has_blank_line_between_after, has_blank_line_between_tokens_after,
+};
 use crate::options::ImportGroup;
 
 /// Controls whether declaration annotations sit on their own lines or inline.
@@ -763,7 +764,12 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
     let mut body_parts = Vec::new();
     for (idx, (c, comma)) in constants.iter().enumerate() {
         if idx > 0 {
-            if c.first_token().is_some_and(|t| has_leading_blank_line(&t)) {
+            let (prev, prev_comma) = &constants[idx - 1];
+            let prev_token = prev_comma.clone().or_else(|| prev.last_token());
+            if prev_token
+                .zip(c.first_token())
+                .is_some_and(|(prev, curr)| has_blank_line_between_tokens_after(&prev, &curr, None))
+            {
                 body_parts.push(ctx.b.empty_line());
             } else {
                 body_parts.push(ctx.b.hard_line());

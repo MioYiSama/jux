@@ -27,7 +27,7 @@ pub enum ConfigError {
         path: PathBuf,
         /// Underlying TOML parse error.
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     /// Invalid configuration value in a config file or CLI argument.
     #[error("invalid formatting option `{key}`: {message}")]
@@ -241,7 +241,7 @@ impl FormatOptions {
     pub fn from_jux_toml_str(toml_str: &str, path: &Path) -> Result<Self, ConfigError> {
         let parsed: JuxTomlRoot = toml::from_str(toml_str).map_err(|source| ConfigError::Toml {
             path: path.to_path_buf(),
-            source,
+            source: Box::new(source),
         })?;
         let mut opts = Self::default();
         if let Some(fmt_cfg) = parsed.fmt {
@@ -296,7 +296,7 @@ impl FormatOptions {
             let root: JuxTomlRoot =
                 toml::from_str(&content).map_err(|source| ConfigError::Toml {
                     path: cfg_path.clone(),
-                    source,
+                    source: Box::new(source),
                 })?;
             root.fmt
         } else {

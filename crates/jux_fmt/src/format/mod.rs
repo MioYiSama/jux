@@ -600,14 +600,16 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                     }
                     self.comments.mark_formatted(piece.range().start());
 
-                    if saw_comment {
-                        if newlines_since_last >= 2 {
-                            parts.push(self.b.empty_line());
-                        } else if newlines_since_last >= 1 || last_was_line_comment {
-                            parts.push(self.b.hard_line());
-                        } else {
-                            parts.push(self.b.space());
-                        }
+                    if !saw_comment {
+                        // Leading trivia follows the previous token's terminating newline
+                        // (or starts the file). Do not turn it into trailing trivia.
+                        parts.push(Doc::LineStart);
+                    } else if newlines_since_last >= 2 {
+                        parts.push(self.b.empty_line());
+                    } else if newlines_since_last >= 1 || last_was_line_comment {
+                        parts.push(self.b.hard_line());
+                    } else {
+                        parts.push(self.b.space());
                     }
 
                     parts.push(self.format_comment_piece(piece));
@@ -658,15 +660,10 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                     parts.push(self.b.expand_parent());
                 }
                 _ => {
-                    // Trailing block comment on the same line: `foo(/* a */ x)` or `int a; /* note */`.
-                    let is_multiline = piece.text().contains('\n') || piece.text().contains('\r');
-                    let inline = self.b.concat([self.b.space(), comment_doc]);
-                    if is_multiline {
-                        parts.push(self.b.line_suffix(inline));
-                        parts.push(self.b.expand_parent());
-                    } else {
-                        parts.push(inline);
-                    }
+                    // Block comments may be followed by more code, even when they span lines.
+                    // Emit them in place so that code cannot overtake the comment.
+                    parts.push(self.b.space());
+                    parts.push(comment_doc);
                 }
             }
         }
@@ -959,10 +956,17 @@ pub(super) fn has_blank_line_between_after(
     curr: &SyntaxNode,
     after: Option<Utf8Offset>,
 ) -> bool {
-    let Some(curr_first) = curr.first_token() else {
+    let (Some(prev_last), Some(curr_first)) = (prev.last_token(), curr.first_token()) else {
         return false;
     };
+    has_blank_line_between_tokens_after(&prev_last, &curr_first, after)
+}
 
+pub(super) fn has_blank_line_between_tokens_after(
+    prev_last: &SyntaxToken,
+    curr_first: &SyntaxToken,
+    after: Option<Utf8Offset>,
+) -> bool {
     let mut leading_newlines = 0usize;
     for piece in curr_first.leading_trivia() {
         if let Some(limit) = after
@@ -986,9 +990,6 @@ pub(super) fn has_blank_line_between_after(
         return false;
     }
 
-    let Some(prev_last) = prev.last_token() else {
-        return false;
-    };
     if prev_last.full_range().end() != curr_first.full_range().start() {
         return false;
     }

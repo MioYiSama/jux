@@ -1385,6 +1385,56 @@ fn assert_call_chain_order_preserved(src: &str, expected_tokens: &[&str]) -> (St
 }
 
 #[test]
+fn enum_constant_blank_lines_remain_stable() {
+    let src = r"enum Calls {
+  FIRST,
+
+  /* resource calls */
+  /** The next call. */
+  SECOND,
+
+  THIRD,
+  FOURTH;
+}
+";
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let out = format_and_verify_idempotent(src, &opts);
+    assert!(out.contains("FIRST,\n\n  /* resource calls */"), "{out}");
+    assert!(out.contains("SECOND,\n\n  THIRD,\n  FOURTH;"), "{out}");
+    assert_eq!(
+        non_trivia_tokens(&parse(src, ParseMode::Full).syntax()),
+        non_trivia_tokens(&parse(&out, ParseMode::Full).syntax())
+    );
+}
+
+#[test]
+fn call_chain_preserves_comment_order_after_dot() {
+    for src in [
+        "class C { Object f() { return factory(). // first\n// second\nfinish(); } }",
+        "class C { Object f() { return root.start(). // first\n// second\nfinish(); } }",
+        "class C { Object f() { return root.start(). /* first */\n// second\nfinish(); } }",
+    ] {
+        let mut opts = FormatOptions::from_preset(StylePreset::Google);
+        for width in [32, 120] {
+            opts.line_width = width;
+            let out = format_and_verify_idempotent(src, &opts);
+            assert_eq!(
+                extract_return_expr_tokens(src),
+                extract_return_expr_tokens(&out)
+            );
+            let first = out.find("first").expect("first comment preserved");
+            let second = out.find("// second").expect("second comment preserved");
+            let finish = out.find("finish").expect("method preserved");
+            assert!(
+                first < second && second < finish,
+                "comment order changed:\n{out}"
+            );
+            assert!(out[first..second].contains('\n'), "comments merged:\n{out}");
+        }
+    }
+}
+
+#[test]
 fn call_chain_order_preserves_receiverless_factory_and_argument_ownership() {
     let src = r"class ChainOrder {
   Object build(Object a, Object b, Object c) {
@@ -1661,6 +1711,157 @@ fn collect_output_comments(root: &SyntaxNode) -> Vec<(SyntaxKind, String)> {
         }
     }
     comments
+}
+
+#[test]
+fn multiline_trailing_block_comments_remain_before_following_tokens() {
+    let src = "class Platform {
+  @JsMethod
+  static native boolean stringIsNullOrEmpty(@Nullable String string) /*-{
+    return !string;
+  }-*/;
+  void method() {
+    int value = 1 /* explanation
+      continued */ + 2;
+  }
+}
+";
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let formatted = format_and_verify_idempotent(src, &opts);
+    let native_comment = formatted.find("/*-{").expect("native body comment");
+    let native_end = formatted.find("}-*/").expect("native body comment end");
+    let native_semicolon = formatted[native_end..]
+        .find(';')
+        .map(|offset| native_end + offset)
+        .expect("native method semicolon");
+    assert!(
+        native_comment < native_end
+            && formatted[native_end + 4..native_semicolon]
+                .trim()
+                .is_empty(),
+        "native body comment must precede the semicolon:\n{formatted}"
+    );
+    let inline_end = formatted.find("continued */").expect("inline comment end");
+    let addition = formatted.find("+ 2;").expect("following expression");
+    assert!(
+        inline_end < addition,
+        "inline block comment moved:\n{formatted}"
+    );
+    let parsed = parse(&formatted, ParseMode::Full);
+    assert!(
+        parsed.errors().is_empty(),
+        "{:?}\n{formatted}",
+        parsed.errors()
+    );
+}
+
+#[test]
+fn local_annotation_trailing_line_comment_stays_with_annotation() {
+    let src = r#"class C {
+  void method(Object[] parts) {
+    @SuppressWarnings("nullness") // TODO: b/316358623 - Remove suppression after fixing checker
+    List<?> partsList = Arrays.<@Nullable Object>asList(parts);
+    @Nullable String value = null;
+    final // explanation
+    int count = 1;
+  }
+}
+"#;
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let formatted = format_and_verify_idempotent(src, &opts);
+    assert!(
+        formatted.contains(") // TODO: b/316358623 - Remove suppression after fixing checker\n    List<?> partsList"),
+        "annotation comment must stay on its original line:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("@Nullable String value = null;"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("final // explanation\n    int count = 1;"),
+        "{formatted}"
+    );
+    let parsed = parse(&formatted, ParseMode::Full);
+    assert!(
+        parsed.errors().is_empty(),
+        "{:?}\n{formatted}",
+        parsed.errors()
+    );
+}
+
+#[test]
+fn binary_operator_line_comments_remain_distinct_and_in_place() {
+    let cases = [
+        (
+            "class C { boolean f(boolean a, boolean b) { return a ||\n// first\n// second\n(b); } }\n",
+            vec!["// first", "// second"],
+            vec!["// first", "// second"],
+            vec!["return a", "||", "// first", "// second", "(", "b", ")"],
+        ),
+        (
+            "class C { boolean f(boolean a, boolean b) { return a || // operator\n// first\n// second\nb; } }\n",
+            vec!["// operator", "// first", "// second"],
+            vec!["// first", "// second"],
+            vec![
+                "return a",
+                "||",
+                "// operator",
+                "// first",
+                "// second",
+                "b;",
+            ],
+        ),
+        (
+            "class C { boolean f(boolean a, boolean b) { return a\n// before operator\n&& b; } }\n",
+            vec!["// before operator"],
+            vec!["// before operator"],
+            vec!["return a", "// before operator", "&&", "b;"],
+        ),
+    ];
+
+    for style in [
+        StylePreset::Google,
+        StylePreset::Palantir,
+        StylePreset::Standard,
+    ] {
+        let opts = FormatOptions::from_preset(style);
+        for (src, expected_comments, standalone, ordered_parts) in &cases {
+            let formatted = format_and_verify_idempotent(src, &opts);
+            let reparsed = parse(&formatted, ParseMode::Full);
+            assert!(
+                reparsed.errors().is_empty(),
+                "re-parsed output had syntax errors: {:?}\n{formatted}",
+                reparsed.errors()
+            );
+            let comments = collect_output_comments(&reparsed.syntax());
+            let texts: Vec<&str> = comments.iter().map(|(_, text)| text.as_str()).collect();
+            assert_eq!(
+                &texts, expected_comments,
+                "comments changed or moved:\n{formatted}"
+            );
+            let mut remaining = formatted.as_str();
+            for part in ordered_parts {
+                let position = remaining
+                    .find(part)
+                    .unwrap_or_else(|| panic!("missing or reordered {part:?} in:\n{formatted}"));
+                remaining = &remaining[position + part.len()..];
+            }
+            if src.contains("|| // operator") {
+                assert!(
+                    formatted
+                        .lines()
+                        .any(|line| line.trim_end().ends_with("|| // operator")),
+                    "operator's trailing comment moved:\n{formatted}"
+                );
+            }
+            for comment in standalone {
+                assert!(
+                    formatted.lines().any(|line| line.trim() == *comment),
+                    "standalone comment moved onto another line:\n{formatted}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

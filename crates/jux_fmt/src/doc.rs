@@ -33,6 +33,8 @@ pub enum Doc<'a> {
     SoftLineOrSpace,
     /// Always emits a newline + current indentation and breaks enclosing groups.
     HardLine,
+    /// Starts a line only if the current line already contains non-whitespace text.
+    LineStart,
     /// Always emits a blank line (two newlines) + current indentation and breaks enclosing groups.
     EmptyLine,
     /// Forces the immediately enclosing [`Doc::Group`] into break mode without emitting text.
@@ -86,6 +88,7 @@ impl Doc<'_> {
         while let Some(doc) = stack.pop() {
             match doc {
                 Self::HardLine
+                | Self::LineStart
                 | Self::EmptyLine
                 | Self::ExpandParent
                 | Self::LineCommentSuffix(_)
