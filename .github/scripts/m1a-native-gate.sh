@@ -305,7 +305,13 @@ run_native_suite() {
         ./gradlew --no-daemon --no-build-cache test
         ;;
       kafka)
-        ./gradlew --no-daemon --no-build-cache test
+        # Kafka wires its own indentation/import policy into `test`. The formatted
+        # copy must compile and pass every test under jux's style, not Kafka's.
+        local -a style_args=()
+        if [[ "$MODE" == formatted ]]; then
+          style_args=(-x checkstyleMain -x checkstyleTest)
+        fi
+        ./gradlew --no-daemon --no-build-cache test "${style_args[@]}"
         ;;
       *)
         echo "m1a-native-gate: ERROR: unsupported project in native dispatch: $project" >&2
