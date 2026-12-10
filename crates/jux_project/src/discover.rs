@@ -32,7 +32,7 @@ pub fn discover(
         }
         return Ok(model);
     }
-    let path = path.canonicalize()?;
+    let path = dunce::canonicalize(path)?;
     let start = if path.is_dir() {
         path.as_path()
     } else {
@@ -52,7 +52,7 @@ pub fn discover(
 }
 
 pub(crate) fn discover_build(path: &Path, jdk: Option<&str>) -> Result<ProjectModel, ProjectError> {
-    let path = path.canonicalize()?;
+    let path = dunce::canonicalize(path)?;
     let start = if path.is_dir() {
         path.as_path()
     } else {
@@ -97,7 +97,7 @@ fn from_build_files(start: &Path, jdk: Option<&str>) -> Result<ProjectModel, Pro
 /// # Errors
 /// Returns an error when the root or an explicitly selected JDK cannot be read.
 pub fn detached(root: &Path, jdk: Option<&str>) -> Result<ProjectModel, ProjectError> {
-    let root = root.canonicalize()?;
+    let root = dunce::canonicalize(root)?;
     let root = if root.is_dir() {
         root
     } else {
@@ -339,7 +339,7 @@ fn maven_reactor_root(root: &Path) -> Result<PathBuf, ProjectError> {
                     .children
                     .iter()
                     .filter(|child| child.name == "module" && !child.text.contains("${"))
-                    .filter_map(|child| ancestor.join(child.text.trim()).canonicalize().ok())
+                    .filter_map(|child| dunce::canonicalize(ancestor.join(child.text.trim())).ok())
                     .any(|child| child == current)
             });
         if matches {
@@ -354,7 +354,7 @@ fn discover_maven(
     root: &Path,
     visited: &mut Vec<PathBuf>,
 ) -> Result<(), ProjectError> {
-    let root = root.canonicalize()?;
+    let root = dunce::canonicalize(root)?;
     if visited.contains(&root) {
         return Err(ProjectError::InvalidModel(format!(
             "cyclic Maven module at {}",

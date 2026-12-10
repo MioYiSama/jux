@@ -303,12 +303,29 @@ fi
 find -P "$canonical_copy" -path "$canonical_copy/.git" -prune -o -type f -name 'TEST-*.xml' -print0 \
   > "$preexisting_reports"
 
+prepare_guava_wrapper() {
+  local jar=".mvn/wrapper/maven-wrapper.jar"
+  local sha256="3d8f20ce6103913be8b52aef6d994e0c54705fb527324ceb9b835b338739c7a8"
+  # The pinned wrapper's quiet wget does not retry every transient HTTP error.
+  if [[ -f "$jar" ]] && printf '%s  %s\n' "$sha256" "$jar" | shasum -a 256 -c --status; then
+    return 0
+  fi
+  curl --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 30 \
+    --output "$jar" \
+    'https://repo.maven.apache.org/maven2/org/apache/maven/wrapper/maven-wrapper/3.3.2/maven-wrapper-3.3.2.jar' \
+    || return
+  printf '%s  %s\n' "$sha256" "$jar" | shasum -a 256 -c
+}
+
 # Fixed native build & test dispatch table (never accepts arbitrary commands).
 run_native_suite() {
   local project="$1"
   local repo_dir="$2"
   (
     cd "$repo_dir"
+    if [[ "$project" == guava ]]; then
+      prepare_guava_wrapper || exit "$?"
+    fi
     case "$SCOPE/$project" in
       smoke/guava)
         test_classes="$(IFS=,; echo "${smoke_classes[*]}")"

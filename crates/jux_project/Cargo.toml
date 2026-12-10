@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+dunce.workspace = true
 jux_base = { workspace = true, features = ["serde"] }
 jux_classfile.workspace = true
 jux_jdk.workspace = true

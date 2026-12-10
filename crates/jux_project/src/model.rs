@@ -157,7 +157,8 @@ impl JdkDescriptor {
         } else {
             home.to_path_buf()
         };
-        let home = home.canonicalize()?;
+        // Maven and Gradle batch launchers use JAVA_HOME in cmd.exe.
+        let home = dunce::canonicalize(home)?;
         let release = fs::read_to_string(home.join("release"))?;
         let version = release
             .lines()

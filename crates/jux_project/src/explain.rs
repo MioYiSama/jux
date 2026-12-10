@@ -522,7 +522,7 @@ fn select_module<'a>(
         options
             .location
             .and_then(|path| {
-                let path = path.canonicalize().ok()?;
+                let path = dunce::canonicalize(path).ok()?;
                 model
                     .modules
                     .iter()
