@@ -58,21 +58,22 @@ pub fn evaluate_text_block(raw: &str) -> Option<String> {
 /// Re-indents a raw Java text block literal (`"""..."""`) to `target_indent` while
 /// strictly preserving its JLS §3.10.6 runtime string value.
 ///
-/// If the literal is malformed, unterminated, or contains leading `\uXXXX` unicode
-/// escapes that affect whitespace stripping, the original `raw` text is returned
-/// untouched.
+/// If the literal is malformed, unterminated, or contains any `\u` Unicode escape
+/// candidate anywhere in `raw` (including conservative matches such as `\\u`), the
+/// original `raw` bytes are returned untouched without normalizing line endings or
+/// re-indenting, because JLS §3.3 translates Unicode escapes before text block
+/// line splitting and incidental whitespace stripping.
 pub fn reindent_text_block(raw: &str, target_indent: &str, line_ending: &str) -> String {
+    if contains_unicode_escape_candidate(raw) {
+        return raw.to_owned();
+    }
+
     let Some(body) = extract_text_block_body(raw) else {
         return raw.to_owned();
     };
 
-    // Guard against unicode escapes in leading whitespace (javac translates \uXXXX
-    // before lexing, so a line starting with `\u0020` would count as whitespace!).
     let normalized = normalize_line_terminators(body);
     let lines: Vec<&str> = normalized.split('\n').collect();
-    if lines.iter().any(|l| leading_has_unicode_escape(l)) {
-        return raw.to_owned();
-    }
 
     // Guard against tabs inside preserved relative indentation? No: stripping `min_indent`
     // characters from every non-blank line + closing line and prepending `target_indent`
@@ -222,9 +223,8 @@ fn trim_trailing_java_whitespace(s: &str) -> &str {
     s.trim_end_matches(is_java_whitespace)
 }
 
-fn leading_has_unicode_escape(line: &str) -> bool {
-    let trimmed = line.trim_start_matches(is_java_whitespace);
-    trimmed.starts_with("\\u")
+fn contains_unicode_escape_candidate(raw: &str) -> bool {
+    raw.contains("\\u")
 }
 
 /// Translates Java string / text block escape sequences per JLS §3.10.7.
@@ -318,5 +318,51 @@ mod tests {
         let reindented = reindent_text_block(raw, "    ", "\n");
         assert_eq!(reindented, "\"\"\"\n    hello\n    world\"\"\"");
         assert_eq!(evaluate_text_block(&reindented), evaluate_text_block(raw));
+    }
+
+    #[test]
+    fn bypasses_unicode_escape_candidates_verbatim_including_crlf() {
+        let cases = [
+            // Non-leading \u000a
+            "\"\"\"\n            x\\u000a y\n            \"\"\"",
+            // Multi-u \uuuu000a
+            "\"\"\"\n            a\\uuuu000a  b\n            \"\"\"",
+            // Non-leading \u000d
+            "\"\"\"\n            p\\u000d q\n            \"\"\"",
+            // Leading \u0020
+            "\"\"\"\n            \\u0020leading\n            \"\"\"",
+            // Conservative false positive: escaped backslash before u
+            "\"\"\"\n            literal \\\\u000a text\n            \"\"\"",
+            // CRLF line endings must remain untouched even when line_ending is LF
+            "\"\"\"\r\n            x\\u000a y\r\n            \"\"\"",
+        ];
+
+        for raw in cases {
+            assert_eq!(
+                reindent_text_block(raw, "  ", "\n").as_bytes(),
+                raw.as_bytes(),
+                "expected verbatim bypass for unicode escape candidate: {raw:?}"
+            );
+            assert_eq!(
+                reindent_text_block(raw, "\t", "\n").as_bytes(),
+                raw.as_bytes(),
+                "expected verbatim bypass with tab indent for unicode escape candidate: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn still_reindents_backslashes_without_unicode_escape_candidate() {
+        let raw = "\"\"\"\n            keep   \\s\n            join \\\n            end \\\\ \\t\n            \"\"\"";
+        let reindented = reindent_text_block(raw, "    ", "\n");
+        assert_ne!(reindented, raw);
+        assert_eq!(
+            reindented,
+            "\"\"\"\n    keep   \\s\n    join \\\n    end \\\\ \\t\n    \"\"\""
+        );
+        assert_eq!(
+            evaluate_text_block(&reindented).as_deref(),
+            Some("keep    \njoin end \\ \t\n")
+        );
     }
 }
