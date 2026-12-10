@@ -2,9 +2,13 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
 use jux_project::model::{CompletenessStatus, ModelGapKind, SearchPathEntry};
 use jux_project::sync::sync;
+
+// Even --no-daemon builds share Gradle's single-use daemon registry in GRADLE_USER_HOME.
+static GRADLE_GATE: Mutex<()> = Mutex::new(());
 
 fn put(root: &Path, name: &str, text: &str) {
     let path = root.join(name);
@@ -15,6 +19,7 @@ fn put(root: &Path, name: &str, text: &str) {
 
 #[test]
 fn gradle_sync_preserves_dynamic_source_gap() {
+    let _gradle = GRADLE_GATE.lock().expect("Gradle gate lock poisoned");
     for dynamic in [false, true] {
         let temp = tempfile::tempdir().expect("temporary project");
         put(
@@ -75,6 +80,7 @@ fn gradle_sync_preserves_dynamic_source_gap() {
 
 #[test]
 fn gradle_sync_keeps_interleaved_project_and_file_dependencies() {
+    let _gradle = GRADLE_GATE.lock().expect("Gradle gate lock poisoned");
     let temp = tempfile::tempdir().expect("temporary project");
     put(
         temp.path(),
