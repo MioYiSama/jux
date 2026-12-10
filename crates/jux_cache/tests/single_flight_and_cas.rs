@@ -85,7 +85,9 @@ fn cas_verifies_input_and_existing_entries() -> io::Result<()> {
     assert!(!store.path(digest).exists());
     assert_eq!(store.put_reader(&b"artifact"[..], Some(digest))?, digest);
     assert_eq!(store.put_reader(&b"artifact"[..], None)?, digest);
-    assert_eq!(fs::read(store.path(digest))?, b"artifact");
+    let entry = store.path(digest);
+    assert_eq!(fs::read(&entry)?, b"artifact");
+    assert!(fs::metadata(&entry)?.permissions().readonly());
     Ok(())
 }
 

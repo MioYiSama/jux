@@ -271,16 +271,15 @@ fn extract(archive: &Path, dest: &Path, url: &str) -> Result<()> {
                 }
             }
         }
+        #[cfg(unix)]
         for (path, target) in links {
-            #[cfg(unix)]
             std::os::unix::fs::symlink(target, path)?;
-            #[cfg(not(unix))]
-            {
-                let _ = (path, target);
-                return Err(JdkError::Invalid(
-                    "ZIP symlinks unsupported on this platform".into(),
-                ));
-            }
+        }
+        #[cfg(not(unix))]
+        if !links.is_empty() {
+            return Err(JdkError::Invalid(
+                "ZIP symlinks unsupported on this platform".into(),
+            ));
         }
     } else {
         let decoder = flate2::read::GzDecoder::new(file);

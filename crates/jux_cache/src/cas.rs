@@ -49,20 +49,21 @@ impl CasStore {
         if let Some(dir) = target.parent() {
             fs::create_dir_all(dir)?;
         }
-        make_read_only(temp.path())?;
+        #[cfg(not(windows))]
+        make_read_only(temp.as_file())?;
         match temp.persist_noclobber(&target) {
-            Ok(_) => Ok(digest),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(file) => {
+                // On Windows, tempfile clears the temporary file's attributes when persisting it.
                 #[cfg(windows)]
-                restore_writable(error.file.path())?;
+                make_read_only(&file)?;
+                drop(file);
+                Ok(digest)
+            }
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                 verify_existing(&target, digest)?;
                 Ok(digest)
             }
-            Err(error) => {
-                #[cfg(windows)]
-                restore_writable(error.file.path())?;
-                Err(error.error)
-            }
+            Err(error) => Err(error.error),
         }
     }
 }
@@ -94,15 +95,8 @@ fn hash_stream(mut input: impl Read, mut output: impl Write) -> io::Result<Sha25
     }
 }
 
-#[cfg(windows)]
-fn restore_writable(path: &Path) -> io::Result<()> {
-    let mut permissions = fs::metadata(path)?.permissions();
-    permissions.set_readonly(false);
-    fs::set_permissions(path, permissions)
-}
-
-fn make_read_only(path: &Path) -> io::Result<()> {
-    let mut permissions = fs::metadata(path)?.permissions();
+fn make_read_only(file: &File) -> io::Result<()> {
+    let mut permissions = file.metadata()?.permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -110,5 +104,5 @@ fn make_read_only(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     permissions.set_readonly(true);
-    fs::set_permissions(path, permissions)
+    file.set_permissions(permissions)
 }
