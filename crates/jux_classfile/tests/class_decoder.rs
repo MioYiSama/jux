@@ -1,0 +1,177 @@
+//! Classfile version gates and ABI sensitivity to semantic declarations.
+
+use jux_base::SpecChannel;
+use jux_classfile::{
+    abi::compute_class_public_abi,
+    attributes::ConstantValue,
+    classfile::{ClassfileError, decode_class},
+    signature::SignatureKind,
+};
+
+fn u16be(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+fn u32be(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+fn utf(out: &mut Vec<u8>, v: &[u8]) {
+    out.push(1);
+    u16be(
+        out,
+        u16::try_from(v.len()).expect("fixture UTF-8 length fits u16"),
+    );
+    out.extend_from_slice(v);
+}
+fn class(constant: u32, private: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    u32be(&mut b, 0xcafe_babe);
+    u16be(&mut b, 0);
+    u16be(&mut b, 65);
+    u16be(&mut b, 14);
+    utf(&mut b, b"pkg/Test");
+    b.push(7);
+    u16be(&mut b, 1);
+    utf(&mut b, b"java/lang/Object");
+    b.push(7);
+    u16be(&mut b, 3);
+    utf(&mut b, b"value");
+    utf(&mut b, b"I");
+    utf(&mut b, b"ConstantValue");
+    b.push(3);
+    u32be(&mut b, constant);
+    utf(&mut b, b"secret");
+    b.push(3);
+    u32be(&mut b, private);
+    utf(&mut b, b"Signature");
+    utf(&mut b, b"Ljava/lang/Object;");
+    utf(&mut b, b"unused");
+    u16be(&mut b, 0x21);
+    u16be(&mut b, 2);
+    u16be(&mut b, 4);
+    u16be(&mut b, 0);
+    u16be(&mut b, 2);
+    for (flags, name, index) in [(0x19, 5, 8), (0x1a, 9, 10)] {
+        u16be(&mut b, flags);
+        u16be(&mut b, name);
+        u16be(&mut b, 6);
+        u16be(&mut b, 1);
+        u16be(&mut b, 7);
+        u32be(&mut b, 2);
+        u16be(&mut b, index);
+    }
+    u16be(&mut b, 0);
+    u16be(&mut b, 1);
+    u16be(&mut b, 11);
+    u32be(&mut b, 2);
+    u16be(&mut b, 12);
+    b
+}
+#[test]
+fn constants_private_members_and_signatures_are_semantic() {
+    let a = class(42, 1);
+    let parsed = decode_class(&a, &SpecChannel::Stable).expect("valid class");
+    assert_eq!(parsed.name, "pkg/Test");
+    assert_eq!(
+        parsed.fields[0].attributes.constant_value,
+        Some(ConstantValue::Integer(42))
+    );
+    let signature = parsed.attributes.signature.as_ref().expect("signature");
+    assert_eq!(signature.as_str(), "Ljava/lang/Object;");
+    assert!(matches!(signature.kind, SignatureKind::Class { .. }));
+    let fingerprint = compute_class_public_abi(&a, &SpecChannel::Stable).expect("fingerprint");
+    assert_eq!(
+        fingerprint,
+        compute_class_public_abi(&class(42, 2), &SpecChannel::Stable).expect("fingerprint")
+    );
+    assert_ne!(
+        fingerprint,
+        compute_class_public_abi(&class(43, 1), &SpecChannel::Stable).expect("fingerprint")
+    );
+}
+#[test]
+fn compiled_body_changes_are_ignored_but_public_generic_types_are_not() {
+    let temp = tempfile::tempdir().expect("temporary Java fixture");
+    let root = temp.path();
+    let javac = format!("javac{}", std::env::consts::EXE_SUFFIX);
+    let javac = std::env::var_os("JAVA_HOME").map_or_else(
+        || std::path::PathBuf::from(&javac),
+        |home| std::path::Path::new(&home).join("bin").join(&javac),
+    );
+    let file = root.join("Api.java");
+    let javac_abi = |element: &str, body: &str| {
+        std::fs::write(
+            &file,
+            format!("public class Api {{ public java.util.List<{element}> get() {{ {body} }} }}"),
+        )
+        .expect("write Java fixture");
+        let output = std::process::Command::new(&javac)
+            .args(["--release", "8", "-d"])
+            .arg(root)
+            .arg(&file)
+            .output()
+            .expect("compile fixture");
+        assert!(
+            output.status.success(),
+            "javac: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = std::fs::read(root.join("Api.class")).expect("compiled bytecode");
+        compute_class_public_abi(&bytes, &SpecChannel::Stable).expect("Java ABI fingerprint")
+    };
+    let baseline = javac_abi("String", "return null;");
+    assert_eq!(
+        baseline,
+        javac_abi("String", "return java.util.Collections.emptyList();")
+    );
+    assert_ne!(baseline, javac_abi("Integer", "return null;"));
+}
+
+#[test]
+fn versions_and_truncated_inputs_are_rejected() {
+    let mut bytes = class(42, 1);
+    bytes[6] = 0;
+    bytes[7] = 72;
+    assert!(matches!(
+        decode_class(&bytes, &SpecChannel::Stable),
+        Err(ClassfileError::UnsupportedClassVersion { major: 72, .. })
+    ));
+    let mut preview = class(42, 1);
+    preview[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert!(matches!(
+        decode_class(&preview, &SpecChannel::Stable),
+        Err(ClassfileError::UnsupportedClassVersion {
+            major: 65,
+            minor: u16::MAX,
+            ..
+        })
+    ));
+    let channel = SpecChannel::experimental("preview", "jdk-21-preview").expect("valid channel");
+    let stable = compute_class_public_abi(&class(42, 1), &SpecChannel::Stable).expect("stable ABI");
+    let experimental = compute_class_public_abi(&preview, &channel).expect("preview ABI");
+    assert_ne!(
+        stable, experimental,
+        "preview ABI must be isolated from stable ABI"
+    );
+    let mut bytes = class(42, 1);
+    // The synthetic fixture has ACC_PUBLIC | ACC_SUPER just after its constant pool.
+    let flags = bytes
+        .windows(8)
+        .position(|bytes| bytes == [0, 0x21, 0, 2, 0, 4, 0, 0])
+        .expect("fixture access flags");
+    bytes[flags] |= 1;
+    assert!(matches!(
+        decode_class(&bytes, &SpecChannel::Stable),
+        Err(ClassfileError::UnsupportedClassVersion {
+            major: 65,
+            minor: 0,
+            ..
+        })
+    ));
+    bytes[flags] &= !1;
+    for n in 0..bytes.len() {
+        assert!(
+            decode_class(&bytes[..n], &SpecChannel::Stable).is_err(),
+            "prefix {n}"
+        );
+    }
+}

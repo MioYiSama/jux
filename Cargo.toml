@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/jux_base",
     "crates/jux_cache",
+    "crates/jux_classfile",
     "crates/jux_cli",
     "crates/jux_diagnostics",
     "crates/jux_fmt",
@@ -10,13 +11,14 @@ members = [
     "crates/jux_lexer",
     "crates/jux_lint",
     "crates/jux_migrate",
+    "crates/jux_project",
     "crates/jux_spikes",
     "crates/jux_syntax",
 ]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -25,12 +27,14 @@ license = "Apache-2.0 OR MIT"
 # Internal crates
 jux_base = { path = "crates/jux_base" }
 jux_cache = { path = "crates/jux_cache" }
+jux_classfile = { path = "crates/jux_classfile" }
 jux_diagnostics = { path = "crates/jux_diagnostics" }
 jux_fmt = { path = "crates/jux_fmt" }
 jux_jdk = { path = "crates/jux_jdk" }
 jux_lexer = { path = "crates/jux_lexer" }
 jux_lint = { path = "crates/jux_lint" }
 jux_migrate = { path = "crates/jux_migrate" }
+jux_project = { path = "crates/jux_project" }
 jux_syntax = { path = "crates/jux_syntax" }
 
 # External dependencies
@@ -38,12 +42,17 @@ anyhow = "1.0"
 blake3 = "1.8"
 bumpalo = { version = "3.17", features = ["collections"] }
 clap = { version = "4.5", features = ["derive"] }
+divan = "0.1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+foldhash = "0.2"
 fs4 = "1.1"
 ignore = "0.4"
+indexmap = { version = "2.14", features = ["serde"] }
 libc = "0.2"
 memchr = "2.8"
+memmap2 = "0.9"
 mimalloc = "0.1"
+papaya = "0.2"
 proptest = "1.12"
 quick-xml = "0.42"
 reflink-copy = "0.1"

@@ -166,15 +166,16 @@ flowchart LR
 - `jux_classfile`、`jux_project`
 
 #### 任务拆解
-- [ ] **2A.1 零拷贝二进制字节码与 ABI 引擎（`jux_classfile`）**
+- [x] **2A.1 零拷贝二进制字节码与 ABI 引擎（`jux_classfile`）**
   - 安全封装只读 `mmap`（仅用于不可变 CAS JAR 与 JDK 文件；本地输出目录 `.class` 一律 `fs::read`）。
-  - `lib/modules`（`jimage`）只读 `mmap` 目录表索引与按需单类读取/解压（兼容 `jlink --compress` 压缩资源）。
+  - `lib/modules`（`jimage`）默认只读目录表、按需定位读取单类（兼容 `jlink --compress`）；能保证底层文件在视图生命周期内不可变时，也可使用只读映射。
   - **`lib/ct.sym`（JEP 247）与运行时映像路由**：按目标与宿主机 JDK 精确区分三种平台 API 视图——受支持历史 `--release N`（`N < jdk.major`）读 `ct.sym`；同版本 `--release N`（`N == jdk.major`）读当前 `lib/modules` 并约束可观察系统模块；无 bootclasspath 的 `-source/-target` 读当前 JDK 映像（`lib/modules`）。同时明确承诺边界：**支持以 Java 8–25 LTS 作为编译目标（`--release 8..25`），但运行 `jux-javacd` 与构建宿主机最低要求 JDK 17+**（原生 JDK 8 `rt.jar` 仅在 Proxy 运行旧程序时透传，不为在 JDK 8 上启动构建提前造兼容层）。
   - **无锁并发 JAR / Multi-Release JAR（JEP 238）读取器**：绕开 `zip::ZipArchive` 的 `&mut self` 串行锁瓶颈，对只读 `mmap` 的 CAS JAR 与 `ct.sym` 自研只读 **ZIP / ZIP64 Central Directory** 索引与 `(ArchiveId, ReleaseTarget, Fqn)` 视图选择，按需条目由各线程用 **`flate2`（`zlib-rs` 纯 Rust SIMD）无锁并行解压**；只读物理档案句柄通过 `arc-swap`/`papaya` 无锁缓存共享（`zip` 仅用于写入打包）。
+  - 同版本 `--release` 不依赖宿主版本 `.sig`。JDK 24 起，`javac` 使用不带运行时 `ModuleResolution` 标记的签名视图；`jux` 从宿主映像重现这一可见性差异，`-source/-target` 仍保留运行时标记的约束。
   - Java 8–25 LTS 完整 `.class` 解码（Lazy Constant Pool、`Signature`、可见/不可见注解与类型注解、`Record`、`PermittedSubclasses`、`NestHost/Members`、`Module`、`MethodParameters`、`ConstantValue`）；未知高版本或实验标志位返回可解释的 `UnsupportedClassVersion`。
   - 确定性 `PublicAbiFingerprint`（BLAKE3，含 `ConstantValue` 与 `SpecChannel` 命名空间）。
   - 分别建立三个独立基准：`jimage` 目录索引、单 `.class` 按需解码、全量签名解码。
-- [ ] **2A.2 实验版 `jux-project.json`（`schema_version = 0`）与 `jux explain`**
+- [x] **2A.2 实验版 `jux-project.json`（`schema_version = 0`）与 `jux explain`**
   - 发布**版本化实验协议 `jux-project.json` v0**：保持 `ordered_classpath`、`ordered_modulepath`、`ordered_upgrade_modulepath`、`ordered_processor_path` 四类搜索路径角色严格分立，**每种角色内部**采用支持 `ExternalJar` 与 `ModuleOutput` 任意交错排布的保序列表，并保留 `logical_filename` 与 `completeness` 字段。
   - 提供极轻量 Maven / Gradle 导出器（直接从真实 Maven/Gradle 导出权威有序编译视图）+ 纯静态补充检查（发现未导出或动态插件缺口时诚实标记 `ModelCompleteness::Partial`）。
   - 交付 **`jux metadata`** 与 **`jux explain`**：秒级回答“类 `com.foo.Bar` 实际从哪条搜索路径条目加载、选中了哪层 MR-JAR、是否被前置条目遮蔽、为何在当前 `--release` 下不可见”。

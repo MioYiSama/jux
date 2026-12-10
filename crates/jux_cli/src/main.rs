@@ -2,10 +2,12 @@
 //!
 //! Strictly avoids Tokio runtime initialization for local offline commands like `jux fmt`.
 
+mod explain_cmd;
 mod file_io;
 mod fmt_cmd;
 mod jdk_cmd;
 mod lint_cmd;
+mod metadata_cmd;
 mod migrate_cmd;
 mod proxy;
 
@@ -44,6 +46,10 @@ enum Commands {
     Migrate(migrate_cmd::MigrateArgs),
     /// Install and switch Java toolchains.
     Jdk(jdk_cmd::JdkArgs),
+    /// Export the experimental project compilation view.
+    Metadata(metadata_cmd::MetadataArgs),
+    /// Explain where a Java class or member is resolved.
+    Explain(explain_cmd::ExplainArgs),
 }
 
 fn main() -> ExitCode {
@@ -52,11 +58,13 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
-    let result = match cli.command {
-        Commands::Fmt(ref args) => fmt_cmd::run(args),
-        Commands::Lint(ref args) => lint_cmd::run(args),
-        Commands::Migrate(ref args) => migrate_cmd::run(args),
-        Commands::Jdk(ref args) => jdk_cmd::run(args),
+    let result = match &cli.command {
+        Commands::Fmt(args) => fmt_cmd::run(args),
+        Commands::Lint(args) => lint_cmd::run(args),
+        Commands::Migrate(args) => migrate_cmd::run(args),
+        Commands::Jdk(args) => jdk_cmd::run(args),
+        Commands::Metadata(args) => metadata_cmd::run(args),
+        Commands::Explain(args) => explain_cmd::run(args),
     };
 
     match result {

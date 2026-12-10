@@ -9,6 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+jux_base = { path = "../crates/jux_base" }
+jux_classfile = { path = "../crates/jux_classfile" }
 jux_lexer = { path = "../crates/jux_lexer" }
 jux_syntax = { path = "../crates/jux_syntax" }
 
@@ -22,6 +24,13 @@ bench = false
 [[bin]]
 name = "fuzz_parser"
 path = "fuzz_targets/fuzz_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_classfile"
+path = "fuzz_targets/fuzz_classfile.rs"
 test = false
 doc = false
 bench = false

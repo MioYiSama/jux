@@ -1,0 +1,222 @@
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, IsTerminal as _, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use anyhow::{Context as _, Result};
+use clap::{Args, ValueEnum};
+use jux_base::ReleaseTarget;
+use jux_classfile::cache::PhysicalArchiveCache;
+use jux_project::{
+    discover,
+    explain::{Candidate, ExplainOptions, Explanation, explain_symbol},
+    model::{DependencyScope, SearchPathEntry},
+    sync,
+};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Format {
+    Tty,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ExplainArgs {
+    /// Fully qualified class name, optionally followed by #member.
+    query: String,
+    /// File or directory from which to discover the project.
+    #[arg(default_value = ".")]
+    path: PathBuf,
+    /// Read this project model instead of discovering one.
+    #[arg(long, conflicts_with = "sync")]
+    project: Option<PathBuf>,
+    /// Compilation module ID.
+    #[arg(long, value_name = "ID")]
+    module: Option<String>,
+    /// Resolve against this Java API release.
+    #[arg(long, conflicts_with_all = ["source", "target"])]
+    release: Option<ReleaseTarget>,
+    /// Override the source level without changing the host platform APIs.
+    #[arg(long, requires = "target")]
+    source: Option<ReleaseTarget>,
+    /// Override the bytecode target and MR-JAR layer.
+    #[arg(long, requires = "source")]
+    target: Option<ReleaseTarget>,
+    /// Add named system modules, separated by commas.
+    #[arg(long, value_delimiter = ',')]
+    add_modules: Vec<String>,
+    /// Select an installed JDK or point at a JDK home.
+    #[arg(long, value_name = "SPEC_OR_PATH")]
+    jdk: Option<String>,
+    /// Use a standalone classpath in the host path-list syntax (`:` or `;`).
+    #[arg(long, value_name = "ENTRIES", conflicts_with_all = ["project", "module", "sync"])]
+    classpath: Option<OsString>,
+    /// Run the project build tool to export its compilation view.
+    #[arg(long)]
+    sync: bool,
+    /// Select human-readable or structured output.
+    #[arg(long, value_enum, default_value = "tty")]
+    format: Format,
+    /// Color policy for human-readable output.
+    #[arg(long, value_enum, default_value = "auto")]
+    color: Color,
+}
+
+pub(crate) fn run(args: &ExplainArgs) -> Result<ExitCode> {
+    let mut model = if args.sync {
+        sync::sync(&args.path, args.jdk.as_deref())?
+    } else if args.classpath.is_some() {
+        discover::detached(&args.path, args.jdk.as_deref())?
+    } else {
+        discover::discover(&args.path, args.project.as_deref(), args.jdk.as_deref())?
+    };
+    if let Some(classpath) = &args.classpath {
+        let cwd = env::current_dir()?;
+        let module = &mut model.modules[0];
+        module.ordered_classpath = env::split_paths(classpath)
+            .map(|entry| path_entry(&cwd, &entry))
+            .collect::<Result<_>>()?;
+    }
+    let options = ExplainOptions {
+        module: args.module.as_deref(),
+        location: Some(&args.path),
+        release: args.release,
+        source_target: args.source.zip(args.target),
+        add_modules: &args.add_modules,
+    };
+    let cache = PhysicalArchiveCache::new();
+    let explanation = explain_symbol(&model, &args.query, &options, &cache)?;
+    let stdout = io::stdout();
+    let color = match args.color {
+        Color::Auto => stdout.is_terminal() && env::var_os("NO_COLOR").is_none(),
+        Color::Always => true,
+        Color::Never => false,
+    };
+    let mut output = stdout.lock();
+    match args.format {
+        Format::Tty => render(&mut output, &explanation, color)?,
+        Format::Json => {
+            serde_json::to_writer_pretty(&mut output, &explanation)?;
+            output.write_all(b"\n")?;
+        }
+    }
+    Ok(if explanation.invisibility.is_some() {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn path_entry(cwd: &Path, entry: &Path) -> Result<SearchPathEntry> {
+    let path = cwd.join(entry);
+    if path.is_dir() {
+        return Ok(SearchPathEntry::ModuleOutput {
+            module_id: "standalone".into(),
+            classes_dir: path,
+            scope: DependencyScope::Compile,
+        });
+    }
+    let logical_filename = path
+        .file_name()
+        .with_context(|| format!("invalid classpath entry {}", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    Ok(SearchPathEntry::ExternalJar {
+        jar: path,
+        logical_filename,
+        sha256: None,
+        sources_jar: None,
+        scope: DependencyScope::Compile,
+        coordinates: None,
+    })
+}
+
+fn render(out: &mut impl Write, result: &Explanation<'_>, color: bool) -> io::Result<()> {
+    writeln!(
+        out,
+        "{} — module {}, target Java {}",
+        result.query, result.module, result.target_release
+    )?;
+    if let Some(mode) = result.platform_mode {
+        writeln!(out, "Platform: {mode}")?;
+    } else {
+        writeln!(out, "Platform: no JDK selected")?;
+    }
+    if let Some(winner) = &result.winner {
+        let heading = if result.invisibility.is_none() {
+            "Found"
+        } else {
+            "Class"
+        };
+        label(out, heading, "32", color)?;
+        writeln!(out, ": {}", winner.origin)?;
+        write_candidate(out, winner)?;
+    }
+    if let Some(reason) = &result.invisibility {
+        label(out, "Not visible", "31", color)?;
+        writeln!(out, ": {reason}")?;
+    }
+    if !result.shadowed.is_empty() {
+        label(out, "Shadowed", "33", color)?;
+        writeln!(out, ":")?;
+        for candidate in &result.shadowed {
+            writeln!(out, "  {}", candidate.origin)?;
+        }
+    }
+    if !result.completeness.gaps.is_empty() {
+        label(out, "Partial project model", "33", color)?;
+        writeln!(out, ":")?;
+        for gap in &result.completeness.gaps {
+            write!(out, "  - {}", gap.detail)?;
+            if let Some(source) = &gap.source {
+                write!(out, " ({})", source.display())?;
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
+}
+
+fn label(out: &mut impl Write, text: &str, ansi: &str, color: bool) -> io::Result<()> {
+    if color {
+        write!(out, "\x1b[1;{ansi}m{text}\x1b[0m")
+    } else {
+        write!(out, "{text}")
+    }
+}
+
+fn write_candidate(out: &mut impl Write, winner: &Candidate) -> io::Result<()> {
+    writeln!(
+        out,
+        "  {} — classfile {}.{}, flags {:#06x}",
+        winner.name, winner.major, winner.minor, winner.access_flags
+    )?;
+    if let Some(signature) = &winner.signature {
+        writeln!(out, "  Signature: {signature}")?;
+    }
+    for member in &winner.members {
+        write!(
+            out,
+            "  #{} {} — flags {:#06x}",
+            member.name, member.descriptor, member.access_flags
+        )?;
+        if let Some(signature) = &member.signature {
+            write!(out, ", signature {signature}")?;
+        }
+        if let Some(value) = &member.constant_value {
+            write!(out, ", constant {value:?}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}

@@ -19,12 +19,15 @@ clap.workspace = true
 ignore.workspace = true
 jux_base.workspace = true
 jux_cache.workspace = true
+jux_classfile.workspace = true
 jux_diagnostics.workspace = true
 jux_fmt.workspace = true
 jux_jdk.workspace = true
 jux_lint.workspace = true
 jux_migrate.workspace = true
+jux_project.workspace = true
 same-file.workspace = true
+serde_json.workspace = true
 similar.workspace = true
 tempfile.workspace = true
 toml.workspace = true
@@ -37,4 +40,5 @@ mimalloc.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 [dev-dependencies]
-serde_json.workspace = true
+zip.workspace = true
+

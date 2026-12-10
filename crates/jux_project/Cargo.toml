@@ -1,0 +1,24 @@
+[package]
+name = "jux_project"
+description = "Experimental Java project model and compilation-view discovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jux_base = { workspace = true, features = ["serde"] }
+jux_classfile.workspace = true
+jux_jdk.workspace = true
+indexmap.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+zip.workspace = true

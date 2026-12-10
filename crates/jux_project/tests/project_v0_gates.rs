@@ -1,0 +1,142 @@
+//! Compare heterogeneous project-v0 slots with a real Java compilation.
+
+use std::{
+    env, fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use jux_classfile::cache::PhysicalArchiveCache;
+use jux_project::{
+    discover,
+    explain::{ConstantValue, ExplainOptions, Origin, explain_symbol},
+    model::ProjectModel,
+};
+use serde_json::json;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+fn tool(name: &str) -> PathBuf {
+    let name = format!("{name}{}", env::consts::EXE_SUFFIX);
+    env::var_os("JAVA_HOME").map_or_else(
+        || PathBuf::from(&name),
+        |home| Path::new(&home).join("bin").join(&name),
+    )
+}
+
+fn run(command: &mut Command) -> Output {
+    let output = command.output().expect("run Java tool");
+    assert!(
+        output.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn compile_class(root: &Path, output: &Path, name: &str, value: i32) {
+    let src = root.join(format!("{name}.java"));
+    fs::write(
+        &src,
+        format!(
+            "package probe; public class {name} {{ public static final int VALUE = {value}; }}"
+        ),
+    )
+    .expect("write probe");
+    fs::create_dir_all(output).expect("create class output");
+    run(Command::new(tool("javac"))
+        .args(["--release", "8", "-d"])
+        .arg(output)
+        .arg(src));
+}
+
+fn jar(path: &Path, classes: &Path, names: &[&str]) {
+    let mut zip = ZipWriter::new(fs::File::create(path).expect("create JAR"));
+    for name in names {
+        let entry = format!("probe/{name}.class");
+        zip.start_file(&entry, SimpleFileOptions::default())
+            .expect("class entry");
+        zip.write_all(&fs::read(classes.join(entry)).expect("classfile"))
+            .expect("write class");
+    }
+    zip.finish().expect("central directory");
+}
+
+#[test]
+fn heterogeneous_classpath_survives_json_and_matches_javac() {
+    let temp = tempfile::tempdir().expect("temporary project");
+    let root = temp.path();
+    let a = root.join("a.jar");
+    let b = root.join("b.jar");
+    let middle = root.join("middle");
+    let staging = root.join("staging");
+    compile_class(root, &staging, "X", 11);
+    jar(&a, &staging, &["X"]);
+    compile_class(root, &middle, "X", 22);
+    compile_class(root, &middle, "Y", 33);
+    compile_class(root, &staging, "Y", 44);
+    jar(&b, &staging, &["Y"]);
+
+    let mut model = discover::detached(root, None).expect("detached view");
+    let ordered = json!([
+        {"kind":"external_jar","jar":"a.jar","logical_filename":"original-a.jar","scope":"compile"},
+        {"kind":"module_output","module_id":"middle","classes_dir":"middle","scope":"compile"},
+        {"kind":"external_jar","jar":"b.jar","logical_filename":"original-b.jar","scope":"compile"}
+    ]);
+    let module = &mut model.modules[0];
+    module.ordered_classpath = serde_json::from_value(ordered.clone()).expect("search slots");
+    module.ordered_processor_path =
+        serde_json::from_value(json!([ordered[2].clone()])).expect("processor slot");
+    let serialized = serde_json::to_string(&model).expect("serialize v0");
+    let view = ProjectModel::from_json_str(&serialized).expect("round trip v0");
+    assert_eq!(model, view);
+
+    let cache = PhysicalArchiveCache::new();
+    let x = explain_symbol(&view, "probe.X#VALUE", &ExplainOptions::default(), &cache)
+        .expect("explain probe X");
+    let y = explain_symbol(&view, "probe/Y#VALUE", &ExplainOptions::default(), &cache)
+        .expect("explain probe Y");
+    let x_winner = x.winner.expect("X resolved");
+    let y_winner = y.winner.expect("Y resolved");
+    assert!(
+        matches!(x_winner.origin, Origin::ExternalJar { slot: 0, ref logical_filename, .. } if logical_filename == "original-a.jar")
+    );
+    assert!(
+        matches!(x.shadowed.as_slice(), [candidate] if matches!(candidate.origin, Origin::ModuleOutput { slot: 1, .. }))
+    );
+    assert!(matches!(
+        y_winner.origin,
+        Origin::ModuleOutput { slot: 1, .. }
+    ));
+    assert!(
+        matches!(y.shadowed.as_slice(), [candidate] if matches!(candidate.origin, Origin::ExternalJar { slot: 2, .. }))
+    );
+    let x_value = x_winner
+        .members
+        .first()
+        .and_then(|member| member.constant_value.as_ref());
+    let y_value = y_winner
+        .members
+        .first()
+        .and_then(|member| member.constant_value.as_ref());
+    let (Some(ConstantValue::Integer(x)), Some(ConstantValue::Integer(y))) = (x_value, y_value)
+    else {
+        panic!("expected inlinable constants")
+    };
+
+    let main = root.join("Use.java");
+    fs::write(&main, "class Use { public static void main(String[] a) { System.out.printf(\"%d,%d\", probe.X.VALUE, probe.Y.VALUE); } }").expect("write consumer");
+    let cp = env::join_paths([a, middle, b]).expect("javac classpath");
+    run(Command::new(tool("javac"))
+        .args(["--release", "8", "-classpath"])
+        .arg(cp)
+        .arg("-d")
+        .arg(root)
+        .arg(main));
+    let actual = run(Command::new(tool("java"))
+        .arg("-classpath")
+        .arg(root)
+        .arg("Use"));
+    assert_eq!(actual.stdout, format!("{x},{y}").as_bytes());
+    assert_eq!((*x, *y), (11, 33));
+}

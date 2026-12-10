@@ -1,0 +1,86 @@
+import groovy.json.JsonOutput
+import java.util.jar.JarFile
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.api.plugins.JavaPluginExtension
+
+// This task only configures projects and resolves metadata. It never runs compilation tasks.
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    root.tasks.register('juxExportProjectModel') {
+        doLast {
+            def result = []
+            root.allprojects.each { p ->
+                def java = p.extensions.findByType(JavaPluginExtension)
+                if (java == null) return
+                def compile = p.tasks.findByName('compileJava')
+                if (!(compile instanceof JavaCompile)) return
+                def sourceSet = java.sourceSets.findByName('main')
+                def errors = []
+                def owners = [:]
+                def config = p.configurations.findByName(sourceSet.compileClasspathConfigurationName)
+                def artifacts = null
+                if (config != null) {
+                    artifacts = config.incoming.artifactView { lenient(true) }.artifacts
+                    artifacts.failures.each { errors << it.toString() }
+                    artifacts.artifacts.each { artifact ->
+                        def id = artifact.id.componentIdentifier
+                        if (id instanceof ProjectComponentIdentifier) owners[artifact.file.absolutePath] = id.projectPath
+                    }
+                }
+                root.allprojects.each { sibling ->
+                    def ext = sibling.extensions.findByType(JavaPluginExtension)
+                    def main = ext?.sourceSets?.findByName('main')
+                    if (main != null) main.output.classesDirs.files.each { owners[it.absolutePath] = sibling.path }
+                }
+                def entries = []
+                def modular = sourceSet.allJava.srcDirs.any { new File(it, 'module-info.java').isFile() }
+                def infer = compile.modularity.inferModulePath.getOrElse(false)
+                try {
+                    compile.classpath.files.each { f ->
+                        def module = false
+                        if (modular && infer) {
+                            if (f.isDirectory()) module = new File(f, 'module-info.class').isFile()
+                            else if (f.isFile() && f.name.endsWith('.jar')) {
+                                def jar = new JarFile(f)
+                                try {
+                                    module = jar.getEntry('module-info.class') != null || jar.manifest?.mainAttributes?.getValue('Automatic-Module-Name') != null
+                                    if (!module && jar.isMultiRelease()) module = jar.entries().any { it.name ==~ /META-INF\/versions\/\d+\/module-info\.class/ }
+                                } finally { jar.close() }
+                            }
+                        }
+                        entries << [path: f.absolutePath, project: owners[f.absolutePath], module: module]
+                    }
+                } catch (Exception ex) {
+                    errors << "JavaCompile classpath could not be resolved in compiler order: ${ex}"
+                    // Retain resolvable artifacts but report that their compiler order is unknown.
+                    if (artifacts != null) artifacts.artifacts.each { artifact ->
+                        entries << [path: artifact.file.absolutePath, project: owners[artifact.file.absolutePath], module: false]
+                    }
+                }
+                def processors = []
+                try {
+                    compile.options.annotationProcessorPath?.files?.each { f -> processors << [path: f.absolutePath, project: owners[f.absolutePath]] }
+                } catch (Exception ex) { errors << "annotation processor path: ${ex}" }
+                def args = []
+                args.addAll(compile.options.compilerArgs)
+                try { compile.options.compilerArgumentProviders.each { args.addAll(it.asArguments()) } }
+                catch (Exception ex) { errors << "compiler argument provider: ${ex}" }
+                def jdkHome = null
+                try { jdkHome = compile.javaCompiler.get().metadata.installationPath.asFile.absolutePath }
+                catch (Exception ex) { errors << "JavaCompile toolchain: ${ex}" }
+                result << [id: p.path, name: p.name, root: p.projectDir.absolutePath, jdkHome: jdkHome,
+                    sources: sourceSet.allJava.srcDirs.collect { it.absolutePath },
+                    testSources: java.sourceSets.findByName('test')?.allJava?.srcDirs?.collect { it.absolutePath } ?: [],
+                    output: sourceSet.output.classesDirs.files.collect { it.absolutePath },
+                    testOutput: java.sourceSets.findByName('test')?.output?.classesDirs?.files?.collect { it.absolutePath } ?: [],
+                    release: compile.options.release.present ? compile.options.release.get().toString() : null,
+                    source: compile.sourceCompatibility, target: compile.targetCompatibility,
+                    classpath: entries, processor: processors, args: args, errors: errors,
+                    modular: sourceSet.allJava.srcDirs.any { new File(it, 'module-info.java').isFile() },
+                    inferModulePath: compile.modularity.inferModulePath.getOrElse(false)]
+            }
+            new File(root.property('juxExportOut').toString()).text = JsonOutput.toJson(result)
+        }
+    }
+}

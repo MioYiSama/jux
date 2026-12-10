@@ -1,0 +1,94 @@
+//! Explicit integration with the project's build tool.
+
+use std::path::Path;
+
+use crate::model::{
+    BuildSystemKind, CompletenessStatus, ModelGap, ModelGapKind, ProjectError, ProjectModel,
+};
+
+/// An error while discovering a project or invoking its build tool.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    /// Static discovery or its subsequent audit failed.
+    #[error(transparent)]
+    Project(#[from] ProjectError),
+    /// An exporter could not start, or its output could not be read.
+    #[error("build tool I/O: {0}")]
+    Io(#[from] std::io::Error),
+    /// An exporter produced invalid output.
+    #[error("invalid build tool output: {0}")]
+    Output(#[from] serde_json::Error),
+    /// The build tool did not produce a usable model.
+    #[error("{0}")]
+    Tool(String),
+}
+
+/// Runs the selected build tool explicitly and audits its exported model.
+///
+/// # Errors
+/// Returns an error when discovery, tool invocation, or export fails.
+pub fn sync(path: &Path, jdk: Option<&str>) -> Result<ProjectModel, SyncError> {
+    let mut model = crate::discover::discover_build(path, jdk)?;
+    match model.build_system {
+        BuildSystemKind::Maven => crate::maven_export::export(&mut model)?,
+        BuildSystemKind::Gradle => crate::gradle_export::export(&mut model)?,
+        BuildSystemKind::Detached => return Ok(model),
+    }
+    crate::completeness::audit_static_gaps(&mut model)?;
+    Ok(model)
+}
+
+pub(crate) fn gap(model: &mut ProjectModel, module_id: Option<String>, detail: String) {
+    model.completeness.status = CompletenessStatus::Partial;
+    model.completeness.gaps.push(ModelGap {
+        kind: ModelGapKind::UnresolvedBuildConfiguration,
+        module_id,
+        source: None,
+        detail,
+    });
+}
+
+pub(crate) fn clear_static_resolution_gaps(model: &mut ProjectModel) {
+    model.completeness.gaps.retain(|gap| {
+        !matches!(
+            gap.kind,
+            ModelGapKind::ExternalDependencies
+                | ModelGapKind::UnresolvedBuildConfiguration
+                | ModelGapKind::DynamicSources
+        )
+    });
+    if model.completeness.gaps.is_empty() {
+        model.completeness.status = CompletenessStatus::Complete;
+    }
+}
+
+pub(crate) fn executable(root: &Path, wrapper: &str, fallback: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    let wrapper = format!(
+        "{wrapper}.{}",
+        if wrapper == "gradlew" { "bat" } else { "cmd" }
+    );
+    #[cfg(windows)]
+    let fallback = if fallback == "gradle" {
+        "gradle.bat"
+    } else {
+        "mvn.cmd"
+    };
+    let candidate = root.join(wrapper);
+    if candidate.is_file() {
+        candidate
+    } else {
+        fallback.into()
+    }
+}
+
+pub(crate) fn java_home(command: &mut std::process::Command, model: &ProjectModel) {
+    if let Some(home) = model
+        .modules
+        .first()
+        .and_then(|m| model.jdks.get(&m.jdk))
+        .and_then(|jdk| jdk.home.as_ref())
+    {
+        command.env("JAVA_HOME", home);
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "jux_classfile"
+description = "Read-only Java binary, platform and ABI views"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jux_base.workspace = true
+flate2.workspace = true
+foldhash.workspace = true
+memmap2.workspace = true
+papaya.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+divan.workspace = true
+tempfile.workspace = true
+zip.workspace = true
+
+[[bench]]
+name = "classfile_bench"
+harness = false
