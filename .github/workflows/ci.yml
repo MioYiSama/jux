@@ -68,7 +68,8 @@ jobs:
           cargo test --locked -p jux_cache --test single_flight_and_cas
           cargo test --locked -p jux_jdk
       - name: M1B Hardlink Proxy Startup Budget Gate
-        run: cargo test --locked --release -p jux_cli --test cli_proxy_and_jdk -- --nocapture
+        # Other proxy tests also launch subprocesses and compete with the timing probe.
+        run: cargo test --locked --release -p jux_cli --test cli_proxy_and_jdk -- --nocapture --test-threads=1
       - name: M2A Binary View, Project v0 & Explain Gate (JDK 21)
         run: |
           cargo test --locked -p jux_classfile --test platform_jep247_gate --test mr_jar_jep238_gate
