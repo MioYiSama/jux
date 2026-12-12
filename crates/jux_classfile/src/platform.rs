@@ -228,16 +228,20 @@ impl<'a> PlatformCatalog<'a> {
                 };
                 self.host_lookup(internal_name, package, extra_add_modules, policy)
             }
-            PlatformApiMode::SourceTargetOnly { source, .. } => self.host_lookup(
-                internal_name,
-                package,
-                extra_add_modules,
-                if source.feature() >= 9 {
-                    HostPolicy::RuntimeModules
-                } else {
-                    HostPolicy::Unrestricted
-                },
-            ),
+            PlatformApiMode::SourceTargetOnly { source, target }
+                if source <= target && target.feature() <= self.host_release =>
+            {
+                self.host_lookup(
+                    internal_name,
+                    package,
+                    extra_add_modules,
+                    if source.feature() >= 9 {
+                        HostPolicy::RuntimeModules
+                    } else {
+                        HostPolicy::Unrestricted
+                    },
+                )
+            }
             _ => Err(PlatformError::InvalidMode),
         }
     }

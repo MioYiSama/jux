@@ -7,10 +7,11 @@ use std::{
     process::{Command, Output},
 };
 
+use jux_base::{PlatformApiError, ReleaseTarget};
 use jux_classfile::cache::PhysicalArchiveCache;
 use jux_project::{
     discover,
-    explain::{ConstantValue, ExplainOptions, Origin, explain_symbol},
+    explain::{ConstantValue, ExplainError, ExplainOptions, Origin, explain_symbol},
     model::ProjectModel,
 };
 use serde_json::json;
@@ -143,6 +144,42 @@ fn explain_rejects_wrong_binary_name() {
         result.winner.expect("nested winner").name,
         "probe/Outer$Inner"
     );
+}
+
+#[test]
+fn source_target_order_and_offline_lookup() {
+    let temp = tempfile::tempdir().expect("temporary project");
+    let root = temp.path();
+    let classes = root.join("classes");
+    compile_class(root, &classes, "X", 11);
+    let home = env::var("JAVA_HOME").expect("JDK 21 JAVA_HOME");
+    let mut model = discover::detached(root, Some(&home)).expect("JDK project");
+    model.modules[0].ordered_classpath = serde_json::from_value(json!([{
+        "kind": "module_output", "module_id": "standalone", "classes_dir": classes, "scope": "compile"
+    }])).expect("local classpath");
+    let cache = PhysicalArchiveCache::new();
+    let java_17 = ReleaseTarget::try_new(17).expect("Java 17");
+    let java_25 = ReleaseTarget::try_new(25).expect("Java 25");
+    let options = ExplainOptions {
+        source_target: Some((java_25, java_17)),
+        ..ExplainOptions::default()
+    };
+    assert!(matches!(
+        explain_symbol(&model, "probe.X", &options, &cache),
+        Err(ExplainError::Mode(
+            PlatformApiError::SourceExceedsTarget { .. }
+        ))
+    ));
+    for jdk in model.jdks.values_mut() {
+        jdk.home = None;
+    }
+    let offline = ExplainOptions {
+        source_target: Some((java_25, java_25)),
+        ..ExplainOptions::default()
+    };
+    let result =
+        explain_symbol(&model, "probe.X", &offline, &cache).expect("offline local class lookup");
+    assert!(result.winner.is_some());
 }
 
 #[test]

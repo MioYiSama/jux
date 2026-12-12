@@ -200,6 +200,50 @@ fn metadata_is_offline_versioned_and_round_trips_atomically() {
 }
 
 #[test]
+fn source_target_cannot_exceed_host() {
+    let work = tempfile::tempdir().expect("temporary workspace");
+    let home = env::var_os("JAVA_HOME").expect("JDK 21 JAVA_HOME");
+    let source = work.path().join("Probe.java");
+    fs::write(&source, "class Probe {}\n").expect("write Java probe");
+    for (source_level, target_level) in [("25", "25"), ("17", "25")] {
+        let javac = Command::new(java_tool("javac"))
+            .args(["-source", source_level, "-target", target_level, "-d"])
+            .arg(work.path())
+            .arg(&source)
+            .output()
+            .expect("run JDK 21 javac");
+        assert!(
+            !javac.status.success(),
+            "javac accepted {source_level}/{target_level}"
+        );
+        let error = output(
+            Command::new(JUX)
+                .current_dir(work.path())
+                .args(["explain", "java.lang.String", "--jdk"])
+                .arg(&home)
+                .args(["--source", source_level, "--target", target_level]),
+            2,
+        );
+        let stderr = String::from_utf8_lossy(&error.stderr);
+        assert!(stderr.contains("21") && stderr.contains("25"), "{stderr}");
+    }
+    for args in [
+        &["--source", "21", "--target", "21"][..],
+        &["--source", "8", "--target", "8"],
+        &["--release", "8"],
+    ] {
+        let _ = output(
+            Command::new(JUX)
+                .current_dir(work.path())
+                .args(["explain", "java.lang.String", "--jdk"])
+                .arg(&home)
+                .args(args),
+            0,
+        );
+    }
+}
+
+#[test]
 fn explain_reports_mr_layers_shadowing_and_exit_codes() {
     let work = tempfile::tempdir().expect("temporary workspace");
     let root = work.path();

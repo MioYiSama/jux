@@ -6,7 +6,7 @@ use std::process::Command;
 use jux_base::{PlatformApiMode, ReleaseTarget, SpecChannel};
 use jux_classfile::cache::PhysicalArchiveCache;
 use jux_classfile::classfile::decode_class;
-use jux_classfile::platform::{PlatformCatalog, PlatformLookup};
+use jux_classfile::platform::{PlatformCatalog, PlatformError, PlatformLookup};
 
 fn java_tool() -> String {
     format!("bin/javac{}", std::env::consts::EXE_SUFFIX)
@@ -51,6 +51,26 @@ fn assert_current_image_without_signatures(home: &Path, directory: &Path, target
             .expect("lookup without ct.sym"),
         PlatformLookup::Found(_)
     ));
+}
+
+#[test]
+fn invalid_source_target_modes_are_rejected() {
+    let home = java_home().expect("JAVA_HOME must identify a JDK with javac");
+    let cache = PhysicalArchiveCache::new();
+    let catalog = PlatformCatalog::new(&home, 21, &cache).expect("open JDK 21 platform");
+    let java_17 = ReleaseTarget::try_new(17).expect("Java 17");
+    let java_21 = ReleaseTarget::try_new(21).expect("Java 21");
+    let java_25 = ReleaseTarget::try_new(25).expect("Java 25");
+    for (source, target) in [(java_25, java_25), (java_17, java_25), (java_21, java_17)] {
+        assert!(matches!(
+            catalog.lookup_class(
+                PlatformApiMode::SourceTargetOnly { source, target },
+                "java/lang/String",
+                &[]
+            ),
+            Err(PlatformError::InvalidMode)
+        ));
+    }
 }
 
 #[test]

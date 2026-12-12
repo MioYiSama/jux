@@ -587,6 +587,11 @@ fn platform_mode(
         Some(PlatformApiMode::ExplicitBootClasspath)
     } else {
         let mode = PlatformApiMode::for_source_target(source.unwrap_or(target), target)?;
+        if let Some(host_jdk) = host.filter(|&host_jdk| target > host_jdk) {
+            return Err(
+                jux_base::PlatformApiError::ReleaseExceedsHostJdk { host_jdk, target }.into(),
+            );
+        }
         host.map(|_| mode)
     };
     Ok((mode, target))
