@@ -286,15 +286,32 @@ pub fn compute_class_public_abi(
 ) -> Result<PublicAbiFingerprint, ClassfileError> {
     Ok(fingerprint_class(&decode_class(bytes, channel)?, channel))
 }
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
+fn collect(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), std::io::Error> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let path = entry.path();
         if kind.is_dir() {
-            collect(&path, out)?;
+            collect(root, &path, out)?;
         } else if kind.is_file() && path.extension().is_some_and(|x| x == "class") {
-            out.push(path);
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let mut name = String::new();
+            for component in relative.components() {
+                if !name.is_empty() {
+                    name.push('/');
+                }
+                name.push_str(component.as_os_str().to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 class path")
+                })?);
+            }
+            name.truncate(name.len() - ".class".len());
+            out.push((name, path));
         }
     }
     Ok(())
@@ -308,12 +325,14 @@ pub fn compute_dir_public_abi(
     channel: &SpecChannel,
 ) -> Result<PublicAbiFingerprint, ClassfileError> {
     let mut files = Vec::new();
-    collect(root, &mut files)?;
-    files.sort_unstable();
-    let mut h = hasher(channel);
+    collect(root, root, &mut files)?;
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut h = DigestHasher::new_domain("jux.public-abi.container.v2");
+    channel.hash_into(&mut h);
     h.update_u64(files.len() as u64);
-    for path in files {
+    for (name, path) in files {
         let bytes = fs::read(path)?;
+        h.update_str(&name);
         hash_class(&mut h, &decode_class(&bytes, channel)?);
     }
     Ok(h.finalize())
@@ -329,14 +348,16 @@ pub fn compute_jar_public_abi(
 ) -> Result<PublicAbiFingerprint, ClassfileError> {
     let mut names: Vec<_> = jar.class_names().collect();
     names.sort_unstable();
-    let mut h = hasher(channel);
+    let mut h = DigestHasher::new_domain("jux.public-abi.container.v2");
+    channel.hash_into(&mut h);
     let selected: Vec<_> = names
         .into_iter()
-        .filter_map(|n| jar.select(n, target).entry)
+        .filter_map(|name| jar.select(name, target).entry.map(|entry| (name, entry)))
         .collect();
     h.update_u64(selected.len() as u64);
-    for entry in selected {
+    for (name, entry) in selected {
         let bytes = jar.read_entry(entry)?;
+        h.update_str(name);
         hash_class(&mut h, &decode_class(&bytes, channel)?);
     }
     Ok(h.finalize())

@@ -207,6 +207,119 @@ fn string_constants_keep_unpaired_units() {
 }
 
 #[test]
+fn container_abi_tracks_logical_lookup_paths() {
+    use std::io::Write;
+
+    let first = tempfile::tempdir().expect("first root");
+    let second = tempfile::tempdir().expect("second root");
+    for root in [first.path(), second.path()] {
+        std::fs::create_dir(root.join("pkg")).expect("package directory");
+        std::fs::write(root.join("pkg/Test.class"), class(42, 1)).expect("class fixture");
+    }
+    let fingerprint =
+        jux_classfile::abi::compute_dir_public_abi(first.path(), &SpecChannel::Stable)
+            .expect("first fingerprint");
+    assert_eq!(
+        fingerprint,
+        jux_classfile::abi::compute_dir_public_abi(second.path(), &SpecChannel::Stable)
+            .expect("second fingerprint")
+    );
+    std::fs::rename(
+        second.path().join("pkg/Test.class"),
+        second.path().join("pkg/Other.class"),
+    )
+    .expect("rename class");
+    assert_ne!(
+        fingerprint,
+        jux_classfile::abi::compute_dir_public_abi(second.path(), &SpecChannel::Stable)
+            .expect("renamed fingerprint")
+    );
+
+    let jar_fingerprint = |entries: &[(&str, &[u8])], release| {
+        let temp = tempfile::NamedTempFile::new().expect("temporary jar");
+        let mut zip = zip::ZipWriter::new(temp.reopen().expect("jar file"));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            zip.start_file(*name, options).expect("jar entry");
+            zip.write_all(bytes).expect("jar bytes");
+        }
+        zip.finish().expect("finish jar");
+        let jar = jux_classfile::zip_index::JarArchive::open(temp.path()).expect("open jar");
+        jux_classfile::abi::compute_jar_public_abi(
+            &jar,
+            jux_base::ReleaseTarget::try_new(release).expect("release"),
+            &SpecChannel::Stable,
+        )
+        .expect("jar fingerprint")
+    };
+    let bytes = class(42, 1);
+    let changed = class(43, 1);
+    let private = class(42, 2);
+    let basic = [("pkg/Test.class", bytes.as_slice())];
+    assert_eq!(fingerprint, jar_fingerprint(&basic, 8));
+    assert_ne!(
+        fingerprint,
+        jar_fingerprint(&[("pkg/Other.class", &bytes)], 8)
+    );
+    assert_eq!(
+        fingerprint,
+        jar_fingerprint(&[("pkg/Test.class", &private)], 8)
+    );
+    assert_ne!(
+        fingerprint,
+        jar_fingerprint(&[("pkg/Test.class", &changed)], 8)
+    );
+    let forward = [
+        ("pkg/Test$Inner.class", bytes.as_slice()),
+        ("Pkg/Test.class", bytes.as_slice()),
+    ];
+    let reverse = [forward[1], forward[0]];
+    assert_eq!(jar_fingerprint(&forward, 8), jar_fingerprint(&reverse, 8));
+    let multi_root = tempfile::tempdir().expect("multi-class directory");
+    let directory_entries = [forward[0], ("pkg/Test.class", bytes.as_slice())];
+    for (name, content) in directory_entries {
+        let path = multi_root.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("class parent")).expect("package directory");
+        std::fs::write(path, content).expect("class fixture");
+    }
+    assert_eq!(
+        jar_fingerprint(&directory_entries, 8),
+        jux_classfile::abi::compute_dir_public_abi(multi_root.path(), &SpecChannel::Stable)
+            .expect("multi-class fingerprint")
+    );
+    assert_ne!(
+        jar_fingerprint(&forward, 8),
+        jar_fingerprint(
+            &[("pkg/Test$Inner.class", &bytes), ("pkg/Test.class", &bytes)],
+            8
+        )
+    );
+    let manifest = b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n";
+    let multi = [
+        ("META-INF/MANIFEST.MF", manifest.as_slice()),
+        ("pkg/Test.class", bytes.as_slice()),
+        ("META-INF/versions/9/pkg/Test.class", bytes.as_slice()),
+        ("META-INF/versions/17/pkg/Test.class", changed.as_slice()),
+    ];
+    assert_eq!(fingerprint, jar_fingerprint(&multi, 8));
+    assert_eq!(fingerprint, jar_fingerprint(&multi, 9));
+    assert_ne!(fingerprint, jar_fingerprint(&multi, 17));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn container_abi_rejects_non_utf8_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().expect("temporary directory");
+    let name = std::ffi::OsStr::from_bytes(b"invalid\xff.class");
+    std::fs::write(root.path().join(name), class(42, 1)).expect("class fixture");
+    assert!(matches!(
+        jux_classfile::abi::compute_dir_public_abi(root.path(), &SpecChannel::Stable),
+        Err(ClassfileError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+    ));
+}
+
+#[test]
 fn constants_private_members_and_signatures_are_semantic() {
     let a = class(42, 1);
     let parsed = decode_class(&a, &SpecChannel::Stable).expect("valid class");
@@ -256,7 +369,11 @@ fn compiled_body_changes_are_ignored_but_public_generic_types_are_not() {
             String::from_utf8_lossy(&output.stderr)
         );
         let bytes = std::fs::read(root.join("Api.class")).expect("compiled bytecode");
-        compute_class_public_abi(&bytes, &SpecChannel::Stable).expect("Java ABI fingerprint")
+        (
+            compute_class_public_abi(&bytes, &SpecChannel::Stable).expect("Java ABI fingerprint"),
+            jux_classfile::abi::compute_dir_public_abi(root, &SpecChannel::Stable)
+                .expect("Java container ABI fingerprint"),
+        )
     };
     let baseline = javac_abi("String", "return null;");
     assert_eq!(
