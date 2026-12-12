@@ -220,7 +220,7 @@ fn exported_slots_keep_physical_identity() {
         .collect();
     // Gradle reports paths relative to its resolved project directory. Resolve only
     // the existing fixture root so even ungenerated slot names remain comparable.
-    let project_root = fs::canonicalize(temp.path()).expect("canonical fixture root");
+    let project_root = dunce::canonicalize(temp.path()).expect("canonical fixture root");
     let expected: Vec<_> = [
         ("a.jar", false),
         ("prebuilt", true),
@@ -287,7 +287,7 @@ fn gradle_sync_keeps_interleaved_project_and_file_dependencies() {
         .filter_map(|line| line.strip_prefix("GATE_PATH="))
         .map(std::path::PathBuf::from)
         .collect();
-    let fixture_root = fs::canonicalize(temp.path()).expect("canonical fixture root");
+    let fixture_root = dunce::canonicalize(temp.path()).expect("canonical fixture root");
     let actual: Vec<_> = root
         .ordered_classpath
         .iter()
