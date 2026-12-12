@@ -100,7 +100,12 @@ impl<'a, 'src> FormatContext<'a, 'src> {
 
         // If an unformatted protected region starts inside a `Block` and covers its closing
         // `}`, emit the block verbatim so `stmt::format_block` cannot emit a duplicate `}`.
-        if node.kind() == SyntaxKind::Block && self.block_close_covered_by_protected(node) {
+        if node.kind() == SyntaxKind::Block
+            && !self.comments.unclosed_start().is_some_and(|start| {
+                node.full_range().start() <= start && start < node.full_range().end()
+            })
+            && self.block_close_covered_by_protected(node)
+        {
             return self.format_verbatim_node(node);
         }
 
@@ -355,6 +360,9 @@ impl<'a, 'src> FormatContext<'a, 'src> {
             if start < full.start() || start >= full.end() || !self.comments.is_unformatted(start) {
                 return false;
             }
+            if self.comments.unclosed_start() == Some(start) && start >= text.start() {
+                return false;
+            }
             start < text.start() || self.has_non_whitespace_in(text.end(), r.range.end())
         })
     }
@@ -382,6 +390,20 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         } else {
             item_text.start()
         };
+
+        if self.comments.unclosed_start() == Some(region.range.start()) {
+            let before = item.first_token().map_or(Doc::Empty, |tok| {
+                self.format_leading_comments_before(&tok, emit_start, true)
+            });
+            let tail = self.emit_unclosed_eof(region.range.start());
+            return ProtectedEmitResult {
+                doc: self.b.concat([before, tail]),
+                next_idx: items.len(),
+                last_covered_idx: Some(items.len() - 1),
+                emitted_end: region.range.end(),
+                trailing_sep_for_same_item: None,
+            };
+        }
 
         // Comment-only protected zone completely before `item`'s first token:
         // emit the protected comments without skipping `item`.
@@ -453,14 +475,7 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         }
 
         let span = Utf8Range::new(emit_start, emit_end);
-        self.comments.mark_range_formatted(span);
-        let raw = self.slice(span);
-        // Strip a single trailing newline if an unclosed region ran to EOF.
-        let trimmed = raw
-            .strip_suffix("\r\n")
-            .or_else(|| raw.strip_suffix('\n'))
-            .unwrap_or(raw);
-        parts.push(self.b.verbatim(trimmed));
+        parts.push(self.emit_copied_protected_span(span));
 
         if let Some(last_tok) = items[end_idx].last_token() {
             let after = self.format_trailing_comments(&last_tok);
@@ -475,6 +490,31 @@ impl<'a, 'src> FormatContext<'a, 'src> {
             last_covered_idx: Some(end_idx),
             emitted_end: emit_end,
             trailing_sep_for_same_item: None,
+        }
+    }
+
+    fn emit_copied_protected_span(&mut self, span: Utf8Range) -> Doc<'a> {
+        let reaches_unclosed_eof = self.comments.unclosed_start().is_some_and(|start| {
+            span.start() <= start
+                && start < span.end()
+                && self
+                    .comments
+                    .protected_regions()
+                    .last()
+                    .is_some_and(|region| {
+                        region.range.start() == start && region.range.end() == span.end()
+                    })
+        });
+        self.comments.mark_range_formatted(span);
+        let raw = self.slice(span);
+        if reaches_unclosed_eof {
+            Doc::VerbatimEof(raw)
+        } else {
+            let trimmed = raw
+                .strip_suffix("\r\n")
+                .or_else(|| raw.strip_suffix('\n'))
+                .unwrap_or(raw);
+            self.b.verbatim(trimmed)
         }
     }
 
@@ -521,6 +561,19 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         self.format_leading_trivia_slice(&filtered, !include_trailing_break)
     }
 
+    fn emit_unclosed_eof(&mut self, start: Utf8Offset) -> Doc<'a> {
+        let end = self
+            .comments
+            .protected_regions()
+            .last()
+            .expect("unclosed region exists")
+            .range
+            .end();
+        let span = Utf8Range::new(start, end);
+        self.comments.mark_range_formatted(span);
+        Doc::VerbatimEof(self.slice(span))
+    }
+
     /// Formats all unformatted leading comments on `tok`.
     pub(super) fn format_leading_comments(&mut self, tok: &SyntaxToken) -> Doc<'a> {
         let trivia = tok.leading_trivia();
@@ -553,7 +606,6 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                         newlines = 0;
                         continue;
                     }
-                    self.comments.mark_formatted(piece.range().start());
                     if !saw_any {
                         if preceded_by_code {
                             if newlines >= 2 {
@@ -567,6 +619,11 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                     } else {
                         parts.push(self.b.hard_line());
                     }
+                    if self.comments.unclosed_start() == Some(piece.range().start()) {
+                        parts.push(self.emit_unclosed_eof(piece.range().start()));
+                        break;
+                    }
+                    self.comments.mark_formatted(piece.range().start());
                     parts.push(self.format_comment_piece(piece));
                     saw_any = true;
                     newlines = 0;
@@ -598,8 +655,6 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                         newlines_since_last = 0;
                         continue;
                     }
-                    self.comments.mark_formatted(piece.range().start());
-
                     if !saw_comment {
                         // Leading trivia follows the previous token's terminating newline
                         // (or starts the file). Do not turn it into trailing trivia.
@@ -612,6 +667,11 @@ impl<'a, 'src> FormatContext<'a, 'src> {
                         parts.push(self.b.space());
                     }
 
+                    if self.comments.unclosed_start() == Some(piece.range().start()) {
+                        parts.push(self.emit_unclosed_eof(piece.range().start()));
+                        return self.b.concat(parts);
+                    }
+                    self.comments.mark_formatted(piece.range().start());
                     parts.push(self.format_comment_piece(piece));
                     saw_comment = true;
                     last_was_line_comment =
@@ -647,6 +707,11 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         for piece in &trivia {
             if !piece.kind().is_comment() || !self.comments.is_unformatted(piece.range().start()) {
                 continue;
+            }
+            if self.comments.unclosed_start() == Some(piece.range().start()) {
+                parts.push(self.b.space());
+                parts.push(self.emit_unclosed_eof(piece.range().start()));
+                break;
             }
             self.comments.mark_formatted(piece.range().start());
             let comment_doc = self.format_comment_piece(piece);

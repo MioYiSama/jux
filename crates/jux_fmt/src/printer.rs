@@ -338,6 +338,24 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                     flush_line_suffixes(&mut stack, &mut line_suffixes);
                 }
             }
+            Doc::VerbatimEof(raw) => {
+                if line_suffixes.is_empty() {
+                    out.push_str(raw);
+                    return out;
+                }
+                trim_duplicate_space_before_suffix(&mut out, &mut col, &line_suffixes);
+                stack.push(cmd);
+                if line_suffixes
+                    .last()
+                    .is_some_and(|s| s.kind == LineSuffixKind::LineComment)
+                {
+                    stack.push(Cmd {
+                        doc: Doc::HardLine,
+                        ..cmd
+                    });
+                }
+                flush_line_suffixes(&mut stack, &mut line_suffixes);
+            }
             Doc::Verbatim(raw) => {
                 if line_suffixes.is_empty() {
                     out.push_str(raw);
@@ -636,7 +654,7 @@ fn classify_next_on_stack(outer_stack: &[Cmd<'_>]) -> NextAfterFlush {
                     PrintMode::Flat => NextAfterFlush::SameLineContent,
                 };
             }
-            Doc::Verbatim(s) => {
+            Doc::Verbatim(s) | Doc::VerbatimEof(s) => {
                 if s.starts_with(['\n', '\r']) {
                     return NextAfterFlush::LineBreak;
                 }
@@ -838,7 +856,7 @@ fn fits(
                     });
                 }
             }
-            Doc::Verbatim(s) => {
+            Doc::Verbatim(s) | Doc::VerbatimEof(s) => {
                 if s.is_empty() {
                     continue;
                 }
@@ -924,7 +942,7 @@ fn fits_sequence(cmds: &[Cmd<'_>], mut remaining: usize) -> bool {
                     });
                 }
             }
-            Doc::Verbatim(s) => {
+            Doc::Verbatim(s) | Doc::VerbatimEof(s) => {
                 if s.contains('\n') || s.contains('\r') {
                     return false;
                 }

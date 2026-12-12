@@ -823,6 +823,156 @@ fn protected_boundary_crossing_preserves_every_fragment_once() {
     assert_protected_boundary_cases(PROTECTED_BOUNDARY_CASES);
 }
 
+const PROTECTED_EOF_CASES: &[(&str, &str, &str, &str)] = &[
+    (
+        "top",
+        "class   Before{int   a=1;}\n",
+        "// @formatter:off\nclass   Raw{int   x=2;}",
+        "class Before {",
+    ),
+    (
+        "class",
+        "class Example {\nint   before=1;\n",
+        "// @formatter:off\nint   raw=2;\n}",
+        "int before = 1;",
+    ),
+    (
+        "method",
+        "class Example {\nvoid method(){\nint   before=1;\n",
+        "// @formatter:off\nint   raw=2;\n}\n}",
+        "int before = 1;",
+    ),
+    (
+        "comment",
+        "class   Before{int   a=1;}\n",
+        "// @formatter:off\n// raw comment",
+        "class Before {",
+    ),
+    (
+        "only_comments",
+        "",
+        "// @formatter:off\r\n// raw comment",
+        "",
+    ),
+    (
+        "first_member",
+        "class Example {\n",
+        "// @formatter:off\nint   raw=2;\n}",
+        "class Example {",
+    ),
+    (
+        "first_statement",
+        "class Example {void method(){\n",
+        "// @formatter:off\nint   raw=2;\n}}",
+        "void method() {",
+    ),
+    (
+        "nested_if",
+        "class Example {void method(){if(true){int   before=1;\n",
+        "// @formatter:off\nint   raw=2;\n}}}",
+        "int before = 1;",
+    ),
+    (
+        "closing_brace",
+        "class Example {void method(){int   before=1;\n// preceding comment\n",
+        "// @formatter:off\n}}",
+        "// preceding comment",
+    ),
+    (
+        "inline",
+        "class Example {int   before=1; ",
+        "// @formatter:off\nint   raw=2;\n}",
+        "int before = 1;",
+    ),
+];
+
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "show the EOF byte matrix for policy verification"
+)]
+fn protected_eof_contract() {
+    let endings = [
+        ("none", ""),
+        ("lf", "\n"),
+        ("crlf", "\r\n"),
+        ("cr", "\r"),
+        ("two_lf", "\n\n"),
+        ("space_tab", " \t"),
+    ];
+    let modes = [
+        ("lf", LineEnding::Lf),
+        ("crlf", LineEnding::Crlf),
+        ("auto", LineEnding::Auto),
+    ];
+    for &(case, prefix, protected, formatted_prefix) in PROTECTED_EOF_CASES {
+        for (ending, tail) in endings {
+            let src = format!("{prefix}{protected}{tail}");
+            let input = &src[src.find("// @formatter:off").expect("fixture has marker")..];
+            for (mode, line_ending) in modes {
+                let mut opts = FormatOptions::from_preset(StylePreset::Google);
+                opts.line_ending = line_ending;
+                let first = format_source_checked(&src, &opts)
+                    .expect("comments preserved")
+                    .output;
+                let second = format_source_checked(&first, &opts)
+                    .expect("comments preserved again")
+                    .output;
+                let output = first.find("// @formatter:off").map(|i| &first[i..]);
+                println!(
+                    "case={case} ending={ending} mode={mode} input={input:?} output={output:?}"
+                );
+                assert_eq!(output, Some(input), "{case} {ending} {mode}");
+                assert_eq!(first, second, "idempotency: {case} {ending} {mode}");
+                assert_eq!(
+                    first.matches("@formatter:off").count(),
+                    1,
+                    "{case} {ending} {mode}"
+                );
+                assert!(
+                    first.contains(formatted_prefix),
+                    "prefix: {case} {ending} {mode}"
+                );
+            }
+        }
+    }
+    for line_ending in [LineEnding::Lf, LineEnding::Crlf, LineEnding::Auto] {
+        let mut opts = FormatOptions::from_preset(StylePreset::Google);
+        opts.line_ending = line_ending;
+        let src = "class Example {\nint   before=1;\n// @formatter:off\nint   raw=2;\n// @formatter:on\nint   after=3;\n}";
+        let output = format_and_verify_idempotent(src, &opts);
+        assert!(output.contains("int after = 3;"));
+        assert_eq!(output.matches("@formatter:off").count(), 1);
+        assert!(output.ends_with(opts.line_ending.resolve(src)));
+    }
+}
+
+#[test]
+fn protected_eof_absorbed_after_closed_cross_boundary_region() {
+    let src = concat!(
+        "class A {\nint   before=0;\nvoid f(){\n",
+        "// @formatter:off\nint  a=1;\n}\nvoid g(){\n",
+        "// @formatter:on\nint  b=2;\n",
+        "// @formatter:off\nint  c=3;\n}\n} \t",
+    );
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let first = format_source_checked(src, &opts)
+        .expect("comments preserved")
+        .output;
+    let second = format_source_checked(&first, &opts)
+        .expect("comments preserved again")
+        .output;
+    let input_tail = &src[src.rfind("// @formatter:off").expect("last marker")..];
+    let output_tail = &first[first
+        .rfind("// @formatter:off")
+        .expect("last marker preserved")..];
+    assert_eq!(output_tail, input_tail);
+    assert_eq!(first, second);
+    assert_eq!(first.matches("@formatter:off").count(), 2);
+    assert_eq!(first.matches("@formatter:on").count(), 1);
+    assert!(first.contains("int before = 0;"));
+}
+
 const PROTECTED_BOUNDARY_EDGE_CASES: &[ProtectedBoundaryCase] = &[
     ProtectedBoundaryCase {
         name: "comment_only_protected_before_field",

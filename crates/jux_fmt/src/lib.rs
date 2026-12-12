@@ -114,6 +114,8 @@ impl FormatSession {
 /// Formats a Java source string using `options` (convenience one-shot wrapper around [`FormatSession`]).
 ///
 /// For batch formatting across multiple files, prefer reusing a per-thread [`FormatSession`].
+/// An unclosed `@formatter:off` region preserves every byte from its marker through EOF,
+/// including trailing whitespace and line endings.
 pub fn format_source(src: &str, options: &FormatOptions) -> FormattedSource {
     let mut session = FormatSession::new();
     session.format(src, options)

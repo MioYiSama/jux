@@ -37,7 +37,8 @@ pub struct TrackedComment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtectedRegion {
     /// Exact byte range from start of the `@formatter:off` comment to end of the
-    /// matching `@formatter:on` comment (or EOF if unclosed).
+    /// matching `@formatter:on` comment, or EOF if unclosed. An unclosed
+    /// region includes all trailing whitespace and line endings verbatim.
     pub range: Utf8Range,
 }
 
@@ -47,6 +48,7 @@ pub struct CommentsTracker {
     comments: Vec<TrackedComment>,
     by_start: FxHashMap<Utf8Offset, usize>,
     protected_regions: Vec<ProtectedRegion>,
+    unclosed_start: Option<Utf8Offset>,
 }
 
 impl CommentsTracker {
@@ -88,7 +90,13 @@ impl CommentsTracker {
             comments,
             by_start,
             protected_regions,
+            unclosed_start: active_off_start,
         }
+    }
+
+    /// Returns the opening offset of the region extending unclosed to EOF, if any.
+    pub(crate) fn unclosed_start(&self) -> Option<Utf8Offset> {
+        self.unclosed_start
     }
 
     /// Returns total number of comments tracked in this file.

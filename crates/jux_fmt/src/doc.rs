@@ -69,6 +69,8 @@ pub enum Doc<'a> {
     /// Raw verbatim source text emitted without re-indentation (for `ERROR` subtrees
     /// and `// @formatter:off` protection zones).
     Verbatim(&'a str),
+    /// Unclosed protected source through EOF; rendering terminates after this slice.
+    VerbatimEof(&'a str),
     /// Java Text Block literal (`"""..."""`) re-indented at print time to match the
     /// current indentation while strictly preserving its JLS §3.10.6 runtime string value.
     TextBlock(&'a str),
@@ -96,7 +98,8 @@ impl Doc<'_> {
                     should_expand: true,
                     ..
                 }
-                | Self::TextBlock(_) => return true,
+                | Self::TextBlock(_)
+                | Self::VerbatimEof(_) => return true,
                 Self::Group { content, .. }
                 | Self::Indent(content)
                 | Self::ContinuationIndent(content)
