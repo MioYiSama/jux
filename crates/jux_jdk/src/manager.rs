@@ -283,24 +283,33 @@ impl JdkManager {
     pub fn pin(&self, project: &Path, spec: &str) -> Result<()> {
         let _: ToolchainRequest = spec.parse()?;
         let path = project.join("jux.toml");
-        let mut value: toml::Value = match fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Value::Table(Table::new()),
+        let original = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let root = value
+        let mut document = original
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| JdkError::Invalid(e.to_string()))?;
+        let toolchain = document
             .as_table_mut()
-            .ok_or_else(|| JdkError::Invalid("project config is not a table".into()))?;
-        let toolchain = root
             .entry("toolchain")
-            .or_insert_with(|| toml::Value::Table(Table::new()))
-            .as_table_mut()
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+            .as_table_like_mut()
             .ok_or_else(|| JdkError::Invalid("toolchain is not a table".into()))?;
         // The new spec determines both vendor and channel independently of the old pin.
         toolchain.remove("vendor");
         toolchain.remove("preview");
-        toolchain.insert("jdk".into(), toml::Value::String(spec.into()));
-        index::atomic_write(&path, toml::to_string_pretty(&value)?.as_bytes())
+        let mut value = toml_edit::Value::from(spec);
+        if let Some(old) = toolchain.get("jdk").and_then(toml_edit::Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
+        }
+        toolchain.insert("jdk", toml_edit::Item::Value(value));
+        let updated = document.to_string();
+        if updated == original && path.exists() {
+            return Ok(());
+        }
+        index::atomic_write(&path, updated.as_bytes())
     }
 
     /// Resolves a toolchain locally, without network or async runtime initialization.

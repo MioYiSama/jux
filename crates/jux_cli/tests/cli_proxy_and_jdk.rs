@@ -137,6 +137,50 @@ fn proxy_probe_child() {
 }
 
 #[test]
+fn pin_preserves_unrelated_toml() {
+    let fixture = Fixture::new();
+    let path = fixture.project.join("jux.toml");
+    let jdk = fixture.adopt("21.0.5");
+    let proxy = fixture.setup();
+    let original = "# user note\n[fmt]\nstyle = 'kept'\n\n[toolchain]\njdk = '11' # chosen\nvendor = 'temurin'\npreview = true\nother = \"untouched\"\n\n[workspace.toolchain]\njdk = '17'\n";
+    let expected = "# user note\n[fmt]\nstyle = 'kept'\n\n[toolchain]\njdk = \"21\" # chosen\nother = \"untouched\"\n\n[workspace.toolchain]\njdk = '17'\n";
+    fs::write(&path, original).expect("write config");
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    assert_eq!(fs::read_to_string(&path).expect("read config"), expected);
+    fixture.check_proxy(&proxy, &jdk, None, None);
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    assert_eq!(
+        fs::read_to_string(&path).expect("read repeated pin"),
+        expected
+    );
+
+    fs::remove_file(&path).expect("remove config");
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    fixture.check_proxy(&proxy, &jdk, None, None);
+
+    fs::write(
+        &path,
+        "# inline\ntoolchain = { jdk = '11', other = 'kept' } # end\n",
+    )
+    .expect("write inline config");
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    assert_eq!(
+        fs::read_to_string(&path).expect("read inline config"),
+        "# inline\ntoolchain = { jdk = \"21\", other = 'kept' } # end\n"
+    );
+    fixture.check_proxy(&proxy, &jdk, None, None);
+
+    for invalid in ["[toolchain\njdk = '11'\n", "toolchain = 42\n"] {
+        fs::write(&path, invalid).expect("write invalid config");
+        assert!(!fixture.jdk(&["pin", "21"]).status.success());
+        assert_eq!(
+            fs::read_to_string(&path).expect("read invalid config"),
+            invalid
+        );
+    }
+}
+
+#[test]
 fn priority_argument_forwarding_and_ea_isolation() {
     let fixture = Fixture::new();
     let eight = fixture.adopt("8.0.392");
