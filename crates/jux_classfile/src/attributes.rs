@@ -19,6 +19,8 @@ pub enum ConstantValue<'a> {
     DoubleBits(u64),
     /// String constant.
     String(Cow<'a, str>),
+    /// String containing unpaired UTF-16 surrogate units.
+    StringUtf16(Vec<u16>),
 }
 /// An annotation element value.
 #[derive(Debug, Clone, PartialEq, Eq)]

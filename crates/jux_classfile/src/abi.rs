@@ -56,6 +56,12 @@ fn constant(h: &mut DigestHasher, value: &ConstantValue<'_>) {
         ConstantValue::String(value) => {
             h.update_u8(8).update_str(value);
         }
+        ConstantValue::StringUtf16(value) => {
+            h.update_u8(9).update_u64(value.len() as u64);
+            for &unit in value {
+                h.update_u16(unit);
+            }
+        }
     }
 }
 fn element(h: &mut DigestHasher, v: &ElementValue<'_>) {

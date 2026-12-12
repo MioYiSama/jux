@@ -336,6 +336,38 @@ fn explain_reports_mr_layers_shadowing_and_exit_codes() {
     assert!(String::from_utf8_lossy(&error.stderr).contains("invalid class or member query"));
 }
 
+#[test]
+fn explain_preserves_java_string_units_in_json() {
+    let work = tempfile::tempdir().expect("temporary workspace");
+    let root = work.path();
+    let source = root.join("Strings.java");
+    fs::write(&source, r#"public class Strings { public static final String HIGH = "\uD800"; public static final String LOW = "\uDC00"; public static final String REPLACEMENT = "\uFFFD"; public static final String PAIR = "\uD83D\uDE00"; public static final String TEXT = "hello"; }"#).expect("Java fixture");
+    let _ = output(
+        Command::new(java_tool("javac"))
+            .args(["--release", "8", "-d"])
+            .arg(root)
+            .arg(source),
+        0,
+    );
+    for (field, expected) in [
+        ("HIGH", json!({"kind":"string_utf16", "value":[55296]})),
+        ("LOW", json!({"kind":"string_utf16", "value":[56320]})),
+        ("REPLACEMENT", json!({"kind":"string", "value":"�"})),
+        ("PAIR", json!({"kind":"string", "value":"😀"})),
+        ("TEXT", json!({"kind":"string", "value":"hello"})),
+    ] {
+        let response = json_output(
+            Command::new(JUX)
+                .current_dir(root)
+                .args(["explain", &format!("Strings#{field}"), "--classpath"])
+                .arg(root)
+                .args(["--release", "8", "--format", "json"]),
+            0,
+        );
+        assert_eq!(response["winner"]["members"][0]["constant_value"], expected);
+    }
+}
+
 fn java_tool(name: &str) -> PathBuf {
     let name = format!("{name}{}", env::consts::EXE_SUFFIX);
     env::var_os("JAVA_HOME").map_or_else(

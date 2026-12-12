@@ -249,6 +249,8 @@ pub enum ConstantValue {
     DoubleBits(u64),
     /// `CONSTANT_String`.
     String(String),
+    /// String containing unpaired UTF-16 surrogate units.
+    StringUtf16(Vec<u16>),
 }
 
 /// Why the requested class or member could not be selected.
@@ -821,6 +823,7 @@ fn candidate(class: BytecodeClassDef<'_>, origin: Origin, member: Option<&str>) 
                         ClassConstant::FloatBits(value) => ConstantValue::FloatBits(value),
                         ClassConstant::DoubleBits(value) => ConstantValue::DoubleBits(value),
                         ClassConstant::String(value) => ConstantValue::String(value.into_owned()),
+                        ClassConstant::StringUtf16(value) => ConstantValue::StringUtf16(value),
                     }),
             })
             .collect()

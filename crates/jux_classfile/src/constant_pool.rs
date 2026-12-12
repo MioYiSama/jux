@@ -109,6 +109,21 @@ impl<'a> LazyConstantPool<'a> {
         let Entry::Utf8(b) = self.entry(i)? else {
             return Err(ClassfileError::Malformed("expected UTF-8 constant"));
         };
+        match decode_mutf8(b)? {
+            crate::attributes::ConstantValue::String(value) => Ok(value),
+            crate::attributes::ConstantValue::StringUtf16(_) => Err(ClassfileError::Malformed(
+                "invalid modified UTF-8 surrogate",
+            )),
+            _ => unreachable!("modified UTF-8 decoder only produces strings"),
+        }
+    }
+    fn string_constant(
+        &self,
+        i: u16,
+    ) -> Result<crate::attributes::ConstantValue<'a>, ClassfileError> {
+        let Entry::Utf8(b) = self.entry(i)? else {
+            return Err(ClassfileError::Malformed("expected UTF-8 constant"));
+        };
         decode_mutf8(b)
     }
     pub(crate) fn named(&self, i: u16, tag: u8) -> Result<Cow<'a, str>, ClassfileError> {
@@ -136,7 +151,7 @@ impl<'a> LazyConstantPool<'a> {
             Entry::Float(n) => ConstantValue::FloatBits(*n),
             Entry::Long(n) => ConstantValue::Long(i64::from_be_bytes(n.to_be_bytes())),
             Entry::Double(n) => ConstantValue::DoubleBits(*n),
-            Entry::Ref(8, n) => ConstantValue::String(self.utf8(*n)?),
+            Entry::Ref(8, n) => self.string_constant(*n)?,
             _ => return Err(ClassfileError::Malformed("invalid constant value")),
         })
     }
@@ -145,16 +160,17 @@ impl<'a> LazyConstantPool<'a> {
         i: u16,
     ) -> Result<crate::attributes::ConstantValue<'a>, ClassfileError> {
         if matches!(self.entry(i)?, Entry::Utf8(_)) {
-            return Ok(crate::attributes::ConstantValue::String(self.utf8(i)?));
+            return self.string_constant(i);
         }
         self.constant(i)
     }
 }
-fn decode_mutf8(raw: &[u8]) -> Result<Cow<'_, str>, ClassfileError> {
+fn decode_mutf8(raw: &[u8]) -> Result<crate::attributes::ConstantValue<'_>, ClassfileError> {
+    use crate::attributes::ConstantValue;
     if !raw.iter().any(|&byte| byte == 0 || byte >= 0xf0)
         && let Ok(s) = std::str::from_utf8(raw)
     {
-        return Ok(Cow::Borrowed(s));
+        return Ok(ConstantValue::String(Cow::Borrowed(s)));
     }
     let mut units = Vec::with_capacity(raw.len());
     let mut offset = 0;
@@ -188,7 +204,8 @@ fn decode_mutf8(raw: &[u8]) -> Result<Cow<'_, str>, ClassfileError> {
         units.push(unit);
         offset += width;
     }
-    String::from_utf16(&units)
-        .map(Cow::Owned)
-        .map_err(|_| ClassfileError::Malformed("invalid modified UTF-8 surrogate"))
+    Ok(match String::from_utf16(&units) {
+        Ok(value) => ConstantValue::String(Cow::Owned(value)),
+        Err(_) => ConstantValue::StringUtf16(units),
+    })
 }

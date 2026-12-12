@@ -66,6 +66,146 @@ fn class(constant: u32, private: u32) -> Vec<u8> {
     u16be(&mut b, 12);
     b
 }
+fn string_class(value: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    u32be(&mut b, 0xcafe_babe);
+    u16be(&mut b, 0);
+    u16be(&mut b, 65);
+    u16be(&mut b, 13);
+    utf(&mut b, b"Test");
+    b.push(7);
+    u16be(&mut b, 1);
+    utf(&mut b, b"java/lang/Object");
+    b.push(7);
+    u16be(&mut b, 3);
+    utf(&mut b, b"value");
+    utf(&mut b, b"Ljava/lang/String;");
+    utf(&mut b, b"ConstantValue");
+    utf(&mut b, value);
+    b.push(8);
+    u16be(&mut b, 8);
+    utf(&mut b, b"RuntimeVisibleAnnotations");
+    utf(&mut b, b"LAnn;");
+    utf(&mut b, b"value");
+    u16be(&mut b, 0x21);
+    u16be(&mut b, 2);
+    u16be(&mut b, 4);
+    u16be(&mut b, 0);
+    u16be(&mut b, 1);
+    u16be(&mut b, 0x19);
+    u16be(&mut b, 5);
+    u16be(&mut b, 6);
+    u16be(&mut b, 1);
+    u16be(&mut b, 7);
+    u32be(&mut b, 2);
+    u16be(&mut b, 9);
+    u16be(&mut b, 0);
+    u16be(&mut b, 1);
+    u16be(&mut b, 10);
+    u32be(&mut b, 11);
+    u16be(&mut b, 1);
+    u16be(&mut b, 11);
+    u16be(&mut b, 1);
+    u16be(&mut b, 12);
+    b.push(b's');
+    u16be(&mut b, 8);
+    b
+}
+
+#[test]
+fn string_constants_keep_unpaired_units() {
+    use jux_classfile::attributes::ElementValue;
+    use std::borrow::Cow;
+    let cases: &[(&[u8], ConstantValue<'_>)] = &[
+        (b"ascii", ConstantValue::String(Cow::Borrowed("ascii"))),
+        (&[0xc0, 0x80], ConstantValue::String(Cow::Borrowed("\0"))),
+        (
+            &[0xef, 0xbf, 0xbd],
+            ConstantValue::String(Cow::Borrowed("\u{fffd}")),
+        ),
+        (
+            &[0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80],
+            ConstantValue::String(Cow::Borrowed("\u{1f600}")),
+        ),
+        (
+            &[0xed, 0xa0, 0x80],
+            ConstantValue::StringUtf16(vec![0xd800]),
+        ),
+        (
+            &[0xed, 0xb0, 0x80],
+            ConstantValue::StringUtf16(vec![0xdc00]),
+        ),
+        (
+            &[b'a', 0xed, 0xa0, 0x80, b'z'],
+            ConstantValue::StringUtf16(vec![97, 0xd800, 122]),
+        ),
+    ];
+    let mut fingerprints = Vec::new();
+    for (raw, expected) in cases {
+        let bytes = string_class(raw);
+        let parsed = decode_class(&bytes, &SpecChannel::Stable).expect("valid string constant");
+        let actual = parsed.fields[0]
+            .attributes
+            .constant_value
+            .as_ref()
+            .expect("field constant");
+        assert_eq!(actual, expected);
+        if *raw == b"ascii" {
+            assert!(matches!(actual, ConstantValue::String(Cow::Borrowed(_))));
+        }
+        let element = &parsed.attributes.visible_annotations[0].elements[0].1;
+        assert_eq!(element, &ElementValue::Constant(b's', expected.clone()));
+        let digest = compute_class_public_abi(&bytes, &SpecChannel::Stable).expect("fingerprint");
+        assert!(!fingerprints.contains(&digest));
+        fingerprints.push(digest);
+    }
+    assert_eq!(
+        fingerprints[0],
+        compute_class_public_abi(&string_class(b"ascii"), &SpecChannel::Stable)
+            .expect("fingerprint")
+    );
+    for invalid in [
+        &[0xed, 0xa0][..],
+        &[0xed, 0x20, 0x80],
+        &[0xc1, 0x81],
+        &[0xf0, 0x9f, 0x98, 0x80],
+    ] {
+        assert!(
+            decode_class(&string_class(invalid), &SpecChannel::Stable).is_err(),
+            "accepted {invalid:x?}"
+        );
+    }
+    let temp = tempfile::tempdir().expect("temporary Java fixture");
+    let source = temp.path().join("Example.java");
+    std::fs::write(&source, r#"import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @interface A { String value(); } @A("\uD800") public class Example { public static final String VALUE = "\uD800"; }"#).expect("write Java fixture");
+    let javac = std::env::var_os("JAVA_HOME").map_or_else(
+        || std::path::PathBuf::from("javac"),
+        |home| std::path::Path::new(&home).join("bin").join("javac"),
+    );
+    let output = std::process::Command::new(javac)
+        .args(["--release", "8", "-d"])
+        .arg(temp.path())
+        .arg(source)
+        .output()
+        .expect("run javac");
+    assert!(
+        output.status.success(),
+        "javac: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(temp.path().join("Example.class")).expect("compiled class");
+    let parsed = decode_class(&bytes, &SpecChannel::Stable).expect("compiled class decodes");
+    let expected = ConstantValue::StringUtf16(vec![0xd800]);
+    assert_eq!(
+        parsed.fields[0].attributes.constant_value,
+        Some(expected.clone())
+    );
+    assert_eq!(
+        parsed.attributes.visible_annotations[0].elements[0].1,
+        ElementValue::Constant(b's', expected)
+    );
+}
+
 #[test]
 fn constants_private_members_and_signatures_are_semantic() {
     let a = class(42, 1);
