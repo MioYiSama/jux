@@ -3,7 +3,7 @@
 use std::fmt;
 
 use jux_base::{FileId, LineIndex, Utf8Offset, Utf8Range};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 use crate::diagnostic::{Diagnostic, FileSpan, Severity};
 
@@ -529,36 +529,11 @@ fn decimal_digits(mut n: u32) -> usize {
     digits
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SnippetChar {
-    Normal { width: usize },
-    Tab { spaces: usize },
-    Control(char),
-}
-
-impl SnippetChar {
-    #[inline]
-    fn classify(ch: char, col: usize, tab_width: usize) -> Self {
-        if ch == '\t' {
-            Self::Tab {
-                spaces: tab_width - (col % tab_width),
-            }
-        } else if ch.is_control() {
-            Self::Control(ch)
-        } else {
-            Self::Normal {
-                width: ch.width().unwrap_or(0),
-            }
-        }
-    }
-
-    #[inline]
-    const fn width(self) -> usize {
-        match self {
-            Self::Normal { width } => width,
-            Self::Tab { spaces } => spaces,
-            Self::Control(_) => CONTROL_ESCAPE_WIDTH,
-        }
+fn control_width(ch: char, col: usize, tab_width: usize) -> usize {
+    if ch == '\t' {
+        tab_width - (col % tab_width)
+    } else {
+        CONTROL_ESCAPE_WIDTH
     }
 }
 
@@ -624,28 +599,20 @@ fn write_snippet_line(out: &mut impl fmt::Write, line: &str, tab_width: u32) -> 
     let effective_tab = tab_width.max(1) as usize;
     let mut col: usize = 0;
     let mut run_start = 0;
-    for (byte_idx, ch) in line.char_indices() {
-        let mapped = SnippetChar::classify(ch, col, effective_tab);
-        match mapped {
-            SnippetChar::Normal { .. } => {}
-            SnippetChar::Tab { spaces } => {
-                if run_start < byte_idx {
-                    out.write_str(&line[run_start..byte_idx])?;
-                }
-                for _ in 0..spaces {
-                    out.write_char(' ')?;
-                }
-                run_start = byte_idx + ch.len_utf8();
+    for (byte_idx, ch) in line.char_indices().filter(|(_, ch)| ch.is_control()) {
+        let run = &line[run_start..byte_idx];
+        out.write_str(run)?;
+        col += run.width();
+        let width = control_width(ch, col, effective_tab);
+        if ch == '\t' {
+            for _ in 0..width {
+                out.write_char(' ')?;
             }
-            SnippetChar::Control(ctrl) => {
-                if run_start < byte_idx {
-                    out.write_str(&line[run_start..byte_idx])?;
-                }
-                write_control_escape(out, ctrl)?;
-                run_start = byte_idx + ch.len_utf8();
-            }
+        } else {
+            write_control_escape(out, ch)?;
         }
-        col += mapped.width();
+        col += width;
+        run_start = byte_idx + ch.len_utf8();
     }
     if run_start < line.len() {
         out.write_str(&line[run_start..])?;
@@ -657,10 +624,13 @@ fn display_width_prefix(line: &str, byte_offset: usize, tab_width: u32) -> usize
     let prefix = line.get(..byte_offset).unwrap_or(line);
     let effective_tab = tab_width.max(1) as usize;
     let mut col: usize = 0;
-    for ch in prefix.chars() {
-        col += SnippetChar::classify(ch, col, effective_tab).width();
+    let mut run_start = 0;
+    for (byte_idx, ch) in prefix.char_indices().filter(|(_, ch)| ch.is_control()) {
+        col += prefix[run_start..byte_idx].width();
+        col += control_width(ch, col, effective_tab);
+        run_start = byte_idx + ch.len_utf8();
     }
-    col
+    col + prefix[run_start..].width()
 }
 
 #[derive(Debug, Clone, Copy)]

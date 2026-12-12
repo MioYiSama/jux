@@ -164,6 +164,37 @@ fn line_index_handles_empty_and_display_columns() {
 }
 
 #[test]
+fn display_columns_measure_sequences_and_control_boundaries() {
+    for (prefix, tab_width, columns) in [
+        ("👩‍💻\t", 4, 4),
+        ("👩‍💻\t", 8, 8),
+        ("👩‍💻\t", 0, 3),
+        ("1️⃣", 4, 2),
+        ("✈️", 4, 2),
+        ("e\u{301}", 4, 1),
+        ("中", 4, 2),
+        ("abc", 4, 3),
+        ("", 4, 0),
+        ("👩‍💻\u{1}\t", 4, 4),
+    ] {
+        let text = format!("first\n\n{prefix}badToken");
+        let index = LineIndex::new(&text);
+        let start = text.find("badToken").expect("token exists");
+        let offset = Utf8Offset::try_from_usize(start).expect("fits");
+        assert_eq!(
+            index.display_col_with_tab_width(&text, offset, tab_width),
+            Some(DisplayCol::new(columns)),
+            "{prefix:?}"
+        );
+    }
+    let text = "👩‍💻";
+    assert_eq!(
+        LineIndex::new(text).display_col(text, Utf8Offset::new(1)),
+        None
+    );
+}
+
+#[test]
 fn ranges_validate_invariants_and_operations() {
     assert_eq!(
         Utf8Range::try_new(Utf8Offset::new(10), Utf8Offset::new(5)),

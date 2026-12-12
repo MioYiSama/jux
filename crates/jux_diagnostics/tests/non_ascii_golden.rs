@@ -117,6 +117,87 @@ fn non_ascii_golden_chinese_and_four_byte_emoji_alignment_and_codefix() {
 }
 
 #[test]
+fn joined_emoji_caret_and_tabs_agree() {
+    use unicode_width::UnicodeWidthStr;
+
+    assert_eq!("👩‍💻".width(), 2);
+    for (prefix, rendered_prefix, tab_width, columns) in [
+        ("👩‍💻\t", "👩‍💻  ", 4, 4),
+        ("👩‍💻\t", "👩‍💻      ", 8, 8),
+        ("👩‍💻\t", "👩‍💻 ", 0, 3),
+        ("1️⃣", "1️⃣", 4, 2),
+        ("✈️", "✈️", 4, 2),
+        ("e\u{301}", "e\u{301}", 4, 1),
+        ("中", "中", 4, 2),
+        ("abc", "abc", 4, 3),
+        ("", "", 4, 0),
+        ("👩‍💻\u{1}\t", "👩‍💻\\x01  ", 4, 8),
+    ] {
+        let source = format!("first\n\n{prefix}badToken");
+        let index = LineIndex::new(&source);
+        let file = FileId::new(0);
+        let start = source.find("badToken").expect("token exists");
+        let range = Utf8Range::new(
+            Utf8Offset::try_from_usize(start).expect("fits"),
+            Utf8Offset::try_from_usize(start + 8).expect("fits"),
+        );
+        let diag =
+            Diagnostic::error("test", "test", FileSpan::new(file, range)).with_fix(CodeFix::safe(
+                "replace",
+                vec![FileTextEdit::replace(file, range, "goodToken")],
+            ));
+        let sources = SingleFileSource::new(file, "test.java", &source, &index);
+        let rendered = render_diagnostic(
+            &diag,
+            &sources,
+            RenderOptions::plain().with_tab_width(tab_width),
+        );
+        assert!(
+            rendered.contains(&format!("3 | {rendered_prefix}badToken\n")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("  | {}^^^^^^^^\n", " ".repeat(columns))),
+            "{rendered}"
+        );
+        let edits: Vec<_> = diag.fixes[0]
+            .edits
+            .iter()
+            .map(|edit| edit.edit.clone())
+            .collect();
+        assert_eq!(
+            apply_text_edits(&source, &edits).expect("fix applies"),
+            format!("first\n\n{prefix}goodToken")
+        );
+        assert_eq!(
+            index.utf8_to_lsp(range.start()),
+            Some(LspPosition::new(
+                2,
+                u32::try_from(prefix.encode_utf16().count()).expect("prefix length fits"),
+            ))
+        );
+    }
+
+    let source = "👩‍💻\tbadToken\n👩‍💻\tend";
+    let index = LineIndex::new(source);
+    let file = FileId::new(0);
+    let start = source.find("badToken").expect("token exists");
+    let end = source.find("end").expect("end exists");
+    let range = Utf8Range::new(
+        Utf8Offset::try_from_usize(start).expect("fits"),
+        Utf8Offset::try_from_usize(end).expect("fits"),
+    );
+    let diag = Diagnostic::error("test", "test", FileSpan::new(file, range));
+    let sources = SingleFileSource::new(file, "test.java", source, &index);
+    let rendered = render_diagnostic(&diag, &sources, RenderOptions::plain());
+    assert!(
+        rendered.contains("1 | 👩‍💻  badToken\n  |     ^^^^^^^^\n"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("2 | 👩‍💻  end\n  | ^^^^\n"), "{rendered}");
+}
+
+#[test]
 fn tty_renderer_expands_tabs_consistently_with_non_ascii_prefix() {
     let source = "\t// 注释🚀\n\tfoo();";
     let line_index = LineIndex::new(source);

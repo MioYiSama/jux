@@ -2,7 +2,7 @@
 //! coordinate conversion.
 
 use thiserror::Error;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 use crate::text::{
     DisplayCol, LineCol, LspPosition, Utf8Offset, Utf8Range, Utf16Offset, Utf16Range,
@@ -310,15 +310,17 @@ impl LineIndex {
         let prefix = text.get(entry.utf8_start.as_usize()..offset.as_usize())?;
         let mut col: u32 = 0;
         let effective_tab = tab_width.max(1);
-        for ch in prefix.chars() {
+        let mut run_start = 0;
+        for (byte_idx, ch) in prefix.char_indices().filter(|(_, ch)| ch.is_control()) {
+            let width = u32::try_from(prefix[run_start..byte_idx].width()).unwrap_or(u32::MAX);
+            col = col.saturating_add(width);
             if ch == '\t' {
-                let advance = effective_tab - (col % effective_tab);
-                col = col.saturating_add(advance);
-            } else {
-                let width = u32::try_from(ch.width().unwrap_or(0)).unwrap_or(0);
-                col = col.saturating_add(width);
+                col = col.saturating_add(effective_tab - (col % effective_tab));
             }
+            run_start = byte_idx + ch.len_utf8();
         }
+        let width = u32::try_from(prefix[run_start..].width()).unwrap_or(u32::MAX);
+        col = col.saturating_add(width);
         Some(DisplayCol::new(col))
     }
 

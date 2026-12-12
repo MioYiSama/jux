@@ -89,6 +89,39 @@ fn non_ascii_positions_and_fixes_agree() {
 }
 
 #[test]
+fn joined_emoji_preserves_structured_coordinates_and_fix_bytes() {
+    let text = "👩‍💻\tbadToken";
+    let index = LineIndex::new(text);
+    let id = FileId::new(0);
+    let start = text.find("badToken").expect("token exists");
+    let range = Utf8Range::new(
+        Utf8Offset::try_from_usize(start).expect("fits"),
+        Utf8Offset::try_from_usize(start + 8).expect("fits"),
+    );
+    let diagnostic =
+        Diagnostic::error("test/bad", "bad", FileSpan::new(id, range)).with_fix(CodeFix::safe(
+            "replace",
+            vec![FileTextEdit::replace(id, range, "goodToken")],
+        ));
+    let sources = SingleFileSource::new(id, "test.java", text, &index);
+    let json: Value =
+        serde_json::from_str(&render_diagnostics_json(&[diagnostic], &sources, "1", 1))
+            .expect("valid JSON");
+    let span = &json["diagnostics"][0]["primary_span"];
+    assert_eq!(span["utf8_range"]["start"], 12);
+    assert_eq!(span["utf8_range"]["end"], 20);
+    assert_eq!(span["start"]["utf16_column"], 7);
+    assert_eq!(
+        json["diagnostics"][0]["fixes"][0]["edits"][0]["span"],
+        *span
+    );
+    assert_eq!(
+        index.utf8_to_lsp(range.start()),
+        Some(jux_base::LspPosition::new(0, 6))
+    );
+}
+
+#[test]
 fn related_locations_and_unavailable_fixes_are_not_misrepresented() {
     let text = "🚀x";
     let index = LineIndex::new(text);
