@@ -1,8 +1,8 @@
 //! Installation uses a single cross-process download and verifies archive digests.
 
 use std::{
-    io::{Read, Write},
-    net::TcpListener,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -42,6 +42,35 @@ fn install_worker() {
     }
 }
 
+fn read_request_headers(stream: &mut TcpStream) {
+    stream
+        .set_nonblocking(false)
+        .expect("blocking request socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("request deadline");
+    // A single TCP read need not consume all request headers.
+    let mut request = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(request.read_line(&mut line).expect("read header"), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+}
+
+fn assert_worker_succeeded(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "install worker failed ({}):\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn concurrent_processes_publish_one_verified_install() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -77,8 +106,7 @@ fn concurrent_processes_publish_one_verified_install() {
         while !stopped.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let mut buf = [0; 4096];
-                    let _ = stream.read(&mut buf);
+                    read_request_headers(&mut stream);
                     request_count.fetch_add(1, Ordering::Relaxed);
                     write!(
                         stream,
@@ -105,7 +133,7 @@ fn concurrent_processes_publish_one_verified_install() {
         .expect("file URL")
         .to_string();
     let exe = std::env::current_exe().expect("test executable");
-    let mut children: Vec<_> = (0..6)
+    let children: Vec<_> = (0..6)
         .map(|_| {
             Command::new(&exe)
                 .args(["--exact", "install_worker"])
@@ -113,16 +141,21 @@ fn concurrent_processes_publish_one_verified_install() {
                 .env("JUX_HOME", temp.path().join("home"))
                 .env("JUX_JDK_INDEX_URL", &index_url)
                 .env("JUX_JDK_MIRROR", "upstream")
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()
                 .expect("spawn")
         })
         .collect();
-    for child in &mut children {
-        assert!(child.wait().expect("wait").success(), "worker failed");
-    }
+    let outputs: Vec<_> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().expect("wait for install worker"))
+        .collect();
     stop.store(true, Ordering::Relaxed);
     server.join().expect("server thread");
+    for output in outputs {
+        assert_worker_succeeded(&output);
+    }
     assert_eq!(count.load(Ordering::Relaxed), 1);
     let jdks = temp.path().join("home/jdks");
     let java = if cfg!(windows) { "java.exe" } else { "java" };
