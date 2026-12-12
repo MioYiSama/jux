@@ -63,6 +63,89 @@ fn jar(path: &Path, classes: &Path, names: &[&str]) {
 }
 
 #[test]
+fn explain_rejects_wrong_binary_name() {
+    let temp = tempfile::tempdir().expect("temporary project");
+    let root = temp.path();
+    let bad = root.join("bad");
+    let good = root.join("good");
+    compile_class(root, &bad, "Bar", 1);
+    fs::copy(bad.join("probe/Bar.class"), bad.join("probe/Foo.class")).expect("misname class");
+    compile_class(root, &good, "Foo", 2);
+    let archive = root.join("bad.jar");
+    jar(&archive, &bad, &["Foo"]);
+    let mut model = discover::detached(root, None).expect("detached view");
+    let good_slot =
+        json!({"kind":"module_output","module_id":"good","classes_dir":"good","scope":"compile"});
+    for (bad_slot, location) in [
+        (
+            json!({"kind":"module_output","module_id":"bad","classes_dir":"bad","scope":"compile"}),
+            "bad",
+        ),
+        (
+            json!({"kind":"external_jar","jar":"bad.jar","logical_filename":"bad.jar","scope":"compile"}),
+            "bad.jar",
+        ),
+    ] {
+        for slots in [
+            vec![bad_slot.clone(), good_slot.clone()],
+            vec![good_slot.clone(), bad_slot.clone()],
+        ] {
+            model.modules[0].ordered_classpath =
+                serde_json::from_value(json!(slots)).expect("search slots");
+            for query in ["probe.Foo", "probe.Foo#VALUE"] {
+                let error = explain_symbol(
+                    &model,
+                    query,
+                    &ExplainOptions::default(),
+                    &PhysicalArchiveCache::new(),
+                )
+                .expect_err("wrong binary name must fail");
+                let message = error.to_string();
+                assert!(
+                    message.contains("probe/Foo")
+                        && message.contains("probe/Bar")
+                        && message.contains(location),
+                    "{message}"
+                );
+            }
+        }
+    }
+    model.modules[0].ordered_classpath =
+        serde_json::from_value(json!([good_slot.clone(), good_slot])).expect("search slots");
+    let result = explain_symbol(
+        &model,
+        "probe.Foo#VALUE",
+        &ExplainOptions::default(),
+        &PhysicalArchiveCache::new(),
+    )
+    .expect("matching classes resolve");
+    assert_eq!(result.winner.expect("winner").name, "probe/Foo");
+    assert_eq!(result.shadowed[0].name, "probe/Foo");
+
+    let source = root.join("Outer.java");
+    fs::write(
+        &source,
+        "package probe; public class Outer { public static class Inner {} }",
+    )
+    .expect("nested source");
+    run(Command::new(tool("javac"))
+        .args(["--release", "8", "-d"])
+        .arg(&good)
+        .arg(source));
+    let result = explain_symbol(
+        &model,
+        "probe.Outer.Inner",
+        &ExplainOptions::default(),
+        &PhysicalArchiveCache::new(),
+    )
+    .expect("nested class resolves");
+    assert_eq!(
+        result.winner.expect("nested winner").name,
+        "probe/Outer$Inner"
+    );
+}
+
+#[test]
 fn heterogeneous_classpath_survives_json_and_matches_javac() {
     let temp = tempfile::tempdir().expect("temporary project");
     let root = temp.path();

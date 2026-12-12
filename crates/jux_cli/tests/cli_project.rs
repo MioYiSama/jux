@@ -267,6 +267,22 @@ fn explain_reports_mr_layers_shadowing_and_exit_codes() {
     );
     assert_eq!(response["invisibility"]["kind"], "not_found");
     assert_eq!(response["winner"]["origin"]["version"], 17);
+    fs::copy(out.join("probe/X.class"), out.join("probe/Wrong.class")).expect("misnamed class");
+    let error = output(
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["explain", "probe.Wrong#VALUE", "--classpath"])
+            .arg(&out)
+            .args(["--release", "17", "--format", "json"]),
+        2,
+    );
+    let message = String::from_utf8_lossy(&error.stderr);
+    assert!(
+        message.contains("probe/Wrong")
+            && message.contains("probe/X")
+            && message.contains("classes"),
+        "{message}"
+    );
     let error = output(
         Command::new(JUX)
             .current_dir(root)

@@ -73,6 +73,16 @@ pub enum ExplainError {
         #[source]
         error: io::Error,
     },
+    /// A candidate's binary name does not match the requested class.
+    #[error("class from {location} has binary name {actual}, expected {expected}")]
+    BinaryNameMismatch {
+        /// Candidate's search-path or platform location.
+        location: Box<Origin>,
+        /// Requested JVM internal name.
+        expected: String,
+        /// Decoded JVM internal name.
+        actual: String,
+    },
     /// A candidate's bytecode could not be decoded.
     #[error("decoding bytecode from {location}: {error}")]
     Bytecode {
@@ -480,7 +490,10 @@ fn explain_missing_member(
             module: host.module.clone(),
             archive: archive.with_file_name("modules"),
         };
-        if !describe(&host.bytes, origin, member)?.members.is_empty() {
+        if !describe(&host.bytes, origin, &winner.name, member)?
+            .members
+            .is_empty()
+        {
             return Ok(InvisibilityReason::MissingInHistoricalRelease {
                 target_release: release.feature(),
                 present_in_host_module: Some(host.module),
@@ -656,7 +669,7 @@ impl Search<'_> {
                             versions: selected.versions,
                             ignored_versioned_entries: ignored,
                         };
-                        result.found(describe(&bytes, origin, self.member)?);
+                        result.found(describe(&bytes, origin, name, self.member)?);
                     } else if ignored {
                         result.reject(InvisibilityReason::MrJarManifestDisabled { archive: path });
                     } else if let Some(above) = selected
@@ -695,6 +708,7 @@ impl Search<'_> {
                                 module: module_id.clone(),
                                 directory: reader.root().to_owned(),
                             },
+                            name,
                             self.member,
                         )?);
                     }
@@ -724,6 +738,7 @@ impl Search<'_> {
                 result.found(describe(
                     &bytes,
                     Origin::Platform { module, archive },
+                    name,
                     self.member,
                 )?);
             }
@@ -757,8 +772,18 @@ impl Search<'_> {
     }
 }
 
-fn describe(bytes: &[u8], origin: Origin, member: Option<&str>) -> Result<Candidate, ExplainError> {
+fn describe(
+    bytes: &[u8],
+    origin: Origin,
+    expected: &str,
+    member: Option<&str>,
+) -> Result<Candidate, ExplainError> {
     match decode_class(bytes, &SpecChannel::Stable) {
+        Ok(class) if class.name != expected => Err(ExplainError::BinaryNameMismatch {
+            location: Box::new(origin),
+            expected: expected.to_owned(),
+            actual: class.name.into_owned(),
+        }),
         Ok(class) => Ok(candidate(class, origin, member)),
         Err(error) => Err(ExplainError::Bytecode {
             location: Box::new(origin),
