@@ -12,7 +12,7 @@
 
 直接实时查询上游多厂商 API（Foojay Disco / Adoptium / Zulu / Corretto / GraalVM / OpenJDK EA）易受限流与网络抖动影响。`jux_jdk` 采用类 Cargo Sparse Index 的**静态分片索引架构**：
 
-- 编译期内嵌按 `(os, arch)` 分片的基线索引，记录发行商、版本、GA/EA 通道、官方下载地址和 SHA-256。可通过 `JUX_JDK_INDEX_URL` 或全局配置覆写同平台分片；HTTP 使用 `ETag` 缓存，也支持 `file://` 本地索引。只列出上游实际发布且有可核对校验和的归档。
+- 编译期内嵌按 `(os, arch)` 分片的基线索引，记录发行商、版本、GA/EA 通道、官方下载地址和 SHA-256。可通过 `JUX_JDK_INDEX_URL` 或全局配置覆写同平台分片；远程索引须使用 HTTPS，支持 `ETag` 缓存，也支持 `file://` 本地索引。旧企业 HTTP 端点应迁移到 HTTPS，或改用可信的本地 `file://` 索引；开发测试仅允许环回 IP 的 HTTP（不接受 `localhost`），其明文重定向须同源，HTTPS 不允许降级到 HTTP，最多跟随十次重定向。只列出上游实际发布且有可核对校验和的归档。
 - **区域自适应镜像路由（中国大陆默认 CERNET 加速）**：优先级为 `JUX_JDK_MIRROR` → 全局 `jdk_mirror` → 区域检测 → 官方源。CERNET MirrorZ 使用二进制 302 端点：Temurin 为 `https://mirrors.cernet.edu.cn/Adoptium/<major>/jdk/<arch>/<os>/<file>`，OpenJDK 为 `https://mirrors.cernet.edu.cn/openjdk/<version>/<file>`。镜像缺失、服务端错误或连接中断时回退；**SHA-256 不匹配直接拒绝，不尝试其他来源**。未显式配置镜像且本地信号无法识别中国大陆时，最多用 800 ms 向 `ipapi.co` 查询国家代码，成功结果缓存 24 小时；显式设置 `JUX_JDK_MIRROR=upstream` 可跳过探测。
 - 默认只匹配 GA（包括 LTS）；请求 `openjdk-28-ea` 或配置 `preview = true` 才选择 EA。Proxy 只使用已安装或纳管的 JDK，不联网；设置全局 `auto_install = true` 后，`jux jdk path` 才会按需安装缺少的版本。
 

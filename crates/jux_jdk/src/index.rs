@@ -203,7 +203,7 @@ pub(crate) fn load(dirs: &JuxDirs, configured: Option<&str>) -> Result<Vec<JdkRe
             url.path().trim_end_matches('/')
         ));
     }
-    let overlay = match url.scheme() {
+    let overlay = match index_scheme(&url)? {
         "file" => {
             let path = url
                 .to_file_path()
@@ -211,11 +211,7 @@ pub(crate) fn load(dirs: &JuxDirs, configured: Option<&str>) -> Result<Vec<JdkRe
             parse(&fs::read(path)?, os, arch)?
         }
         "http" | "https" => remote(dirs, url, os, arch)?,
-        _ => {
-            return Err(JdkError::Invalid(
-                "index URL must use file, HTTP or HTTPS".into(),
-            ));
-        }
+        _ => unreachable!("validated index scheme"),
     };
     for item in overlay {
         if let Some(previous) = releases.iter_mut().find(|r| {
@@ -227,6 +223,24 @@ pub(crate) fn load(dirs: &JuxDirs, configured: Option<&str>) -> Result<Vec<JdkRe
         }
     }
     Ok(releases)
+}
+
+fn index_scheme(url: &reqwest::Url) -> Result<&str> {
+    match url.scheme() {
+        "file" | "https" => Ok(url.scheme()),
+        "http"
+            if url.host_str().is_some_and(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            }) =>
+        {
+            Ok(url.scheme())
+        }
+        _ => Err(JdkError::Invalid(
+            "index URL must use HTTPS or file (HTTP is allowed only for loopback IPs)".into(),
+        )),
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -241,6 +255,7 @@ const MAX_INDEX_BYTES: usize = 1024 * 1024;
 fn remote(dirs: &JuxDirs, url: reqwest::Url, os: &str, arch: &str) -> Result<Vec<JdkRelease>> {
     use jux_base::Sha256Digest;
 
+    index_scheme(&url)?;
     // Each URL has its own validator. Persist it with the matching data in one rename.
     let key = Sha256Digest::hash(url.as_str().as_bytes()).to_hex();
     let cache = dirs.jdk_index_cache_dir();
@@ -277,6 +292,20 @@ fn remote(dirs: &JuxDirs, url: reqwest::Url, os: &str, arch: &str) -> Result<Vec
     }
 }
 
+fn redirect_allowed(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+    if index_scheme(next).is_err() {
+        return false;
+    }
+    match previous.scheme() {
+        "https" => next.scheme() == "https",
+        "http" => {
+            next.scheme() == "https"
+                || (next.scheme() == "http" && previous.origin() == next.origin())
+        }
+        _ => false,
+    }
+}
+
 async fn fetch_index(
     url: reqwest::Url,
     etag: Option<&str>,
@@ -284,6 +313,20 @@ async fn fetch_index(
     arch: &str,
 ) -> Result<Option<CachedShard>> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 10 {
+                return attempt.error("too many index redirects");
+            }
+            if attempt
+                .previous()
+                .last()
+                .is_some_and(|previous| redirect_allowed(previous, attempt.url()))
+            {
+                attempt.follow()
+            } else {
+                attempt.error("index redirect rejected; use HTTPS or file")
+            }
+        }))
         .timeout(Duration::from_secs(30))
         .build()?;
     let mut request = client.get(url);
@@ -335,6 +378,111 @@ mod tests {
     use jux_cache::JuxDirs;
 
     use super::{load, shard};
+
+    #[test]
+    fn index_transport_enforces_trust() {
+        let url = |s| reqwest::Url::parse(s).expect("valid URL");
+        for input in [
+            "https://example.com/index.json",
+            "file:///tmp/index.json",
+            "http://127.0.0.1/index.json",
+            "http://[::1]/index.json",
+        ] {
+            assert!(
+                super::index_scheme(&url(input)).is_ok(),
+                "accepted: {input}"
+            );
+        }
+        for input in [
+            "http://example.com/index.json",
+            "http://localhost/index.json",
+            "http://192.0.2.1/index.json",
+            "ftp://example.com/index.json",
+        ] {
+            assert!(
+                super::index_scheme(&url(input)).is_err(),
+                "rejected: {input}"
+            );
+        }
+        for (from, to, allowed) in [
+            ("https://example.com", "https://other.example", true),
+            ("https://example.com", "http://127.0.0.1", false),
+            ("https://example.com", "http://example.com", false),
+            ("http://127.0.0.1:1234", "http://127.0.0.1:1234/next", true),
+            ("http://127.0.0.1:1234", "http://127.0.0.1:1235/next", false),
+            ("http://127.0.0.1:1234", "http://[::1]:1234/next", false),
+            ("http://127.0.0.1", "https://example.com", true),
+            ("http://127.0.0.1", "file:///tmp/index.json", false),
+        ] {
+            assert_eq!(
+                super::redirect_allowed(&url(from), &url(to)),
+                allowed,
+                "{from} -> {to}"
+            );
+        }
+
+        let temp = tempfile::tempdir().expect("isolated directory");
+        let dirs = JuxDirs::from_root(temp.path()).expect("isolated layout");
+        let (os, arch, embedded) = shard().expect("native shard");
+        assert!(super::remote(&dirs, url("http://example.com/index.json"), os, arch).is_err());
+        assert!(
+            !dirs.jdk_index_cache_dir().exists(),
+            "rejected URL must not read or create cache"
+        );
+        let file = temp.path().join("index.json");
+        std::fs::write(&file, embedded).expect("write local index");
+        let file_url = reqwest::Url::from_file_path(&file).expect("local file URL");
+        assert!(load(&dirs, Some(file_url.as_str())).is_ok());
+
+        let target = TcpListener::bind("127.0.0.1:0").expect("redirect target");
+        target.set_nonblocking(true).expect("nonblocking target");
+        let target_addr = target.local_addr().expect("target address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("index server");
+        let origin = format!(
+            "http://{}/index.json",
+            listener.local_addr().expect("server address")
+        );
+        let body = embedded.to_owned();
+        let server = thread::spawn(move || {
+            for response in 0..4 {
+                let (mut stream, _) = listener.accept().expect("index request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("deadline");
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).expect("request header") == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                match response {
+                    0 => write!(stream, "HTTP/1.1 302 Found\r\nLocation: /final.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("relative redirect"),
+                    1 => write!(stream, "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("index response"),
+                    2 => stream.write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n").expect("cached response"),
+                    _ => write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/other.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("cross-origin redirect"),
+                }
+            }
+        });
+        assert!(
+            load(&dirs, Some(&origin)).is_ok(),
+            "same-origin redirect and 200"
+        );
+        assert!(load(&dirs, Some(&origin)).is_ok(), "304 cache");
+        assert!(
+            load(&dirs, Some(&origin)).is_err(),
+            "redirect rejection must not fall back to cache"
+        );
+        server.join().expect("index server completed");
+        assert_eq!(
+            target
+                .accept()
+                .expect_err("must not follow redirect")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn remote_shard_overrides_embedded_record_and_reuses_304_cache() {
