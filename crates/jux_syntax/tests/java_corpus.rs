@@ -161,6 +161,12 @@ public abstract class GenericShowcase<K extends Comparable<? super K> & java.io.
 "#;
 
 #[test]
+fn java_identifier_properties_parse_cleanly() {
+    let src = "class Names { int ֏field; int ＄field; int ‿field; int 𐐀field; void aा‌() {} }";
+    assert_clean_parse("identifier properties", src);
+}
+
+#[test]
 fn java_8_generics_lambdas_annotations_and_disambiguation() {
     let src = JAVA_8_SHOWCASE_SRC;
 

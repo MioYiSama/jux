@@ -350,12 +350,15 @@ const FIRST_BYTE_TABLE: [FirstByte; 256] = {
     table
 };
 
-/// Lookup table for ASCII identifier continuation bytes (`a-z`, `A-Z`, `0-9`, `_`, `$`).
+/// Lookup table for ASCII identifier continuation bytes, including ignorable controls.
 const ASCII_IDENT_CONT: [bool; 256] = {
     let mut table = [false; 256];
     let mut i = 0usize;
     while i < 256 {
-        table[i] = matches!(i, 0x61..=0x7A | 0x41..=0x5A | 0x30..=0x39 | 0x5F | 0x24);
+        table[i] = matches!(
+            i,
+            0x00..=0x08 | 0x0E..=0x1B | 0x7F | 0x61..=0x7A | 0x41..=0x5A | 0x30..=0x39 | 0x5F | 0x24
+        );
         i += 1;
     }
     table
@@ -1156,28 +1159,10 @@ fn valid_quoted(kind: TokenKind, text: &str) -> bool {
 
 #[inline]
 fn is_java_ident_start_unicode(ch: char) -> bool {
-    // JLS §3.8: Java letters include Unicode letters, currency symbols (`¥`, `€`, `£`),
-    // and connector punctuation (`_`, etc.).
-    ch.is_alphabetic()
-        || matches!(
-            ch,
-            '\u{00A2}'..='\u{00A5}'
-                | '\u{20A0}'..='\u{20CF}'
-                | '\u{203F}'..='\u{2040}'
-                | '\u{FE33}'..='\u{FE34}'
-                | '\u{FE4D}'..='\u{FE4F}'
-                | '\u{FF3F}'
-        )
+    crate::java_identifiers::has_property(ch, 1)
 }
 
 #[inline]
 fn is_java_ident_part_unicode(ch: char) -> bool {
-    // JLS §3.8: Java letter-or-digit includes start chars, Unicode digits, combining marks,
-    // and ignorable format controls (ZWJ/ZWNJ).
-    is_java_ident_start_unicode(ch)
-        || ch.is_numeric()
-        || matches!(
-            ch,
-            '\u{0300}'..='\u{036F}' | '\u{200C}'..='\u{200D}' | '\u{FEFF}'
-        )
+    crate::java_identifiers::has_property(ch, 2)
 }

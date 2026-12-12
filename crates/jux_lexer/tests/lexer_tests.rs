@@ -34,6 +34,77 @@ fn assert_lossless(src: &str) {
 }
 
 #[test]
+fn identifier_properties_match_java() {
+    for (plain, escaped) in [
+        ("֏", r"\u058F"),
+        ("＄", r"\uFF04"),
+        ("‿", r"\u203F"),
+        ("𐐀", r"\uD801\uDC00"),
+    ] {
+        for start in [plain, escaped] {
+            let src = format!("{start}name");
+            assert_eq!(
+                kinds_and_texts(&src),
+                vec![(TokenKind::Ident, src.as_str())]
+            );
+            assert_lossless(&src);
+        }
+    }
+    for (plain, escaped) in [("ा", r"\u093E"), ("‌", r"\u200C"), ("\x01", r"\u0001")] {
+        for start in ["a", "֏"] {
+            for part in [plain, escaped] {
+                let src = format!("{start}{part}z");
+                assert_eq!(
+                    kinds_and_texts(&src),
+                    vec![(TokenKind::Ident, src.as_str())]
+                );
+                assert_lossless(&src);
+            }
+        }
+    }
+    for (plain, escaped) in [("²", r"\u00B2"), ("😀", r"\uD83D\uDE00")] {
+        for start in ["a", "֏"] {
+            for invalid in [plain, escaped] {
+                let src = format!("{start}{invalid}z");
+                assert_eq!(
+                    kinds_and_texts(&src),
+                    vec![
+                        (TokenKind::Ident, start),
+                        (TokenKind::Error, invalid),
+                        (TokenKind::Ident, "z")
+                    ]
+                );
+                assert_lossless(&src);
+            }
+        }
+    }
+    for invalid in ["ा", r"\u093E", "😀", r"\uD83D\uDE00"] {
+        let src = format!("{invalid}x");
+        assert_eq!(
+            kinds_and_texts(&src),
+            vec![(TokenKind::Error, invalid), (TokenKind::Ident, "x")]
+        );
+        assert_lossless(&src);
+    }
+    let src = "$ _ class $x _x";
+    assert_eq!(
+        kinds_and_texts(src),
+        vec![
+            (TokenKind::Ident, "$"),
+            (TokenKind::Whitespace, " "),
+            (TokenKind::UnderscoreKw, "_"),
+            (TokenKind::Whitespace, " "),
+            (TokenKind::ClassKw, "class"),
+            (TokenKind::Whitespace, " "),
+            (TokenKind::Ident, "$x"),
+            (TokenKind::Whitespace, " "),
+            (TokenKind::Ident, "_x")
+        ]
+    );
+    assert_lossless(src);
+}
+
+#[test]
 fn empty_and_whitespace_variants() {
     assert_eq!(tokenize(""), Vec::new());
     let src = "  \t\x0C\n\r\n\r ";

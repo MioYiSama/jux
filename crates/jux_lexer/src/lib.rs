@@ -12,6 +12,7 @@
 //! - Lossless round-trip invariant: for any valid UTF-8 string `src`, the sum of
 //!   emitted token lengths equals `src.len()`.
 
+mod java_identifiers;
 mod scanner;
 mod token_kind;
 mod unicode_escape;
