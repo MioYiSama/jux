@@ -24,6 +24,40 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  fuzz-check:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    name: Check fuzz targets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
+
+  fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fuzz_lexer, fuzz_parser, fuzz_classfile]
+    env:
+      CARGO_FUZZ_VERSION: "0.13.1"
+      FUZZ_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly-2026-11-01
+      - run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      - run: cargo +nightly-2026-11-01 fuzz run "$FUZZ_TARGET" -- -max_total_time=60 -timeout=5
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+
   check:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
     name: Clippy & Test (${{ matrix.os }})
