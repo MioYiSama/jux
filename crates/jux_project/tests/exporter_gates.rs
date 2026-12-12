@@ -4,6 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
+use jux_classfile::cache::PhysicalArchiveCache;
+use jux_project::explain::{ExplainOptions, explain_symbol};
 use jux_project::model::{CompletenessStatus, ModelGapKind, SearchPathEntry};
 use jux_project::sync::sync;
 
@@ -15,6 +17,101 @@ fn put(root: &Path, name: &str, text: &str) {
     fs::create_dir_all(path.parent().expect("fixture file has parent"))
         .expect("create fixture directory");
     fs::write(path, text).expect("write fixture");
+}
+
+#[test]
+fn gradle_sync_reads_release_arguments() {
+    let _gradle = GRADLE_GATE.lock().expect("Gradle gate lock poisoned");
+    for (configuration, expected) in [
+        (
+            "tasks.compileJava.options.compilerArgs.addAll(['--release', '8'])",
+            Some(8),
+        ),
+        (
+            "tasks.compileJava.options.compilerArgs.add('--release=17')",
+            Some(17),
+        ),
+        (
+            "tasks.compileJava.options.compilerArgumentProviders.add({ ['--release', '8'] } as CommandLineArgumentProvider)",
+            Some(8),
+        ),
+        ("tasks.compileJava.options.release = 17", Some(17)),
+        ("", None),
+    ] {
+        let temp = tempfile::tempdir().expect("temporary project");
+        put(
+            temp.path(),
+            "settings.gradle",
+            "rootProject.name = 'gate'\n",
+        );
+        put(
+            temp.path(),
+            "build.gradle",
+            &format!("plugins {{ id 'java' }}\n{configuration}\n"),
+        );
+        put(
+            temp.path(),
+            "src/main/java/Gate.java",
+            "public class Gate {}\n",
+        );
+        let model = sync(temp.path(), None).expect("real Gradle export succeeds");
+        let root = model
+            .modules
+            .iter()
+            .find(|module| module.id == ":")
+            .expect("root Java module");
+        assert_eq!(
+            root.language_level
+                .release
+                .map(jux_base::ReleaseTarget::feature),
+            expected,
+            "{configuration}"
+        );
+        assert_eq!(
+            model.completeness.status,
+            CompletenessStatus::Complete,
+            "{configuration}: {:?}",
+            model.completeness.gaps
+        );
+        assert!(
+            !temp
+                .path()
+                .join("build/classes/java/main/Gate.class")
+                .exists(),
+            "export must not compile"
+        );
+        if let Some(release) = expected {
+            let probe = temp.path().join("Probe.java");
+            fs::write(&probe, "class Probe { java.lang.Record value; }\n").expect("write probe");
+            let javac = std::process::Command::new(
+                Path::new(&std::env::var_os("JAVA_HOME").expect("JAVA_HOME required"))
+                    .join("bin/javac"),
+            )
+            .args(["--release", &release.to_string(), "-d"])
+            .arg(temp.path())
+            .arg(&probe)
+            .output()
+            .expect("run javac");
+            let cache = PhysicalArchiveCache::new();
+            let explanation = explain_symbol(
+                &model,
+                "java.lang.Record",
+                &ExplainOptions::default(),
+                &cache,
+            )
+            .expect("explain platform class");
+            assert_eq!(
+                explanation.winner.is_some(),
+                javac.status.success(),
+                "release {release}"
+            );
+            assert_eq!(
+                javac.status.success(),
+                release >= 16,
+                "javac oracle release {release}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use jux_base::ReleaseTarget;
 use serde::Deserialize;
 
 use crate::model::{
@@ -102,7 +103,7 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
                 model.jdks.insert(key, jdk);
             }
         }
-        module.language_level.release = data.release.as_deref().and_then(|v| v.parse().ok());
+        module.language_level.release = None;
         module.language_level.source = data.source.as_deref().and_then(|v| v.parse().ok());
         module.language_level.target = data.target.as_deref().and_then(|v| v.parse().ok());
         if let Some(path) = data.output.first() {
@@ -114,6 +115,7 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
         modules.push(module);
     }
     // Resolve project identities only after all modules and their output directories are known.
+    let mut argument_gaps = Vec::new();
     for (module, data) in modules.iter_mut().zip(&exported) {
         module.source_roots.clear();
         for (paths, kind) in [
@@ -139,9 +141,15 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
             .map(|e| entry(e, &exported))
             .collect();
         module.ordered_upgrade_modulepath.clear();
-        apply_args(module, &data.args, &exported);
+        let host = model.jdks.get(&module.jdk).and_then(|jdk| jdk.feature);
+        for detail in apply_args(module, &data.args, &exported, data.release.as_deref(), host) {
+            argument_gaps.push((data.id.clone(), detail));
+        }
     }
     model.modules = modules;
+    for (id, detail) in argument_gaps {
+        sync::gap(model, Some(id), detail);
+    }
     for data in exported {
         for error in data.errors {
             sync::gap(model, Some(data.id.clone()), error);
@@ -192,12 +200,42 @@ fn external(path: &Path) -> SearchPathEntry {
     }
 }
 
-fn apply_args(module: &mut ModuleModel, args: &[String], modules: &[GradleModule]) {
-    let mut iter = args.iter();
+fn apply_args(
+    module: &mut ModuleModel,
+    args: &[String],
+    modules: &[GradleModule],
+    structured_release: Option<&str>,
+    host: Option<ReleaseTarget>,
+) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let mut releases = Vec::new();
+    let mut explicit_source_target = false;
+    if let Some(value) = structured_release {
+        releases.push(("options.release", Some(value)));
+    }
+    let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         let (option, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(a, b)| (a, Some(b)));
+        if matches!(
+            option,
+            "--release" | "-source" | "--source" | "-target" | "--target"
+        ) {
+            let value = inline.or_else(|| {
+                if iter.peek().is_some_and(|next| !next.starts_with('-')) {
+                    iter.next().map(String::as_str)
+                } else {
+                    None
+                }
+            });
+            if option == "--release" {
+                releases.push(("--release", value));
+            } else {
+                explicit_source_target = true;
+            }
+            continue;
+        }
         let destination = match option {
             "-classpath" | "-cp" | "--class-path" => &mut module.ordered_classpath,
             "-p" | "--module-path" => &mut module.ordered_modulepath,
@@ -240,5 +278,72 @@ fn apply_args(module: &mut ModuleModel, args: &[String], modules: &[GradleModule
                 })
                 .collect();
         }
+    }
+    if releases.len() > 1 {
+        gaps.push("duplicate or conflicting --release / options.release options".into());
+    }
+    if !releases.is_empty() && explicit_source_target {
+        gaps.push("--release conflicts with explicit -source or -target".into());
+    }
+    for (option, value) in &releases {
+        match value.and_then(|value| value.parse::<ReleaseTarget>().ok()) {
+            Some(release) if host.is_none_or(|host| release <= host) => {
+                if releases.len() == 1 && !explicit_source_target {
+                    module.language_level.release = Some(release);
+                }
+            }
+            _ => gaps.push(format!("{option} has a missing or invalid release target")),
+        }
+    }
+    gaps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_argument_errors_and_other_options() {
+        for (structured, args) in [
+            (Some("7"), vec![]),
+            (Some("22"), vec![]),
+            (Some("17"), vec!["--release", "17"]),
+            (None, vec!["--release", "8", "--release=17"]),
+            (None, vec!["--release", "--add-modules", "java.sql"]),
+            (None, vec!["--release="]),
+            (None, vec!["--release", "7"]),
+            (None, vec!["--release", "22"]),
+            (None, vec!["--release", "17", "-source", "17"]),
+            (None, vec!["--target=17", "--release=17"]),
+        ] {
+            let mut module = ModuleModel::default();
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let gaps = apply_args(
+                &mut module,
+                &args,
+                &[],
+                structured,
+                Some(ReleaseTarget::JAVA_21),
+            );
+            assert!(!gaps.is_empty(), "structured={structured:?}, args={args:?}");
+            assert_eq!(module.language_level.release, None);
+            if args.iter().any(|arg| arg == "--add-modules") {
+                assert_eq!(module.language_level.extra_add_modules, ["java.sql"]);
+            }
+        }
+        let mut module = ModuleModel::default();
+        let args = [
+            "--release=17",
+            "--add-modules",
+            "java.sql",
+            "--class-path",
+            "lib.jar",
+        ]
+        .map(str::to_owned);
+        let gaps = apply_args(&mut module, &args, &[], None, Some(ReleaseTarget::JAVA_21));
+        assert_eq!(gaps, Vec::<String>::new());
+        assert_eq!(module.language_level.release, Some(ReleaseTarget::JAVA_17));
+        assert_eq!(module.language_level.extra_add_modules, ["java.sql"]);
+        assert_eq!(module.ordered_classpath.len(), 1);
     }
 }
