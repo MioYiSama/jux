@@ -177,7 +177,7 @@ flowchart LR
   - 分别建立三个独立基准：`jimage` 目录索引、单 `.class` 按需解码、全量签名解码。
 - [x] **2A.2 实验版 `jux-project.json`（`schema_version = 0`）与 `jux explain`**
   - 发布**版本化实验协议 `jux-project.json` v0**：保持 `ordered_classpath`、`ordered_modulepath`、`ordered_upgrade_modulepath`、`ordered_processor_path` 四类搜索路径角色严格分立，**每种角色内部**采用支持 `ExternalJar` 与 `ModuleOutput` 任意交错排布的保序列表，并保留 `logical_filename` 与 `completeness` 字段。
-  - 提供极轻量 Maven / Gradle 导出器（直接从真实 Maven/Gradle 导出权威有序编译视图）+ 纯静态补充检查（发现未导出或动态插件缺口时诚实标记 `ModelCompleteness::Partial`）。
+  - 提供极轻量 Maven / Gradle 导出器（直接从真实 Maven/Gradle 导出权威有序编译视图）+ 纯静态补充检查（发现未导出或动态插件缺口时诚实标记 `ModelCompleteness::Partial`）。启动构建工具前，静态发现与审计先拒绝无法读取或格式错误的构建描述；成功导出后，再根据权威模块与源码根重新审计，区分已解决与仍存在的完整性缺口，包括生成源码。两次检查不可互换：若将前置审计移到导出后，例如次级 Gradle 构建描述含无效 UTF-8 时，外部构建工具可能在描述错误报告前执行；静态检查并不验证所有 Gradle DSL。
   - 交付 **`jux metadata`** 与 **`jux explain`**：秒级回答“类 `com.foo.Bar` 实际从哪条搜索路径条目加载、选中了哪层 MR-JAR、是否被前置条目遮蔽、为何在当前 `--release` 下不可见”。
 
 #### 显式 Non-Goals
