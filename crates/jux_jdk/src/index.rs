@@ -165,7 +165,12 @@ fn parse(data: &[u8], os: &str, arch: &str) -> Result<Vec<JdkRelease>> {
     if index.schema_version != 1 {
         return Err(JdkError::Invalid("unsupported JDK index schema".into()));
     }
-    for r in &index.releases {
+    validate_releases(&index.releases, os, arch)?;
+    Ok(index.releases)
+}
+
+fn validate_releases(releases: &[JdkRelease], os: &str, arch: &str) -> Result<()> {
+    for r in releases {
         if r.os != os
             || r.arch != arch
             || !matches!(r.channel.as_str(), "ga" | "ea")
@@ -177,7 +182,7 @@ fn parse(data: &[u8], os: &str, arch: &str) -> Result<Vec<JdkRelease>> {
             return Err(JdkError::Invalid("invalid JDK index entry".into()));
         }
     }
-    Ok(index.releases)
+    Ok(())
 }
 
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -251,6 +256,44 @@ struct CachedShard {
 
 // Sparse metadata must remain small even when a configured endpoint omits Content-Length.
 const MAX_INDEX_BYTES: usize = 1024 * 1024;
+// Allow room for the cache envelope and HTTP validator beyond the response limit.
+const MAX_CACHE_BYTES: usize = 2 * MAX_INDEX_BYTES;
+
+fn read_cached_shard(path: &Path, os: &str, arch: &str) -> Result<Option<CachedShard>> {
+    use std::io::Read;
+
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut body = Vec::new();
+    file.take((MAX_CACHE_BYTES + 1) as u64)
+        .read_to_end(&mut body)?;
+    if body.len() > MAX_CACHE_BYTES {
+        return Ok(None);
+    }
+    let Ok(cached) = serde_json::from_slice::<CachedShard>(&body) else {
+        return Ok(None);
+    };
+    if validate_releases(&cached.releases, os, arch).is_err()
+        || cached
+            .etag
+            .as_deref()
+            .is_some_and(|etag| reqwest::header::HeaderValue::from_str(etag).is_err())
+    {
+        return Ok(None);
+    }
+    Ok(Some(cached))
+}
+
+fn persist_shard(path: &Path, shard: CachedShard) -> Result<Vec<JdkRelease>> {
+    let body = serde_json::to_vec(&shard)?;
+    if body.len() <= MAX_CACHE_BYTES {
+        atomic_write(path, &body)?;
+    }
+    Ok(shard.releases)
+}
 
 fn remote(dirs: &JuxDirs, url: reqwest::Url, os: &str, arch: &str) -> Result<Vec<JdkRelease>> {
     use jux_base::Sha256Digest;
@@ -261,11 +304,7 @@ fn remote(dirs: &JuxDirs, url: reqwest::Url, os: &str, arch: &str) -> Result<Vec
     let cache = dirs.jdk_index_cache_dir();
     let _guard = jux_cache::FileLockGuard::acquire(cache.join(format!("{key}.lock")))?;
     let path = cache.join(format!("{key}.json"));
-    let previous: Option<CachedShard> = match fs::read(&path) {
-        Ok(body) => serde_json::from_slice(&body).ok(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
-    };
+    let previous = read_cached_shard(&path, os, arch)?;
     let result = runtime()?.block_on(fetch_index(
         url,
         previous.as_ref().and_then(|s| s.etag.as_deref()),
@@ -273,10 +312,7 @@ fn remote(dirs: &JuxDirs, url: reqwest::Url, os: &str, arch: &str) -> Result<Vec
         arch,
     ));
     match (result, previous) {
-        (Ok(Some(next)), _) => {
-            atomic_write(&path, &serde_json::to_vec(&next)?)?;
-            Ok(next.releases)
-        }
+        (Ok(Some(next)), _) => persist_shard(&path, next),
         (Ok(None), Some(previous)) => Ok(previous.releases),
         (Ok(None), None) => Err(JdkError::Invalid(
             "index returned 304 without cached metadata".into(),
@@ -481,6 +517,156 @@ mod tests {
                 .expect_err("must not follow redirect")
                 .kind(),
             std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn cached_shard_rejects_invalid_records() {
+        let (os, arch, embedded) = shard().expect("native shard");
+        let releases = super::parse(embedded.as_bytes(), os, arch).expect("valid index");
+        let body = serde_json::json!({ "schema_version": 1, "releases": releases }).to_string();
+        for case in [
+            "os",
+            "arch",
+            "channel",
+            "short sha",
+            "bad sha",
+            "vendor",
+            "version",
+            "json",
+            "oversize",
+            "etag",
+            "valid",
+            "limit",
+        ] {
+            for status in [200, 304, 503] {
+                let temp = tempfile::tempdir().expect("test directory");
+                let dirs = JuxDirs::from_root(temp.path()).expect("isolated directory layout");
+                let listener = TcpListener::bind("127.0.0.1:0").expect("local HTTP server");
+                let url = reqwest::Url::parse(&format!(
+                    "http://{}/index.json",
+                    listener.local_addr().expect("address")
+                ))
+                .expect("URL");
+                let response_body = body.clone();
+                let valid = case == "valid" || case == "limit";
+                let server = thread::spawn(move || {
+                    for (response_status, conditional) in [(200, false), (status, valid)] {
+                        let (mut stream, _) = listener.accept().expect("request");
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .expect("deadline");
+                        let mut reader = BufReader::new(&mut stream);
+                        let mut has_validator = false;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).expect("header") == 0 || line == "\r\n" {
+                                break;
+                            }
+                            has_validator |=
+                                line.to_ascii_lowercase().starts_with("if-none-match:");
+                        }
+                        assert_eq!(has_validator, conditional, "case {case}, status {status}");
+                        if response_status == 200 {
+                            write!(stream, "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len()).expect("response");
+                        } else {
+                            write!(stream, "HTTP/1.1 {response_status} Response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("response");
+                        }
+                    }
+                });
+                super::remote(&dirs, url.clone(), os, arch).expect("initial response");
+                let key = jux_base::Sha256Digest::hash(url.as_str().as_bytes()).to_hex();
+                let path = dirs.jdk_index_cache_dir().join(format!("{key}.json"));
+                let mut cached: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).expect("cache")).expect("JSON");
+                match case {
+                    "os" | "arch" | "channel" => cached["releases"][0][case] = "invalid".into(),
+                    "short sha" => cached["releases"][0]["sha256"] = "a".into(),
+                    "bad sha" => cached["releases"][0]["sha256"] = "z".repeat(64).into(),
+                    "vendor" | "version" => cached["releases"][0][case] = "".into(),
+                    "etag" => cached["etag"] = "bad\nheader".into(),
+                    _ => {}
+                }
+                let mut bytes = serde_json::to_vec(&cached).expect("serialize");
+                match case {
+                    "json" => bytes = b"{".to_vec(),
+                    "oversize" => bytes.resize(super::MAX_CACHE_BYTES + 1, b' '),
+                    "limit" => bytes.resize(super::MAX_CACHE_BYTES, b' '),
+                    _ => {}
+                }
+                std::fs::write(&path, bytes).expect("tamper cache");
+                let result = super::remote(&dirs, url, os, arch);
+                assert_eq!(
+                    result.is_ok(),
+                    status == 200 || valid,
+                    "case {case}, status {status}"
+                );
+                server.join().expect("server");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_shard_is_returned_without_persisting() {
+        let (os, arch, embedded) = shard().expect("native shard");
+        let releases = super::parse(embedded.as_bytes(), os, arch).expect("valid index");
+        // The response limit prevents this fixture from arriving over HTTP, so exercise
+        // the same persistence boundary used after a successful fetch.
+        let mut record = releases.first().expect("baseline release").clone();
+        record.vendor = "v".repeat(super::MAX_CACHE_BYTES);
+        let network_body = serde_json::json!({ "schema_version": 1, "releases": [&record] });
+        let valid_releases = super::parse(
+            &serde_json::to_vec(&network_body).expect("encode index"),
+            os,
+            arch,
+        )
+        .expect("valid release fields");
+        let temp = tempfile::tempdir().expect("test directory");
+        let path = temp.path().join("cache.json");
+        for existing in [false, true] {
+            if existing {
+                std::fs::write(&path, b"previous cache").expect("existing cache");
+            }
+            let shard = super::CachedShard {
+                etag: None,
+                releases: valid_releases.clone(),
+            };
+            assert!(
+                serde_json::to_vec(&shard).expect("encode cache").len() > super::MAX_CACHE_BYTES
+            );
+            let returned = super::persist_shard(&path, shard).expect("return oversized shard");
+            assert_eq!(returned[0].vendor, record.vendor);
+            if existing {
+                assert_eq!(
+                    std::fs::read(&path).expect("cache remains"),
+                    b"previous cache"
+                );
+            } else {
+                assert!(!path.exists(), "oversized cache must not be created");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_permission_errors_are_not_misses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("test directory");
+        let dirs = JuxDirs::from_root(temp.path()).expect("isolated directory layout");
+        let url = reqwest::Url::parse("http://127.0.0.1:1/index.json").expect("URL");
+        let key = jux_base::Sha256Digest::hash(url.as_str().as_bytes()).to_hex();
+        let path = dirs.jdk_index_cache_dir().join(format!("{key}.json"));
+        std::fs::create_dir_all(dirs.jdk_index_cache_dir()).expect("cache directory");
+        std::fs::write(&path, b"{}").expect("cache file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("restrict cache");
+        let (os, arch, _) = shard().expect("native shard");
+        let result = super::remote(&dirs, url, os, arch);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restore permissions");
+        assert!(
+            matches!(result, Err(crate::JdkError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied)
         );
     }
 
