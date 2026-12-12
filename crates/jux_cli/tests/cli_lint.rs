@@ -82,6 +82,42 @@ fn fix_preserves_distinct_import_kinds_and_compilability() {
 }
 
 #[test]
+fn finally_jump_only_reports_external_targets() {
+    let temp = TempDir::new().expect("temp directory");
+    let file = temp.path().join("Sample.java");
+    for (source, status) in [
+        (
+            "class Sample { void f() { try {} finally { while (true) { break; } } } }",
+            0,
+        ),
+        (
+            "class Sample { void f() { while (true) { try {} finally { break; } } } }",
+            1,
+        ),
+    ] {
+        fs::write(&file, source).expect("Java fixture");
+        let output = run(
+            temp.path(),
+            &[
+                "lint",
+                "--preset",
+                "minimal",
+                "--format",
+                "json",
+                "Sample.java",
+            ],
+        );
+        check_status(&output, status);
+        let report: Value = serde_json::from_slice(&output.stdout).expect("lint JSON");
+        assert_eq!(report["summary"]["error"], status);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).contains("correctness/jump-in-finally"),
+            status == 1
+        );
+    }
+}
+
+#[test]
 fn coordinates_exit_codes_and_fix_survive_the_cli() {
     let temp = TempDir::new().expect("temp directory");
     let file = temp.path().join("Sample.java");

@@ -67,6 +67,103 @@ fn import_kind_and_path_are_distinct() {
 }
 
 #[test]
+fn finally_jump_resolves_target() {
+    let cases = [
+        (
+            false,
+            "class A { void f() { try {} finally { while (true) { break; } } } }",
+        ),
+        (
+            false,
+            "class A { void f() { try {} finally { while (true) { continue; } } } }",
+        ),
+        (
+            false,
+            "class A { void f(int[] xs) { try {} finally { for (int x : xs) { break; } } } }",
+        ),
+        (
+            false,
+            "class A { void f() { try {} finally { do { continue; } while (true); } } }",
+        ),
+        (
+            false,
+            "class A { void f(int x) { try {} finally { switch (x) { default: break; } } } }",
+        ),
+        (
+            false,
+            "class A { void f() { try {} finally { local: { break local; } } } }",
+        ),
+        (
+            false,
+            "class A { void f() { try {} finally { local: while (true) { continue local; } } } }",
+        ),
+        (
+            true,
+            "class A { void f() { while (true) { try {} finally { break; } } } }",
+        ),
+        (
+            true,
+            "class A { void f() { for (;;) { try {} finally { continue; } } } }",
+        ),
+        (
+            true,
+            "class A { void f(int x) { switch (x) { default: try {} finally { break; } } } }",
+        ),
+        (
+            true,
+            "class A { void f() { outer: { try {} finally { break outer; } } } }",
+        ),
+        (
+            true,
+            "class A { void f(int x) { while (true) { try {} finally { switch (x) { default: continue; } } } } }",
+        ),
+        (
+            true,
+            "class A { void f() { try {} finally { while (true) { try {} finally { break; } } } } }",
+        ),
+        (
+            false,
+            "class A { void f() { try {} finally { Runnable r = () -> { while (true) { break; } }; } } }",
+        ),
+        (
+            false,
+            "class A { void f() { try {} finally { class B { void g() { while (true) { break; } } } } } }",
+        ),
+        (
+            false,
+            r"class A { void f() { try {} finally { loop: while (true) { continue l\u006fop; } } } }",
+        ),
+        (
+            true,
+            r"class A { void f() { loop: while (true) { try {} finally { continue l\u006fop; } } } }",
+        ),
+        (
+            false,
+            r"class A { void f() { try {} finally { l\u006fop: while (true) { continue loop; } } } }",
+        ),
+        (
+            true,
+            r"class A { void f() { l\u006fop: while (true) { try {} finally { continue loop; } } } }",
+        ),
+    ];
+    for (expected, source) in cases {
+        assert_eq!(
+            has("correctness/jump-in-finally", source),
+            expected,
+            "{source}"
+        );
+    }
+    assert!(has(
+        "correctness/return-in-finally",
+        "class A { int f() { try { return 1; } finally { return 2; } } }"
+    ));
+    assert!(has(
+        "correctness/throw-in-finally",
+        "class A { void f() { try {} finally { throw new RuntimeException(); } } }"
+    ));
+}
+
+#[test]
 fn repeated_nested_if_is_not_an_else_if() {
     assert!(!has(
         "correctness/duplicate-branch-condition",

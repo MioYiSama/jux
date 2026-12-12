@@ -1,7 +1,7 @@
 //! Positioned Red CST facade (`SyntaxNode`, `SyntaxToken`, `SyntaxTrivia`) built lazily
 //! over [`GreenNode`] and [`GreenToken`].
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use jux_base::{Utf8Offset, Utf8Range};
 use smol_str::SmolStr;
@@ -265,6 +265,11 @@ impl SyntaxToken {
     #[inline]
     pub fn text(&self) -> &str {
         self.green.text()
+    }
+
+    /// Returns an identifier's logical spelling after Java Unicode escape translation.
+    pub fn identifier_text(&self) -> Option<Cow<'_, str>> {
+        (self.kind() == SyntaxKind::Ident).then(|| jux_lexer::decode_unicode_escapes(self.text()))
     }
 
     /// Returns the full UTF-8 byte range including leading and trailing trivia.

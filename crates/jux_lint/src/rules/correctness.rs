@@ -1,7 +1,7 @@
 use super::{child, fix, has_comment, simple_reference, text, tokens};
 use crate::context::LintContext;
 use jux_diagnostics::Applicability;
-use jux_syntax::{SyntaxKind as K, SyntaxNode};
+use jux_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 pub(super) fn check(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     match node.kind() {
@@ -22,31 +22,7 @@ pub(super) fn check(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
         }
         K::BinaryExpr => binary(node, ctx),
         K::CallExpr => self_equals(node, ctx),
-        K::ReturnStmt | K::ThrowStmt | K::BreakStmt | K::ContinueStmt => {
-            let in_finally = node
-                .ancestors()
-                .skip(1)
-                .take_while(|n| {
-                    !matches!(
-                        n.kind(),
-                        K::LambdaExpr | K::MethodDecl | K::ConstructorDecl | K::ClassDecl
-                    )
-                })
-                .any(|n| n.kind() == K::FinallyClause);
-            if in_finally {
-                let code = match node.kind() {
-                    K::ReturnStmt => "correctness/return-in-finally",
-                    K::ThrowStmt => "correctness/throw-in-finally",
-                    _ => "correctness/jump-in-finally",
-                };
-                ctx.emit(
-                    code,
-                    node.text_range(),
-                    "abrupt completion in finally can discard an exception",
-                    None,
-                );
-            }
-        }
+        K::ReturnStmt | K::ThrowStmt | K::BreakStmt | K::ContinueStmt => abrupt(node, ctx),
         K::IfStmt => {
             if let Some(condition) = node.children().next()
                 && let Some(parent) = node.parent().filter(|p| p.kind() == K::IfStmt)
@@ -104,6 +80,88 @@ pub(super) fn check(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
         }
         _ => {}
     }
+}
+
+fn abrupt(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
+    let code = match node.kind() {
+        K::BreakStmt | K::ContinueStmt => {
+            if !jump_exits_finally(node) {
+                return;
+            }
+            "correctness/jump-in-finally"
+        }
+        K::ReturnStmt | K::ThrowStmt => {
+            let in_finally = node
+                .ancestors()
+                .skip(1)
+                .take_while(|n| {
+                    !matches!(
+                        n.kind(),
+                        K::LambdaExpr | K::MethodDecl | K::ConstructorDecl | K::ClassDecl
+                    )
+                })
+                .any(|n| n.kind() == K::FinallyClause);
+            if !in_finally {
+                return;
+            }
+            if node.kind() == K::ReturnStmt {
+                "correctness/return-in-finally"
+            } else {
+                "correctness/throw-in-finally"
+            }
+        }
+        _ => return,
+    };
+    ctx.emit(
+        code,
+        node.text_range(),
+        "abrupt completion in finally can discard an exception",
+        None,
+    );
+}
+
+fn is_loop(kind: K) -> bool {
+    matches!(
+        kind,
+        K::ForStmt | K::EnhancedForStmt | K::WhileStmt | K::DoWhileStmt
+    )
+}
+
+fn jump_exits_finally(node: &SyntaxNode) -> bool {
+    let label = node.child_tokens().find(|token| token.kind() == K::Ident);
+    let label_text = label.as_ref().and_then(SyntaxToken::identifier_text);
+    let mut crossed_finally = false;
+    for ancestor in node.ancestors().skip(1) {
+        match ancestor.kind() {
+            K::LambdaExpr | K::MethodDecl | K::ConstructorDecl | K::ClassDecl => return false,
+            K::FinallyClause => crossed_finally = true,
+            K::LabeledStmt if label_text.is_some() => {
+                let target_label = ancestor
+                    .child_tokens()
+                    .find(|token| token.kind() == K::Ident);
+                if target_label
+                    .as_ref()
+                    .and_then(SyntaxToken::identifier_text)
+                    .as_deref()
+                    == label_text.as_deref()
+                {
+                    return crossed_finally
+                        && (node.kind() == K::BreakStmt
+                            || ancestor
+                                .children()
+                                .next()
+                                .is_some_and(|child| is_loop(child.kind())));
+                }
+            }
+            kind if label_text.is_none()
+                && (is_loop(kind) || (node.kind() == K::BreakStmt && kind == K::SwitchStmt)) =>
+            {
+                return crossed_finally;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn self_equals(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
