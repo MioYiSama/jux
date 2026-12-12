@@ -312,6 +312,20 @@ impl JdkManager {
         self.resolve_spec(&spec)
     }
 
+    /// Resolves a configured toolchain locally, or returns `None` when none is selected.
+    ///
+    /// # Errors
+    /// Returns an error when configuration is invalid or the selected toolchain is not installed.
+    pub fn resolve_if_configured(
+        &self,
+        cwd: &Path,
+        explicit: Option<&str>,
+    ) -> Result<Option<InstalledJdk>> {
+        self.selected_spec_if_configured(cwd, explicit)?
+            .map(|spec| self.resolve_spec(&spec))
+            .transpose()
+    }
+
     /// Resolves a toolchain, installing it only if global `auto_install` is enabled.
     /// Unlike [`Self::resolve`], this is intended for interactive management commands.
     ///
@@ -332,8 +346,17 @@ impl JdkManager {
         cwd: &Path,
         explicit: Option<&'spec str>,
     ) -> Result<std::borrow::Cow<'spec, str>> {
+        self.selected_spec_if_configured(cwd, explicit)?
+            .ok_or_else(|| JdkError::NotFound("no default toolchain configured".into()))
+    }
+
+    fn selected_spec_if_configured<'spec>(
+        &self,
+        cwd: &Path,
+        explicit: Option<&'spec str>,
+    ) -> Result<Option<std::borrow::Cow<'spec, str>>> {
         if let Some(spec) = explicit {
-            return Ok(spec.into());
+            return Ok(Some(spec.into()));
         }
         let selected = match env_setting("JUX_JDK")? {
             Some(spec) => Some(spec),
@@ -342,9 +365,7 @@ impl JdkManager {
                 None => self.config()?.default_jdk,
             },
         };
-        selected
-            .map(Into::into)
-            .ok_or_else(|| JdkError::NotFound("no default toolchain configured".into()))
+        Ok(selected.map(Into::into))
     }
 
     fn resolve_spec(&self, spec: &str) -> Result<InstalledJdk> {

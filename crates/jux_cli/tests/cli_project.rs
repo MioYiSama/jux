@@ -28,6 +28,124 @@ fn json_output(command: &mut Command, code: i32) -> Value {
 }
 
 #[test]
+fn missing_selected_jdk_never_falls_back() {
+    let work = tempfile::tempdir().expect("temporary workspace");
+    let root = work.path();
+    let jdk = root.join("host-jdk");
+    fs::create_dir(&jdk).expect("host JDK fixture");
+    fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("release metadata");
+    fs::write(
+        root.join("pom.xml"),
+        "<project><artifactId>probe</artifactId></project>",
+    )
+    .expect("POM fixture");
+    let home = root.join("jux-home");
+    fs::create_dir(&home).expect("isolated Jux home");
+    let command = || {
+        let mut command = Command::new(JUX);
+        command
+            .current_dir(root)
+            .env("JUX_HOME", &home)
+            .env("JAVA_HOME", &jdk)
+            .env("PATH", &jdk)
+            .env_remove("JUX_JDK")
+            .env_remove("JUX_CACHE")
+            .env_remove("JUX_CACHE_DIR")
+            .env_remove("JUX_JDK_INDEX_URL");
+        command
+    };
+    for (file, contents) in [
+        ("jux.toml", "[toolchain]\njdk = \"17\"\n"),
+        ("jux.toml", "[workspace.toolchain]\njava = \"17\"\n"),
+        (".java-version", "17\n"),
+        (".sdkmanrc", "java=17\n"),
+        ("jux-home/config.toml", "default_jdk = \"17\"\n"),
+    ] {
+        fs::write(root.join(file), contents).expect("pin fixture");
+        let result = output(command().args(["metadata", "--output", "model.json"]), 2);
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("17"),
+            "{file}"
+        );
+        assert!(!root.join("model.json").exists(), "{file}");
+        fs::remove_file(root.join(file)).expect("remove pin");
+    }
+    let result = output(
+        command()
+            .env("JUX_JDK", "17")
+            .args(["metadata", "--output", "model.json"]),
+        2,
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("17"));
+    assert!(!root.join("model.json").exists());
+
+    let model = json_output(command().arg("metadata"), 0);
+    assert_eq!(model["jdks"]["default"]["feature"], 21);
+    let model = json_output(command().env_remove("JAVA_HOME").arg("metadata"), 0);
+    assert!(
+        model["completeness"]["gaps"]
+            .as_array()
+            .expect("gaps")
+            .iter()
+            .any(|gap| gap["kind"] == "missing_jdk")
+    );
+    let model = json_output(
+        command()
+            .env("JUX_JDK", "17")
+            .args(["metadata", "--jdk"])
+            .arg(&jdk),
+        0,
+    );
+    assert_eq!(model["jdks"]["default"]["feature"], 21);
+
+    install_fixture(root, &home);
+    let model = json_output(command().env("JUX_JDK", "17").arg("metadata"), 0);
+    assert_eq!(model["jdks"]["default"]["feature"], 17);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = root.join("mvnw");
+        fs::write(&wrapper, "#!/bin/sh\n: > build-started\n").expect("build wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+            .expect("executable wrapper");
+        let result = output(
+            command()
+                .env("JUX_JDK", "18")
+                .args(["metadata", "--sync", "--output", "model.json"]),
+            2,
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("18"));
+        assert!(!root.join("build-started").exists());
+        assert!(!root.join("model.json").exists());
+    }
+}
+
+fn install_fixture(root: &Path, home: &Path) {
+    let installed = root.join("installed-jdk");
+    fs::create_dir_all(installed.join("bin")).expect("installed JDK bin");
+    fs::write(
+        installed
+            .join("bin")
+            .join(format!("java{}", env::consts::EXE_SUFFIX)),
+        "",
+    )
+    .expect("installed java");
+    fs::write(installed.join("release"), "JAVA_VERSION=\"17\"\n").expect("installed release");
+    let metadata = home.join("jdks/test-jdk");
+    fs::create_dir_all(&metadata).expect("installation record");
+    fs::write(
+        metadata.join(".jux-jdk-meta.json"),
+        serde_json::to_vec(&json!({
+            "id": "test-jdk", "vendor": "temurin", "version": "17", "channel": "ga",
+            "home": installed, "adopted": true
+        }))
+        .expect("installation JSON"),
+    )
+    .expect("installation metadata");
+}
+
+#[test]
 fn metadata_is_offline_versioned_and_round_trips_atomically() {
     let work = tempfile::tempdir().expect("temporary workspace");
     let root = work.path();

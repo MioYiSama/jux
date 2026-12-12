@@ -188,12 +188,8 @@ pub fn resolve_jdk(root: &Path, explicit: Option<&str>) -> Result<JdkDescriptor,
         let installed = jux_jdk::JdkManager::discover()?.resolve(root, Some(spec))?;
         return JdkDescriptor::from_home(&installed.home);
     }
-    if let Ok(manager) = jux_jdk::JdkManager::discover() {
-        match manager.resolve(root, None) {
-            Ok(installed) => return JdkDescriptor::from_home(&installed.home),
-            Err(jux_jdk::JdkError::NotFound(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
+    if let Some(installed) = jux_jdk::JdkManager::discover()?.resolve_if_configured(root, None)? {
+        return JdkDescriptor::from_home(&installed.home);
     }
     if let Some(home) = env::var_os("JAVA_HOME")
         && let Ok(descriptor) = JdkDescriptor::from_home(Path::new(&home))
