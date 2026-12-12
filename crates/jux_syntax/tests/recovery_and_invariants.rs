@@ -8,6 +8,81 @@ use jux_syntax::{NodeCache, ParseMode, SyntaxKind, TreeSink, parse, parse_into_s
 use proptest::prelude::*;
 
 #[test]
+fn malformed_literals_report_original_ranges() {
+    for literal in [
+        "0x",
+        "0b",
+        "1e+",
+        "0x1.2",
+        "08",
+        "1_",
+        "0b_1",
+        "''",
+        "'ab'",
+        "'\\q'",
+        "\"\\q\"",
+        ".1e+",
+        "1\\u0065+",
+    ] {
+        let src = format!("class C {{ int broken = {literal};\n int healthy = 1; }}");
+        for mode in [ParseMode::Full, ParseMode::Chameleon] {
+            let parsed = parse(&src, mode);
+            assert_eq!(parsed.syntax().to_full_string(), src);
+            assert_eq!(
+                parsed.errors().len(),
+                1,
+                "{literal:?} {mode:?}: {:?}",
+                parsed.errors()
+            );
+            assert_eq!(
+                parsed.errors()[0].range.slice(&src),
+                Some(literal),
+                "{literal:?} {mode:?}"
+            );
+            let Some(SourceFile::CompilationUnit(cu)) = parsed.tree() else {
+                panic!("expected compilation unit")
+            };
+            let TypeDecl::Class(cls) = cu.type_decls().next().expect("class") else {
+                panic!("expected class")
+            };
+            assert!(
+                cls.body()
+                    .expect("body")
+                    .members()
+                    .any(|member| match member {
+                        MemberDecl::Field(field) =>
+                            field.syntax().to_full_string().contains("healthy"),
+                        _ => false,
+                    }),
+                "lost following field for {literal:?} {mode:?}"
+            );
+        }
+    }
+    for literal in ["0_7", "1__2", "1.e2", "0x1.fp3", "'\\141'", "'\\u0061'"] {
+        let src = format!("class C {{ int value = {literal}; int healthy = 1; }}");
+        for mode in [ParseMode::Full, ParseMode::Chameleon] {
+            let parsed = parse(&src, mode);
+            assert!(parsed.ok(), "{literal:?} {mode:?}: {:?}", parsed.errors());
+            assert_eq!(parsed.syntax().to_full_string(), src);
+        }
+    }
+    for literal in ["'broken", "\"broken", "'\\u00zz'"] {
+        let src = format!("class C {{ int value = {literal}\n; int healthy = 1; }}");
+        for mode in [ParseMode::Full, ParseMode::Chameleon] {
+            let parsed = parse(&src, mode);
+            assert_eq!(
+                parsed.errors().len(),
+                1,
+                "{literal:?} {mode:?}: {:?}",
+                parsed.errors()
+            );
+            assert_eq!(parsed.errors()[0].range.slice(&src), Some(literal));
+            assert_eq!(parsed.syntax().to_full_string(), src);
+        }
+    }
+}
+
+#[test]
 fn broken_member_recovers_and_parses_subsequent_valid_members() {
     let src = r#"
 public class BrokenRecovery {

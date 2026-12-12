@@ -283,6 +283,12 @@ fn prepare_tokens(src: &str) -> (Vec<Token>, Vec<NonTriviaToken>, Vec<SyntaxErro
             };
             errors.push(SyntaxError::new(msg, range));
         }
+        if tok.is_malformed_literal()
+            && !tok.is_unterminated()
+            && !tok.has_malformed_unicode_escape()
+        {
+            errors.push(SyntaxError::new("malformed literal", range));
+        }
         if tok.kind == TokenKind::Error {
             errors.push(SyntaxError::new("unexpected character", range));
         }

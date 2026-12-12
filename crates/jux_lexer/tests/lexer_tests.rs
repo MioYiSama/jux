@@ -129,6 +129,38 @@ fn reserved_keywords_and_underscore() {
 }
 
 #[test]
+fn malformed_literals_are_flagged_losslessly() {
+    for (literal, kind, malformed) in [
+        ("0x", TokenKind::IntLiteral, true),
+        ("0b", TokenKind::IntLiteral, true),
+        ("1e+", TokenKind::FloatLiteral, true),
+        ("0x1.2", TokenKind::FloatLiteral, true),
+        ("08", TokenKind::IntLiteral, true),
+        ("1_", TokenKind::IntLiteral, true),
+        ("0b_1", TokenKind::IntLiteral, true),
+        ("''", TokenKind::CharLiteral, true),
+        ("'ab'", TokenKind::CharLiteral, true),
+        ("'\\q'", TokenKind::CharLiteral, true),
+        ("\"\\q\"", TokenKind::StringLiteral, true),
+        (".1e+", TokenKind::FloatLiteral, true),
+        ("0_7", TokenKind::IntLiteral, false),
+        ("1__2", TokenKind::IntLiteral, false),
+        ("1.e2", TokenKind::FloatLiteral, false),
+        ("0x1.fp3", TokenKind::FloatLiteral, false),
+        ("'\\141'", TokenKind::CharLiteral, false),
+        ("'\\u0061'", TokenKind::CharLiteral, false),
+    ] {
+        for tokens in [tokenize(literal), tokenize_for_parser(literal)] {
+            assert_eq!(tokens.len(), 1, "{literal:?}");
+            assert_eq!(tokens[0].kind, kind, "{literal:?}");
+            assert_eq!(tokens[0].len as usize, literal.len(), "{literal:?}");
+            assert_eq!(tokens[0].is_malformed_literal(), malformed, "{literal:?}");
+        }
+        assert_lossless(literal);
+    }
+}
+
+#[test]
 fn numeric_literals_full_coverage() {
     let src =
         "0 42 1_000_000L 0xFF_00l 0b1010_0101 0777 3.14 .5 1. 1e10 2.5e-3f 1.0d 0x1.fp+3 0x1p-2f";

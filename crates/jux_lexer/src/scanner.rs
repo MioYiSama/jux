@@ -20,6 +20,8 @@ impl TokenFlags {
     pub const UNTERMINATED: Self = Self(1 << 1);
     /// The token contained a malformed `\u` escape or lone surrogate escape.
     pub const MALFORMED_UNICODE_ESCAPE: Self = Self(1 << 2);
+    /// The token is a syntactically malformed literal.
+    pub const MALFORMED_LITERAL: Self = Self(1 << 3);
 
     /// Combines two flag sets.
     #[inline]
@@ -78,6 +80,12 @@ impl Token {
     #[inline]
     pub const fn has_malformed_unicode_escape(self) -> bool {
         self.flags.contains(TokenFlags::MALFORMED_UNICODE_ESCAPE)
+    }
+
+    /// Returns `true` if this token is a syntactically malformed literal.
+    #[inline]
+    pub const fn is_malformed_literal(self) -> bool {
+        self.flags.contains(TokenFlags::MALFORMED_LITERAL)
     }
 }
 
@@ -422,6 +430,11 @@ impl<'a> Cursor<'a> {
             other => self.scan_punct_or_operator(other),
         };
 
+        if !flags.contains(TokenFlags::UNTERMINATED)
+            && !valid_literal(kind, &self.src[start..self.pos])
+        {
+            flags = flags.union(TokenFlags::MALFORMED_LITERAL);
+        }
         let len = u32::try_from(self.pos - start).unwrap_or(u32::MAX);
         Token::new(kind, len, flags)
     }
@@ -1018,6 +1031,127 @@ impl<'a> Cursor<'a> {
             }
         }
     }
+}
+
+fn valid_digit_group(bytes: &[u8], radix: u32, required: bool) -> bool {
+    if bytes.is_empty() {
+        return !required;
+    }
+    bytes.first() != Some(&b'_')
+        && bytes.last() != Some(&b'_')
+        && bytes
+            .iter()
+            .all(|&b| b == b'_' || (b as char).is_digit(radix))
+}
+
+fn valid_literal(kind: TokenKind, text: &str) -> bool {
+    match kind {
+        TokenKind::IntLiteral | TokenKind::FloatLiteral => valid_number(kind, text.as_bytes()),
+        TokenKind::StringLiteral | TokenKind::CharLiteral => valid_quoted(kind, text),
+        _ => true,
+    }
+}
+
+fn valid_number(kind: TokenKind, bytes: &[u8]) -> bool {
+    let is_float = kind == TokenKind::FloatLiteral;
+    let hex = bytes.starts_with(b"0x") || bytes.starts_with(b"0X");
+    let binary = bytes.starts_with(b"0b") || bytes.starts_with(b"0B");
+    let suffix = bytes.last().is_some_and(|b| {
+        if is_float {
+            matches!(b, b'f' | b'F' | b'd' | b'D')
+        } else {
+            matches!(b, b'l' | b'L')
+        }
+    });
+    let bytes = &bytes[..bytes.len() - usize::from(suffix)];
+    if binary {
+        return valid_digit_group(&bytes[2..], 2, true);
+    }
+    if hex {
+        let body = &bytes[2..];
+        if !is_float {
+            return valid_digit_group(body, 16, true);
+        }
+        let Some(p) = body.iter().position(|b| matches!(b, b'p' | b'P')) else {
+            return false;
+        };
+        let significand = &body[..p];
+        let exponent = &body[p + 1..];
+        let exponent = exponent
+            .strip_prefix(b"+")
+            .or_else(|| exponent.strip_prefix(b"-"))
+            .unwrap_or(exponent);
+        let dot = significand
+            .iter()
+            .position(|&b| b == b'.')
+            .unwrap_or(significand.len());
+        let before = &significand[..dot];
+        let after = if dot < significand.len() {
+            &significand[dot + 1..]
+        } else {
+            &[]
+        };
+        return (!before.is_empty() || !after.is_empty())
+            && valid_digit_group(before, 16, false)
+            && valid_digit_group(after, 16, false)
+            && valid_digit_group(exponent, 10, true);
+    }
+    let exponent_pos = bytes.iter().position(|b| matches!(b, b'e' | b'E'));
+    let significand = exponent_pos.map_or(bytes, |p| &bytes[..p]);
+    if let Some(p) = exponent_pos {
+        let exponent = &bytes[p + 1..];
+        let exponent = exponent
+            .strip_prefix(b"+")
+            .or_else(|| exponent.strip_prefix(b"-"))
+            .unwrap_or(exponent);
+        if !valid_digit_group(exponent, 10, true) {
+            return false;
+        }
+    }
+    let dot = significand
+        .iter()
+        .position(|&b| b == b'.')
+        .unwrap_or(significand.len());
+    let before = &significand[..dot];
+    let after = if dot < significand.len() {
+        &significand[dot + 1..]
+    } else {
+        &[]
+    };
+    if !valid_digit_group(before, 10, dot != 0) || !valid_digit_group(after, 10, false) {
+        return false;
+    }
+    if !is_float && bytes.len() > 1 && bytes[0] == b'0' {
+        return bytes.iter().all(|&b| matches!(b, b'0'..=b'7' | b'_'));
+    }
+    true
+}
+
+fn valid_quoted(kind: TokenKind, text: &str) -> bool {
+    let mut chars = text[1..text.len() - 1].chars().peekable();
+    let mut units = 0;
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            units += ch.len_utf16();
+            continue;
+        }
+        match chars.next() {
+            Some('b' | 't' | 'n' | 'f' | 'r' | 's' | '"' | '\'' | '\\') => {}
+            Some(first @ '0'..='7') => {
+                let max = if first <= '3' { 2 } else { 1 };
+                for _ in 0..max {
+                    if chars.peek().is_some_and(|c| matches!(c, '0'..='7')) {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        units += 1;
+    }
+    kind != TokenKind::CharLiteral || units == 1
 }
 
 #[inline]
