@@ -1,5 +1,5 @@
 use super::{child, fix, has_comment, is_type, method_name, text, tokens};
-use crate::context::LintContext;
+use crate::context::{ImportKind, LintContext};
 use jux_diagnostics::Applicability;
 use jux_syntax::{SyntaxKind as K, SyntaxNode};
 
@@ -235,8 +235,39 @@ fn console_output(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
 
 fn import(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     let Some(parent) = node.parent() else { return };
-    let compact: String = tokens(node).map(|t| t.text().to_owned()).collect();
-    let star = compact.ends_with(".*;");
+    let Some(name_node) = child(node, K::QualifiedName) else {
+        return;
+    };
+    let mut kind = ImportKind::Normal;
+    let mut star = false;
+    let mut semicolon = false;
+    for token in node
+        .children_with_tokens()
+        .filter_map(jux_syntax::SyntaxElement::into_token)
+    {
+        match token.kind() {
+            K::StaticKw => kind = ImportKind::Static,
+            K::ModuleKw if kind != ImportKind::Static => kind = ImportKind::Module,
+            K::Star => star = true,
+            K::Semi => semicolon = true,
+            _ => {}
+        }
+    }
+    let mut name = String::new();
+    let mut expect_ident = true;
+    for token in tokens(&name_node) {
+        if token.kind() != if expect_ident { K::Ident } else { K::Dot } {
+            return;
+        }
+        name.push_str(token.text());
+        expect_ident = !expect_ident;
+    }
+    if expect_ident || !semicolon {
+        return;
+    }
+    if star {
+        name.push_str(".*");
+    }
     if star {
         ctx.emit(
             "restriction/avoid-star-import",
@@ -245,8 +276,9 @@ fn import(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
             None,
         );
     }
-    let track_duplicates = ctx.is_enabled("style/duplicate-import");
-    if track_duplicates && ctx.seen_imports.contains(&compact) {
+    let duplicate =
+        ctx.is_enabled("style/duplicate-import") && !ctx.seen_imports.insert((kind, name.clone()));
+    if duplicate {
         let suggestion = if has_comment(node) {
             None
         } else {
@@ -265,19 +297,12 @@ fn import(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
             suggestion,
         );
     }
-    if !compact.starts_with("importstatic") && !compact.starts_with("importmodule") {
-        import_type(&parent, node, &compact, ctx);
-    }
-    if track_duplicates {
-        ctx.seen_imports.insert(compact);
+    if kind == ImportKind::Normal {
+        import_type(&parent, node, &name, ctx);
     }
 }
 
-fn import_type(parent: &SyntaxNode, node: &SyntaxNode, compact: &str, ctx: &mut LintContext<'_>) {
-    let name = compact
-        .strip_prefix("import")
-        .unwrap_or("")
-        .trim_end_matches(';');
+fn import_type(parent: &SyntaxNode, node: &SyntaxNode, name: &str, ctx: &mut LintContext<'_>) {
     if let Some(rest) = name.strip_prefix("java.lang.")
         && !rest.contains('.')
         && rest != "*"

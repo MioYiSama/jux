@@ -45,6 +45,28 @@ fn modifier_order_handles_contextual_keywords_and_unfixable_trivia() {
 }
 
 #[test]
+fn import_kind_and_path_are_distinct() {
+    let code = "style/duplicate-import";
+    assert!(!has(
+        code,
+        "import static p.Tools.*; import staticp.Tools.*; class A {}"
+    ));
+    assert!(!has(
+        code,
+        "import module java.base; import modulejava.base; class A {}"
+    ));
+    assert!(has(code, "import p.Tools; import p . Tools; class A {}"));
+    assert!(has(
+        "style/same-package-import",
+        "package staticp; import staticp.Tools; class A {}"
+    ));
+    assert!(has(
+        "style/same-package-import",
+        "package modulejava; import modulejava.Tools; class A {}"
+    ));
+}
+
+#[test]
 fn repeated_nested_if_is_not_an_else_if() {
     assert!(!has(
         "correctness/duplicate-branch-condition",

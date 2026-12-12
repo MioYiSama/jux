@@ -20,6 +20,13 @@ pub(crate) fn intersects_error(errors: &[Utf8Range], range: Utf8Range) -> bool {
         .is_some_and(|error| error.start() <= range.end())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ImportKind {
+    Normal,
+    Static,
+    Module,
+}
+
 pub(crate) struct LintContext<'a> {
     pub(crate) source: &'a str,
     pub(crate) file_id: FileId,
@@ -27,7 +34,7 @@ pub(crate) struct LintContext<'a> {
     pub(crate) suppression: &'a SuppressionIndex,
     pub(crate) errors: &'a [Utf8Range],
     pub(crate) diagnostics: Vec<Diagnostic>,
-    pub(crate) seen_imports: FxHashSet<String>,
+    pub(crate) seen_imports: FxHashSet<(ImportKind, String)>,
 }
 impl LintContext<'_> {
     pub(crate) fn is_enabled(&self, code: &str) -> bool {

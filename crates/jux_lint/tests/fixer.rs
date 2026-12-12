@@ -32,6 +32,60 @@ fn modifier_order_preserves_all_tokens() {
 }
 
 #[test]
+fn duplicate_import_keeps_distinct_kinds() {
+    let engine = LintEngine::new(&LintConfig::default());
+    let mut session = LintSession::new();
+    for imports in [
+        "import static p.Tools.*;\nimport staticp.Tools.*;",
+        "import staticp.Tools.*;\nimport static p.Tools.*;",
+        "import module java.base;\nimport modulejava.base;",
+        "import p.Tools;\nimport static p.Tools;",
+        "import p.Tools;\nimport p.*;",
+    ] {
+        let source = format!("{imports}\nclass A {{}}\n");
+        let diagnostics = engine.lint(&mut session, FileId::new(1), &source);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == "style/duplicate-import"),
+            "{source}"
+        );
+        let result = engine.fix(&mut session, FileId::new(1), &source, FixPolicy::SafeOnly);
+        assert_eq!(result.source, source);
+        let second = engine.fix(
+            &mut session,
+            FileId::new(1),
+            &result.source,
+            FixPolicy::SafeOnly,
+        );
+        assert_eq!(second.source, result.source);
+    }
+    let source = "import p.Tools;\nimport p . Tools;\nclass A {}\n";
+    let result = engine.fix(&mut session, FileId::new(1), source, FixPolicy::SafeOnly);
+    assert_eq!(result.source, "import p.Tools;\n\nclass A {}\n");
+    let second = engine.fix(
+        &mut session,
+        FileId::new(1),
+        &result.source,
+        FixPolicy::SafeOnly,
+    );
+    assert_eq!(second.source, result.source);
+    let source = "import p.Tools;\nimport p /* keep */ . Tools;\nclass A {}\n";
+    let diagnostics = engine.lint(&mut session, FileId::new(1), source);
+    let duplicate = diagnostics
+        .iter()
+        .find(|d| d.code.as_str() == "style/duplicate-import")
+        .expect("duplicate diagnostic");
+    assert_eq!(duplicate.fixes.len(), 0, "duplicate must not offer a fix");
+    assert_eq!(
+        engine
+            .fix(&mut session, FileId::new(1), source, FixPolicy::SafeOnly)
+            .source,
+        source
+    );
+}
+
+#[test]
 fn safe_fixes_converge_without_degrading_syntax() {
     let source = "import java.lang.String;\nclass A { long a = 1l; long b = 2l; }\n";
     let engine = LintEngine::new(&LintConfig::default());

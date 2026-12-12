@@ -31,6 +31,57 @@ fn check_status(output: &Output, expected: i32) {
 }
 
 #[test]
+fn fix_preserves_distinct_import_kinds_and_compilability() {
+    let temp = TempDir::new().expect("temp directory");
+    let root = temp.path();
+    fs::create_dir_all(root.join("p")).expect("static package");
+    fs::create_dir_all(root.join("staticp/Tools")).expect("type package");
+    fs::write(
+        root.join("p/Tools.java"),
+        "package p; public class Tools { public static int value = 1; }\n",
+    )
+    .expect("static member");
+    fs::write(
+        root.join("staticp/Tools/Widget.java"),
+        "package staticp.Tools; public class Widget {}\n",
+    )
+    .expect("imported type");
+    let source = "import static p.Tools.*;\nimport staticp.Tools.*;\nclass Sample { Widget widget; int n = value; }\n";
+    fs::write(root.join("Sample.java"), source).expect("main source");
+    let compile = || {
+        let output = Command::new("javac")
+            .current_dir(root)
+            .args([
+                "-encoding",
+                "UTF-8",
+                "Sample.java",
+                "p/Tools.java",
+                "staticp/Tools/Widget.java",
+            ])
+            .output()
+            .expect("javac is required");
+        check_status(&output, 0);
+    };
+    compile();
+    let lint = run(root, &["lint", "--format", "json", "Sample.java"]);
+    check_status(&lint, 0);
+    let report: Value = serde_json::from_slice(&lint.stdout).expect("lint JSON");
+    assert!(
+        !report["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"] == "style/duplicate-import")
+    );
+    check_status(&run(root, &["lint", "--fix", "Sample.java"]), 0);
+    assert_eq!(
+        fs::read_to_string(root.join("Sample.java")).expect("fixed source"),
+        source
+    );
+    compile();
+}
+
+#[test]
 fn coordinates_exit_codes_and_fix_survive_the_cli() {
     let temp = TempDir::new().expect("temp directory");
     let file = temp.path().join("Sample.java");
