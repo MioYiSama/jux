@@ -114,6 +114,19 @@ fn coordinates_exit_codes_and_fix_survive_the_cli() {
 }
 
 #[test]
+fn default_fix_preserves_sealed_modifiers_on_disk() {
+    let temp = TempDir::new().expect("temp directory");
+    let file = temp.path().join("Base.java");
+    let source = "abstract public sealed class Base {} final class Child extends Base {}\n";
+    let expected = "public abstract sealed class Base {} final class Child extends Base {}\n";
+    fs::write(&file, source).expect("Java fixture");
+    check_status(&run(temp.path(), &["lint", "--fix", "Base.java"]), 0);
+    assert_eq!(fs::read_to_string(&file).expect("fixed source"), expected);
+    check_status(&run(temp.path(), &["lint", "--fix", "Base.java"]), 0);
+    assert_eq!(fs::read_to_string(&file).expect("fixed source"), expected);
+}
+
+#[test]
 fn configured_walk_is_read_only_and_fix_stdin_keeps_json_off_stdout() {
     let temp = TempDir::new().expect("temp directory");
     let root = temp.path();

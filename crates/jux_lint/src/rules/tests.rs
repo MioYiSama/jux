@@ -21,6 +21,30 @@ fn has(code: &str, source: &str) -> bool {
 }
 
 #[test]
+fn modifier_order_handles_contextual_keywords_and_unfixable_trivia() {
+    let engine = LintEngine::new(&LintConfig::default());
+    for (source, has_fix) in [
+        ("interface A { default public void f() {} }", true),
+        ("@Ann abstract public class A {}", false),
+        ("abstract /* comment */ public class A {}", false),
+    ] {
+        let diagnostics = engine.lint(&mut LintSession::new(), FileId::new(0), source);
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code.as_str() == "style/modifier-order")
+            .unwrap_or_else(|| panic!("missing modifier-order diagnostic for {source:?}"));
+        assert_eq!(!diagnostic.fixes.is_empty(), has_fix, "input {source:?}");
+    }
+    for source in [
+        "interface A { public default void f() {} }",
+        "public value class A {}",
+        "public abstract sealed class A {}",
+    ] {
+        assert!(!has("style/modifier-order", source), "input {source:?}");
+    }
+}
+
+#[test]
 fn repeated_nested_if_is_not_an_else_if() {
     assert!(!has(
         "correctness/duplicate-branch-condition",

@@ -332,27 +332,36 @@ fn rank(k: K) -> Option<usize> {
         K::ProtectedKw => 1,
         K::PrivateKw => 2,
         K::AbstractKw => 3,
-        K::StaticKw => 4,
-        K::FinalKw => 5,
-        K::TransientKw => 6,
-        K::VolatileKw => 7,
-        K::SynchronizedKw => 8,
-        K::NativeKw => 9,
-        K::StrictfpKw => 10,
+        K::DefaultKw => 4,
+        K::StaticKw => 5,
+        K::SealedKw => 6,
+        K::NonSealedKw => 7,
+        K::FinalKw => 8,
+        K::TransientKw => 9,
+        K::VolatileKw => 10,
+        K::SynchronizedKw => 11,
+        K::NativeKw => 12,
+        K::StrictfpKw => 13,
+        K::ValueKw => 14,
         _ => return None,
     })
 }
 
 fn modifiers(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
-    let modifiers: Vec<_> = node
-        .child_tokens()
-        .filter(|t| rank(t.kind()).is_some())
-        .collect();
-    if modifiers
-        .windows(2)
-        .any(|w| rank(w[0].kind()) > rank(w[1].kind()))
-    {
-        let suggestion = if !has_comment(node) && node.children().next().is_none() {
+    let modifiers: Vec<_> = node.child_tokens().collect();
+    let mut ranks = modifiers.iter().filter_map(|t| rank(t.kind()));
+    if ranks.next().is_some_and(|first| {
+        let mut previous = first;
+        ranks.any(|current| {
+            let inverted = previous > current;
+            previous = current;
+            inverted
+        })
+    }) {
+        let suggestion = if modifiers.iter().all(|t| rank(t.kind()).is_some())
+            && !has_comment(node)
+            && node.children().next().is_none()
+        {
             let mut sorted = modifiers.clone();
             sorted.sort_by_key(|t| rank(t.kind()));
             Some(fix(
