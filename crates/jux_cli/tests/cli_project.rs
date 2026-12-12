@@ -368,6 +368,74 @@ fn explain_preserves_java_string_units_in_json() {
     }
 }
 
+#[test]
+fn explain_module_candidates_are_not_claimed_visible() {
+    let work = tempfile::tempdir().expect("temporary workspace");
+    let root = work.path();
+    let classes = root.join("classes");
+    fs::create_dir(&classes).expect("classes");
+    fs::write(
+        root.join("Secret.java"),
+        "package hidden; public class Secret {}",
+    )
+    .expect("source");
+    output(
+        Command::new(java_tool("javac"))
+            .arg("-d")
+            .arg(&classes)
+            .arg(root.join("Secret.java")),
+        0,
+    );
+    let mut model = jux_project::discover::detached(root, None).expect("model");
+    model.modules[0].ordered_modulepath = serde_json::from_value(json!([
+        {"kind":"module_output","module_id":"hidden","classes_dir":"classes","scope":"compile"},
+        {"kind":"module_output","module_id":"hidden","classes_dir":"classes","scope":"compile"}
+    ]))
+    .expect("module path");
+    let project = root.join("project.json");
+    fs::write(&project, serde_json::to_vec(&model).expect("model JSON")).expect("write model");
+    let response = json_output(
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["explain", "hidden.Secret", "--project"])
+            .arg(&project)
+            .args(["--format", "json"]),
+        0,
+    );
+    assert_eq!(response["winner"]["origin"]["role"], "modulepath");
+    assert_eq!(response["completeness"]["status"], "partial");
+    assert!(
+        response["completeness"]["gaps"]
+            .as_array()
+            .expect("gaps")
+            .iter()
+            .any(|gap| gap["detail"]
+                .as_str()
+                .is_some_and(|s| s.contains("module path") && s.contains("exports")))
+    );
+    let tty = output(
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["explain", "hidden.Secret", "--project"])
+            .arg(&project)
+            .args(["--color", "never"]),
+        0,
+    );
+    let tty = String::from_utf8(tty.stdout).expect("TTY UTF-8");
+    assert!(tty.contains("Physical candidate only; module visibility is not verified"));
+    assert!(tty.contains("physical candidate only; module visibility is not verified"));
+    assert!(tty.contains("Partial project model"));
+    let missing = json_output(
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["explain", "hidden.Missing", "--project"])
+            .arg(&project)
+            .args(["--format", "json"]),
+        1,
+    );
+    assert_eq!(missing["completeness"]["status"], "partial");
+}
+
 fn java_tool(name: &str) -> PathBuf {
     let name = format!("{name}{}", env::consts::EXE_SUFFIX);
     env::var_os("JAVA_HOME").map_or_else(

@@ -20,7 +20,9 @@ use jux_classfile::{
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::model::{ModelCompleteness, ModuleModel, ProjectModel, SearchPathEntry};
+use crate::model::{
+    ModelCompleteness, ModelGap, ModelGapKind, ModuleModel, ProjectModel, SearchPathEntry,
+};
 
 /// Overrides for one symbol lookup; these never alter the imported project.
 #[derive(Debug, Default)]
@@ -369,7 +371,7 @@ pub struct Explanation<'a> {
     /// Set exactly when the queried class or member is not visible.
     pub invisibility: Option<InvisibilityReason>,
     /// Model accuracy and known omissions.
-    pub completeness: &'a ModelCompleteness,
+    pub completeness: Cow<'a, ModelCompleteness>,
 }
 
 /// Explains resolution without running a JVM or changing any project files.
@@ -471,8 +473,32 @@ pub fn explain_symbol<'a>(
         winner: result.winner,
         shadowed: result.shadowed,
         invisibility,
-        completeness: &model.completeness,
+        completeness: explanation_completeness(&model.completeness, module),
     })
+}
+
+fn explanation_completeness<'a>(
+    completeness: &'a ModelCompleteness,
+    module: &ModuleModel,
+) -> Cow<'a, ModelCompleteness> {
+    let mut completeness = Cow::Borrowed(completeness);
+    for (role, entries) in [
+        (
+            SearchRole::UpgradeModulepath,
+            &module.ordered_upgrade_modulepath,
+        ),
+        (SearchRole::Modulepath, &module.ordered_modulepath),
+    ] {
+        if !entries.is_empty() {
+            completeness.to_mut().add_gap(ModelGap {
+                kind: ModelGapKind::UnresolvedBuildConfiguration,
+                module_id: Some(module.id.clone()),
+                source: None,
+                detail: format!("module {}: {role} candidates have not been checked for module resolution, readability, or exports", module.id),
+            });
+        }
+    }
+    completeness
 }
 
 fn explain_missing_member(

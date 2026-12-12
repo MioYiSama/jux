@@ -12,7 +12,7 @@ use jux_base::ReleaseTarget;
 use jux_classfile::cache::PhysicalArchiveCache;
 use jux_project::{
     discover,
-    explain::{Candidate, ExplainOptions, Explanation, explain_symbol},
+    explain::{Candidate, ExplainOptions, Explanation, Origin, SearchRole, explain_symbol},
     model::{DependencyScope, SearchPathEntry},
     sync,
 };
@@ -160,6 +160,12 @@ fn render(out: &mut impl Write, result: &Explanation<'_>, color: bool) -> io::Re
         };
         label(out, heading, "32", color)?;
         writeln!(out, ": {}", winner.origin)?;
+        if unverified_module_candidate(winner) {
+            writeln!(
+                out,
+                "  Physical candidate only; module visibility is not verified"
+            )?;
+        }
         write_candidate(out, winner)?;
     }
     if let Some(reason) = &result.invisibility {
@@ -170,7 +176,14 @@ fn render(out: &mut impl Write, result: &Explanation<'_>, color: bool) -> io::Re
         label(out, "Shadowed", "33", color)?;
         writeln!(out, ":")?;
         for candidate in &result.shadowed {
-            writeln!(out, "  {}", candidate.origin)?;
+            write!(out, "  {}", candidate.origin)?;
+            if unverified_module_candidate(candidate) {
+                write!(
+                    out,
+                    " — physical candidate only; module visibility is not verified"
+                )?;
+            }
+            writeln!(out)?;
         }
     }
     if !result.completeness.gaps.is_empty() {
@@ -185,6 +198,19 @@ fn render(out: &mut impl Write, result: &Explanation<'_>, color: bool) -> io::Re
         }
     }
     Ok(())
+}
+
+fn unverified_module_candidate(candidate: &Candidate) -> bool {
+    matches!(
+        candidate.origin,
+        Origin::ExternalJar {
+            role: SearchRole::Modulepath | SearchRole::UpgradeModulepath,
+            ..
+        } | Origin::ModuleOutput {
+            role: SearchRole::Modulepath | SearchRole::UpgradeModulepath,
+            ..
+        }
+    )
 }
 
 fn label(out: &mut impl Write, text: &str, ansi: &str, color: bool) -> io::Result<()> {

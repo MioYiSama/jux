@@ -63,6 +63,147 @@ fn jar(path: &Path, classes: &Path, names: &[&str]) {
     zip.finish().expect("central directory");
 }
 
+fn create_unexported_module(root: &Path) {
+    let classes = root.join("classes");
+    fs::create_dir(&classes).expect("create output");
+    fs::write(root.join("module-info.java"), "module hidden.module { }")
+        .expect("module descriptor");
+    fs::write(
+        root.join("Secret.java"),
+        "package hidden; public class Secret {} ",
+    )
+    .expect("class source");
+    run(Command::new(tool("javac"))
+        .arg("-d")
+        .arg(&classes)
+        .arg(root.join("module-info.java"))
+        .arg(root.join("Secret.java")));
+    let archive = root.join("hidden.jar");
+    run(Command::new(tool("jar"))
+        .arg("--create")
+        .arg("--file")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&classes)
+        .arg("."));
+    fs::write(root.join("Use.java"), "class Use { hidden.Secret value; }").expect("consumer");
+    let denied = Command::new(tool("javac"))
+        .args(["-XDrawDiagnostics", "--module-path"])
+        .arg(&archive)
+        .args(["--add-modules", "hidden.module"])
+        .arg(root.join("Use.java"))
+        .output()
+        .expect("run javac");
+    assert!(
+        !denied.status.success(),
+        "non-exported package must be rejected"
+    );
+    let diagnostic = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        diagnostic.contains("compiler.err.package.not.visible")
+            && diagnostic.contains("hidden")
+            && diagnostic.contains("hidden.module"),
+        "unexpected diagnostic: {diagnostic}"
+    );
+    run(Command::new(tool("javac"))
+        .args(["--module-path"])
+        .arg(&archive)
+        .args([
+            "--add-modules",
+            "hidden.module",
+            "--add-exports",
+            "hidden.module/hidden=ALL-UNNAMED",
+            "-d",
+        ])
+        .arg(root)
+        .arg(root.join("Use.java")));
+}
+
+#[test]
+fn application_modules_report_visibility_gap() {
+    let temp = tempfile::tempdir().expect("temporary project");
+    let root = temp.path();
+    create_unexported_module(root);
+    let mut model = discover::detached(root, None).expect("detached view");
+    let entry = json!({"kind":"external_jar","jar":"hidden.jar","logical_filename":"hidden.jar","scope":"compile"});
+    model.modules[0].ordered_modulepath =
+        serde_json::from_value(json!([entry.clone(), entry.clone()])).expect("module path");
+    model.completeness.add_gap(jux_project::model::ModelGap {
+        kind: jux_project::model::ModelGapKind::DynamicSources,
+        module_id: None,
+        source: None,
+        detail: "existing gap".into(),
+    });
+    let original = model.completeness.clone();
+    let cache = PhysicalArchiveCache::new();
+    let options = ExplainOptions::default();
+    let result = explain_symbol(&model, "hidden.Secret", &options, &cache).expect("explain class");
+    assert!(matches!(
+        result.winner.as_ref().map(|c| &c.origin),
+        Some(Origin::ExternalJar {
+            role: jux_project::explain::SearchRole::Modulepath,
+            slot: 0,
+            ..
+        })
+    ));
+    assert_eq!(result.shadowed.len(), 1);
+    assert!(result.invisibility.is_none());
+    let serialized = serde_json::to_value(&result).expect("serialize");
+    assert_eq!(serialized["completeness"]["status"], "partial");
+    let gaps = serialized["completeness"]["gaps"].as_array().expect("gaps");
+    assert_eq!(gaps.len(), original.gaps.len() + 1);
+    assert_eq!(
+        gaps.last().expect("gap")["kind"],
+        "unresolved_build_configuration"
+    );
+    let detail = gaps.last().expect("gap")["detail"]
+        .as_str()
+        .expect("detail");
+    assert!(
+        detail.contains("module path")
+            && detail.contains("resolution")
+            && detail.contains("readability")
+            && detail.contains("exports")
+    );
+    assert_eq!(model.completeness, original);
+    let repeated = explain_symbol(&model, "hidden.Secret", &options, &cache).expect("repeat");
+    assert_eq!(repeated.completeness, result.completeness);
+    let missing = explain_symbol(&model, "hidden.Missing", &options, &cache).expect("missing");
+    assert!(missing.winner.is_none());
+    assert_eq!(missing.completeness, result.completeness);
+    drop((result, repeated, missing));
+
+    model.modules[0].ordered_upgrade_modulepath =
+        std::mem::take(&mut model.modules[0].ordered_modulepath);
+    let upgrade = explain_symbol(&model, "hidden.Secret", &options, &cache).expect("upgrade");
+    assert!(matches!(
+        upgrade.winner.as_ref().map(|c| &c.origin),
+        Some(Origin::ExternalJar {
+            role: jux_project::explain::SearchRole::UpgradeModulepath,
+            slot: 0,
+            ..
+        })
+    ));
+    assert!(
+        upgrade
+            .completeness
+            .gaps
+            .last()
+            .expect("gap")
+            .detail
+            .contains("upgrade module path")
+    );
+    drop(upgrade);
+    model.modules[0].ordered_classpath =
+        std::mem::take(&mut model.modules[0].ordered_upgrade_modulepath);
+    let classpath = explain_symbol(&model, "hidden.Secret", &options, &cache).expect("classpath");
+    assert!(matches!(
+        classpath.completeness,
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert_eq!(*classpath.completeness, original);
+}
+
 #[test]
 fn explain_rejects_wrong_binary_name() {
     let temp = tempfile::tempdir().expect("temporary project");
