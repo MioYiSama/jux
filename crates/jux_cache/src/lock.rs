@@ -10,6 +10,31 @@ pub struct FileLockGuard {
 }
 
 impl FileLockGuard {
+    /// Locks a persistent hidden sibling of a project configuration file.
+    ///
+    /// The parent must exist and is canonicalized so directory aliases share a lock.
+    /// The lock file remains on disk after the guard is dropped.
+    ///
+    /// # Errors
+    /// Returns filesystem or locking errors, including an invalid file name.
+    pub fn acquire_project_config(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configuration path has no file name",
+            )
+        })?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(name);
+        lock_name.push(".write.lock");
+        Self::acquire(fs::canonicalize(parent)?.join(lock_name))
+    }
+
     /// Creates and exclusively locks a separate lock file.
     ///
     /// # Errors

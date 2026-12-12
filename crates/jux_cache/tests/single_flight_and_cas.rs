@@ -7,6 +7,57 @@ use std::io::{self, Write};
 use std::process::Command;
 
 #[test]
+fn project_config_lock_blocks_aliases_but_not_other_destinations() -> io::Result<()> {
+    use fs4::FileExt;
+    use jux_cache::FileLockGuard;
+    let root = tempfile::tempdir()?;
+    let guard = FileLockGuard::acquire_project_config(root.path().join("jux.toml"))?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.path().join(".jux.toml.write.lock"))?;
+    assert!(
+        matches!(FileExt::try_lock(&lock), Err(fs4::TryLockError::WouldBlock)),
+        "same destination must be locked"
+    );
+    let other = FileLockGuard::acquire_project_config(root.path().join("other.toml"))?;
+    drop(other);
+    drop(guard);
+    FileExt::try_lock(&lock)?;
+    FileExt::unlock(&lock)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn project_config_lock_canonicalizes_parent_symlink() -> io::Result<()> {
+    use jux_cache::FileLockGuard;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir()?;
+    fs::create_dir(root.path().join("real"))?;
+    std::os::unix::fs::symlink("real", root.path().join("alias"))?;
+    let guard = FileLockGuard::acquire_project_config(root.path().join("real/jux.toml"))?;
+    let alias = root.path().join("alias/jux.toml");
+    let (sent, received) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = FileLockGuard::acquire_project_config(alias);
+        sent.send(result.is_ok()).expect("receiver present");
+    });
+    let blocked = received.recv_timeout(Duration::from_millis(500));
+    drop(guard);
+    assert!(blocked.is_err(), "alias acquired the lock before release");
+    assert!(
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker result")
+    );
+    worker.join().expect("worker thread");
+    Ok(())
+}
+
+#[test]
 fn single_flight_worker() -> io::Result<()> {
     let Some(root) = std::env::var_os("JUX_CACHE_TEST_WORKER") else {
         return Ok(());

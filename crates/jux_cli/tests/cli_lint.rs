@@ -263,6 +263,137 @@ fn lint_fix_refuses_a_symbolic_link() {
 }
 
 #[test]
+fn concurrent_pin_and_migrate_preserve_both() {
+    use jux_cache::FileLockGuard;
+    use std::time::{Duration, Instant};
+
+    let temp = TempDir::new().expect("temp directory");
+    let root = temp.path();
+    let config = root.join("jux.toml");
+    fs::write(&config, "# keep this comment\n[fmt]\nline-width = 92\n").expect("config");
+    fs::write(root.join("checkstyle.xml"), "<module name=\"Checker\"><module name=\"TreeWalker\"><module name=\"UpperEll\"/></module></module>").expect("XML");
+    let guard = FileLockGuard::acquire(root.join(".jux.toml.write.lock")).expect("lock");
+    let mut pin = Command::new(JUX)
+        .current_dir(root)
+        .env("JUX_HOME", root.join("pin-home"))
+        .args(["jdk", "pin", "21"])
+        .spawn()
+        .expect("pin");
+    let mut migrate = Command::new(JUX)
+        .current_dir(root)
+        .env("JUX_HOME", root.join("migrate-home"))
+        .args(["migrate", "--from", "checkstyle", "--output", "./jux.toml"])
+        .spawn()
+        .expect("migrate");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut completed_early = false;
+    while Instant::now() < deadline {
+        if pin.try_wait().expect("pin status").is_some()
+            || migrate.try_wait().expect("migrate status").is_some()
+        {
+            completed_early = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    fs::write(
+        &config,
+        "# keep this comment\nsentinel = true\n[fmt]\nline-width = 92\n",
+    )
+    .expect("sentinel");
+    drop(guard);
+    assert!(pin.wait().expect("pin result").success());
+    assert!(migrate.wait().expect("migrate result").success());
+    assert!(
+        !completed_early,
+        "writer completed while project lock was held"
+    );
+    let text = fs::read_to_string(config).expect("read config");
+    let value: toml::Value = text.parse().expect("valid TOML");
+    assert!(text.contains("# keep this comment"));
+    assert_eq!(value["sentinel"].as_bool(), Some(true));
+    assert_eq!(value["toolchain"]["jdk"].as_str(), Some("21"));
+    assert!(text.contains("lowercase-long-suffix"));
+}
+
+#[test]
+fn migration_lock_boundaries_and_first_creation() {
+    let temp = TempDir::new().expect("temp directory");
+    let root = temp.path();
+    fs::write(root.join("checkstyle.xml"), "<module name=\"Checker\"/>").expect("XML");
+    check_status(
+        &run(root, &["migrate", "--from", "checkstyle", "--dry-run"]),
+        0,
+    );
+    assert!(!root.join("jux.toml").exists());
+    assert!(!root.join(".jux.toml.write.lock").exists());
+    check_status(
+        &run(
+            root,
+            &[
+                "migrate",
+                "--from",
+                "checkstyle",
+                "--output",
+                "missing/jux.toml",
+            ],
+        ),
+        2,
+    );
+    assert!(!root.join("missing").exists());
+    fs::write(root.join("jux.toml"), "invalid = [").expect("invalid config");
+    check_status(&run(root, &["migrate", "--from", "checkstyle"]), 2);
+    fs::remove_file(root.join("jux.toml")).expect("remove invalid config");
+    check_status(&run(root, &["migrate", "--from", "checkstyle"]), 0);
+    assert!(root.join("jux.toml").is_file());
+    let pin = Command::new(JUX)
+        .current_dir(root)
+        .env("JUX_HOME", root.join("home"))
+        .args(["jdk", "pin", "21"])
+        .output()
+        .expect("pin");
+    check_status(&pin, 0);
+    let value: toml::Value = fs::read_to_string(root.join("jux.toml"))
+        .expect("config")
+        .parse()
+        .expect("valid TOML");
+    assert_eq!(value["toolchain"]["jdk"].as_str(), Some("21"));
+}
+
+#[cfg(unix)]
+#[test]
+fn migrate_refuses_final_symlink() {
+    let temp = TempDir::new().expect("temp directory");
+    let root = temp.path();
+    fs::write(root.join("checkstyle.xml"), "<module name=\"Checker\"/>").expect("XML");
+    fs::write(root.join("real.toml"), "# untouched\n").expect("target");
+    std::os::unix::fs::symlink("real.toml", root.join("jux.toml")).expect("symlink");
+    check_status(&run(root, &["migrate", "--from", "checkstyle"]), 2);
+    assert_eq!(
+        fs::read_to_string(root.join("real.toml")).expect("target"),
+        "# untouched\n"
+    );
+}
+
+#[test]
+fn pin_creates_missing_configuration() {
+    let temp = TempDir::new().expect("temp directory");
+    let root = temp.path();
+    let output = Command::new(JUX)
+        .current_dir(root)
+        .env("JUX_HOME", root.join("home"))
+        .args(["jdk", "pin", "21"])
+        .output()
+        .expect("pin");
+    check_status(&output, 0);
+    let value: toml::Value = fs::read_to_string(root.join("jux.toml"))
+        .expect("config")
+        .parse()
+        .expect("valid TOML");
+    assert_eq!(value["toolchain"]["jdk"].as_str(), Some("21"));
+}
+
+#[test]
 fn checkstyle_migration_preserves_existing_config_and_activates_rules() {
     let temp = TempDir::new().expect("temp directory");
     let root = temp.path();

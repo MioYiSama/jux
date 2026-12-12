@@ -47,6 +47,11 @@ pub(crate) fn run(args: &MigrateArgs) -> Result<ExitCode> {
     };
     let default_output = args.path.with_file_name("jux.toml");
     let path = args.output.as_deref().unwrap_or(&default_output);
+    let _guard = if args.dry_run {
+        None
+    } else {
+        Some(jux_cache::FileLockGuard::acquire_project_config(path)?)
+    };
     let existing = read_optional(path)?;
     let report = jux_migrate::migrate(&xml, editorconfig.as_deref(), existing.as_deref())?;
 

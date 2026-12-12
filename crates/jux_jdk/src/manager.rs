@@ -283,6 +283,8 @@ impl JdkManager {
     pub fn pin(&self, project: &Path, spec: &str) -> Result<()> {
         let _: ToolchainRequest = spec.parse()?;
         let path = project.join("jux.toml");
+        fs::create_dir_all(project)?;
+        let _guard = FileLockGuard::acquire_project_config(&path)?;
         let original = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
