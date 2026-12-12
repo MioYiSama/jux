@@ -121,6 +121,7 @@ struct CheckedFile {
 
 #[derive(Debug, Default)]
 struct Batch {
+    checked_count: usize,
     checked: Vec<CheckedFile>,
     errors: Vec<String>,
 }
@@ -308,7 +309,7 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
         if args.fix {
             io::stdout().lock().write_all(file.source.as_bytes())?;
         }
-        return report(args, vec![file], args.fix);
+        return report(args, vec![file], 1, args.fix);
     }
 
     let default = [PathBuf::from(".")];
@@ -351,8 +352,9 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
                     Ok(_) => (),
                     Err(error) => result.errors.push(error.to_string()),
                 }
-                if !result.checked.is_empty() || !result.errors.is_empty() {
+                if result.checked_count > 0 || !result.errors.is_empty() {
                     let mut batch = batch.lock().expect("lint batch lock poisoned");
+                    batch.checked_count += result.checked_count;
                     batch.checked.append(&mut result.checked);
                     batch.errors.append(&mut result.errors);
                 }
@@ -362,9 +364,10 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
     }
     let Batch {
         checked,
+        checked_count,
         mut errors,
     } = batch.into_inner().expect("lint batch lock poisoned");
-    let code = report(args, checked, false)?;
+    let code = report(args, checked, checked_count, false)?;
     if !errors.is_empty() {
         errors.sort_unstable();
         bail!("{}", errors.join("\n"));
@@ -418,10 +421,15 @@ fn collect_file(
                 return Ok(None);
             }
         }
-        worker.check(path)
+        worker.check(path).map(Some)
     })();
     match result {
-        Ok(Some(checked)) => batch.checked.push(checked),
+        Ok(Some(checked)) => {
+            batch.checked_count += 1;
+            if let Some(checked) = checked {
+                batch.checked.push(checked);
+            }
+        }
         Ok(None) => (),
         Err(error) => batch.errors.push(format!("{}: {error:#}", path.display())),
     }
@@ -438,7 +446,12 @@ impl SourceLookup for Sources {
     }
 }
 
-fn report(args: &LintArgs, mut checked: Vec<CheckedFile>, stderr: bool) -> Result<ExitCode> {
+fn report(
+    args: &LintArgs,
+    mut checked: Vec<CheckedFile>,
+    checked_count: usize,
+    stderr: bool,
+) -> Result<ExitCode> {
     checked.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut diagnostics = Vec::new();
     let mut sources = Sources::default();
@@ -476,6 +489,7 @@ fn report(args: &LintArgs, mut checked: Vec<CheckedFile>, stderr: bool) -> Resul
             args.format.into(),
             &diagnostics,
             &sources,
+            checked_count,
             color,
             &mut io::stderr().lock(),
         )?;
@@ -484,6 +498,7 @@ fn report(args: &LintArgs, mut checked: Vec<CheckedFile>, stderr: bool) -> Resul
             args.format.into(),
             &diagnostics,
             &sources,
+            checked_count,
             color,
             &mut io::stdout().lock(),
         )?;
@@ -497,6 +512,7 @@ fn render(
     format: OutputFormat,
     diagnostics: &[Diagnostic],
     sources: &Sources,
+    checked_count: usize,
     color: bool,
     out: &mut impl Write,
 ) -> io::Result<()> {
@@ -513,7 +529,7 @@ fn render(
             }
             return Ok(());
         }
-        OutputFormat::Json => render_diagnostics_json(diagnostics, sources, version),
+        OutputFormat::Json => render_diagnostics_json(diagnostics, sources, version, checked_count),
         OutputFormat::Sarif => {
             let rules: Vec<_> = jux_lint::rules()
                 .iter()

@@ -134,24 +134,7 @@ jobs:
         env:
           JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
           JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess, time
-
-          start = time.monotonic()
-          lint = subprocess.run(
-              ['target/release/jux', 'lint', '--format', 'json', os.environ['JUX_CORPUS_DIR']],
-              capture_output=True, timeout=90,
-          )
-          elapsed = time.monotonic() - start
-          if lint.returncode not in (0, 1) or lint.stderr:
-              raise SystemExit(f'lint failed ({lint.returncode}): {lint.stderr.decode(errors="replace")}')
-          report = json.loads(lint.stdout)
-          if not report['diagnostics']:
-              raise SystemExit('expected non-empty diagnostics in the pinned Java corpus')
-          print(f'Linted {os.environ["JUX_EXPECTED_FILES"]}-file corpus in {elapsed:.2f}s; '
-                f'{report["summary"]["total"]} diagnostics')
-          PY
+        run: python3 -B .github/scripts/check_lint_corpus.py
       - name: Setup JDK 21 (Temurin) for Guava test toolchain
         id: guava-java-21
         if: matrix.name == 'guava'

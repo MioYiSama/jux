@@ -5,11 +5,13 @@ use crate::{Applicability, Diagnostic, FileSpan, Severity, SourceLookup, structu
 /// Renders diagnostics as a versioned, deterministic JSON document.
 ///
 /// Coordinates are one-based; unavailable source locations are represented by null.
+/// `checked_files` is the number of successfully checked input files.
 #[must_use]
 pub fn render_diagnostics_json(
     diagnostics: &[Diagnostic],
     sources: &dyn SourceLookup,
     tool_version: &str,
+    checked_files: usize,
 ) -> String {
     let count = |severity| {
         diagnostics
@@ -38,7 +40,7 @@ pub fn render_diagnostics_json(
             "related": related, "notes": d.notes, "fixes": fixes})
     }).collect();
     json!({"schema_version": 1, "tool_version": tool_version,
-        "summary": {"total": diagnostics.len(), "error": count(Severity::Error),
+        "summary": {"checked_files": checked_files, "total": diagnostics.len(), "error": count(Severity::Error),
             "warning": count(Severity::Warning), "info": count(Severity::Info), "hint": count(Severity::Hint)},
         "diagnostics": entries}).to_string()
 }

@@ -44,8 +44,9 @@ fn non_ascii_positions_and_fixes_agree() {
         25
     );
     let diagnostics = [diagnostic];
-    let json: Value = serde_json::from_str(&render_diagnostics_json(&diagnostics, &sources, "1"))
-        .expect("valid JSON");
+    let json: Value =
+        serde_json::from_str(&render_diagnostics_json(&diagnostics, &sources, "1", 1))
+            .expect("valid JSON");
     let span = &json["diagnostics"][0]["primary_span"];
     assert_eq!(span["utf8_range"]["start"], start);
     assert_eq!(span["start"]["utf16_column"], 24);

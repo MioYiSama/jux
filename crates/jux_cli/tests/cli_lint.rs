@@ -178,6 +178,72 @@ fn default_fix_preserves_sealed_modifiers_on_disk() {
 }
 
 #[test]
+fn json_counts_checked_files_not_diagnostics() {
+    let temp = TempDir::new().expect("temp directory");
+    let root = temp.path();
+    fs::write(root.join("Clean.java"), "class Clean {}\n").expect("Java fixture");
+    fs::write(
+        root.join("Dirty.java"),
+        "class Dirty { long a = 1l, b = 2l; }\n",
+    )
+    .expect("Java fixture");
+    fs::create_dir(root.join("ignored")).expect("ignored directory");
+    fs::write(root.join("ignored/Ignored.java"), JAVA).expect("ignored fixture");
+    fs::write(root.join(".juxignore"), "ignored/\n").expect("ignore file");
+    let check = |args: &[&str], status: i32, files: u64, diagnostics: u64| {
+        let output = run(root, args);
+        check_status(&output, status);
+        let report: Value = serde_json::from_slice(&output.stdout).expect("lint JSON");
+        assert_eq!(report["summary"]["checked_files"], files);
+        assert_eq!(report["summary"]["total"], diagnostics);
+    };
+    let base = [
+        "lint", "--preset", "minimal", "--select", SUFFIX, "--format", "json",
+    ];
+    for threads in ["1", "2"] {
+        let mut args = base.to_vec();
+        args.extend(["--threads", threads, "."]);
+        check(&args, 0, 2, 2);
+        args.push("Clean.java");
+        check(&args, 0, 2, 2);
+    }
+    let mut args = base.to_vec();
+    args.push("Clean.java");
+    check(&args, 0, 1, 0);
+    args.pop();
+    args.push(".");
+    fs::remove_file(root.join("Clean.java")).expect("remove clean fixture");
+    fs::remove_file(root.join("Dirty.java")).expect("remove dirty fixture");
+    check(&args, 0, 0, 0);
+    fs::write(root.join("Dirty.java"), JAVA).expect("fix fixture");
+    let mut fix = base.to_vec();
+    fix.extend(["--fix", "Dirty.java"]);
+    check(&fix, 0, 1, 0);
+    fs::write(root.join("Bad.java"), [0xff]).expect("invalid UTF-8 fixture");
+    let mut bad = base.to_vec();
+    bad.push("Bad.java");
+    check_status(&run(root, &bad), 2);
+    let mut child = Command::new(JUX)
+        .current_dir(root)
+        .args(base)
+        .args(["--stdin-filename", "Virtual.java"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn stdin lint");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(b"class Virtual {}\n")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("read stdin lint");
+    check_status(&output, 0);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("lint JSON");
+    assert_eq!(report["summary"]["checked_files"], 1);
+}
+
+#[test]
 fn configured_walk_is_read_only_and_fix_stdin_keeps_json_off_stdout() {
     let temp = TempDir::new().expect("temp directory");
     let root = temp.path();
