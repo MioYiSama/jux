@@ -7,8 +7,7 @@ use jux_base::ReleaseTarget;
 use serde::Deserialize;
 
 use crate::model::{
-    DependencyScope, JdkDescriptor, ModuleModel, ProjectModel, SearchPathEntry, SourceRoot,
-    SourceRootKind,
+    JdkDescriptor, ModuleModel, ProjectModel, SearchPathEntry, SourceRoot, SourceRootKind,
 };
 use crate::sync::{self, SyncError};
 
@@ -117,6 +116,7 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
     // Resolve project identities only after all modules and their output directories are known.
     let mut argument_gaps = Vec::new();
     for (module, data) in modules.iter_mut().zip(&exported) {
+        let mut gaps = Vec::new();
         module.source_roots.clear();
         for (paths, kind) in [
             (&data.sources, SourceRootKind::Main),
@@ -130,21 +130,24 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
             .classpath
             .iter()
             .filter(|e| !e.module)
-            .map(|e| entry(e, &exported))
+            .map(|e| entry(e, &exported, &mut gaps))
             .collect();
-        module.ordered_processor_path =
-            data.processor.iter().map(|e| entry(e, &exported)).collect();
+        module.ordered_processor_path = data
+            .processor
+            .iter()
+            .map(|e| entry(e, &exported, &mut gaps))
+            .collect();
         module.ordered_modulepath = data
             .classpath
             .iter()
             .filter(|e| e.module)
-            .map(|e| entry(e, &exported))
+            .map(|e| entry(e, &exported, &mut gaps))
             .collect();
         module.ordered_upgrade_modulepath.clear();
         let host = model.jdks.get(&module.jdk).and_then(|jdk| jdk.feature);
-        for detail in apply_args(module, &data.args, &exported, data.release.as_deref(), host) {
-            argument_gaps.push((data.id.clone(), detail));
-        }
+        let release = data.release.as_deref();
+        gaps.extend(apply_args(module, &data.args, &exported, release, host));
+        argument_gaps.extend(gaps.into_iter().map(|gap| (data.id.clone(), gap)));
     }
     model.modules = modules;
     for (id, detail) in argument_gaps {
@@ -166,38 +169,29 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
     Ok(())
 }
 
-fn entry(value: &Entry, modules: &[GradleModule]) -> SearchPathEntry {
-    if let Some(module) = value
-        .project
-        .as_ref()
-        .and_then(|id| modules.iter().find(|m| &m.id == id))
-    {
-        return SearchPathEntry::ModuleOutput {
-            module_id: module.id.clone(),
-            classes_dir: module
+fn entry(value: &Entry, modules: &[GradleModule], gaps: &mut Vec<String>) -> SearchPathEntry {
+    let owner = modules
+        .iter()
+        .find(|module| {
+            module
                 .output
-                .first()
-                .cloned()
-                .unwrap_or_else(|| value.path.clone()),
-            scope: DependencyScope::Compile,
-        };
-    }
-    external(&value.path)
-}
-
-fn external(path: &Path) -> SearchPathEntry {
-    SearchPathEntry::ExternalJar {
-        jar: path.to_path_buf(),
-        logical_filename: path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        sha256: None,
-        sources_jar: None,
-        scope: DependencyScope::Compile,
-        coordinates: None,
-    }
+                .iter()
+                .chain(&module.test_output)
+                .any(|path| path == &value.path)
+        })
+        .or_else(|| {
+            value
+                .project
+                .as_ref()
+                .and_then(|id| modules.iter().find(|module| &module.id == id))
+        });
+    let (entry, gap) = sync::search_entry(
+        &value.path,
+        Path::new(""),
+        owner.map(|module| module.id.as_str()),
+    );
+    gaps.extend(gap);
+    entry
 }
 
 fn apply_args(
@@ -274,6 +268,7 @@ fn apply_args(
                             module: false,
                         },
                         modules,
+                        &mut gaps,
                     )
                 })
                 .collect();

@@ -201,7 +201,8 @@ fn heterogeneous_classpath_survives_json_and_matches_javac() {
     let ordered = json!([
         {"kind":"external_jar","jar":"a.jar","logical_filename":"original-a.jar","scope":"compile"},
         {"kind":"module_output","module_id":"middle","classes_dir":"middle","scope":"compile"},
-        {"kind":"external_jar","jar":"b.jar","logical_filename":"original-b.jar","scope":"compile"}
+        {"kind":"external_jar","jar":"b.jar","logical_filename":"original-b.jar","scope":"compile"},
+        {"kind":"external_jar","jar":"a.jar","logical_filename":"original-a.jar","scope":"compile"}
     ]);
     let module = &mut model.modules[0];
     module.ordered_classpath = serde_json::from_value(ordered.clone()).expect("search slots");
@@ -222,7 +223,7 @@ fn heterogeneous_classpath_survives_json_and_matches_javac() {
         matches!(x_winner.origin, Origin::ExternalJar { slot: 0, ref logical_filename, .. } if logical_filename == "original-a.jar")
     );
     assert!(
-        matches!(x.shadowed.as_slice(), [candidate] if matches!(candidate.origin, Origin::ModuleOutput { slot: 1, .. }))
+        matches!(x.shadowed.as_slice(), [directory, duplicate] if matches!(directory.origin, Origin::ModuleOutput { slot: 1, .. }) && matches!(duplicate.origin, Origin::ExternalJar { slot: 3, .. }))
     );
     assert!(matches!(
         y_winner.origin,
@@ -246,7 +247,7 @@ fn heterogeneous_classpath_survives_json_and_matches_javac() {
 
     let main = root.join("Use.java");
     fs::write(&main, "class Use { public static void main(String[] a) { System.out.printf(\"%d,%d\", probe.X.VALUE, probe.Y.VALUE); } }").expect("write consumer");
-    let cp = env::join_paths([a, middle, b]).expect("javac classpath");
+    let cp = env::join_paths([&a, &middle, &b, &a]).expect("javac classpath");
     run(Command::new(tool("javac"))
         .args(["--release", "8", "-classpath"])
         .arg(cp)

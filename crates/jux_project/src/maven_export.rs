@@ -6,9 +6,7 @@ use std::process::Command;
 use jux_base::ReleaseTarget;
 
 use crate::discover::{XmlNode, parse_xml};
-use crate::model::{
-    DependencyScope, ModuleModel, ProjectModel, SearchPathEntry, SourceRoot, SourceRootKind,
-};
+use crate::model::{ModuleModel, ProjectModel, SearchPathEntry, SourceRoot, SourceRootKind};
 use crate::sync::{self, SyncError};
 
 #[derive(Default)]
@@ -41,15 +39,31 @@ pub(crate) fn export(model: &mut ProjectModel) -> Result<(), SyncError> {
     for (index, config) in configs.into_iter().enumerate() {
         let id = model.modules[index].id.clone();
         if let Some(view) = views.iter().find(|v| v.id == id) {
-            let cp = view.classpath.iter().map(|p| map_entry(p, model)).collect();
+            let cp = view
+                .classpath
+                .iter()
+                .map(|p| map_entry(p, model, &model.modules[index].root, &mut failures, &id))
+                .collect();
             let mp = view
                 .modulepath
                 .iter()
-                .map(|p| map_entry(p, model))
+                .map(|p| map_entry(p, model, &model.modules[index].root, &mut failures, &id))
                 .collect();
-            let processor = view.processor.iter().map(|p| map_entry(p, model)).collect();
-            let upgrade = view.upgrade.iter().map(|p| map_entry(p, model)).collect();
-            let boot = view.boot.iter().map(|p| map_entry(p, model)).collect();
+            let processor = view
+                .processor
+                .iter()
+                .map(|p| map_entry(p, model, &model.modules[index].root, &mut failures, &id))
+                .collect();
+            let upgrade = view
+                .upgrade
+                .iter()
+                .map(|p| map_entry(p, model, &model.modules[index].root, &mut failures, &id))
+                .collect();
+            let boot = view
+                .boot
+                .iter()
+                .map(|p| map_entry(p, model, &model.modules[index].root, &mut failures, &id))
+                .collect();
             let module = &mut model.modules[index];
             module.ordered_classpath = cp;
             module.ordered_modulepath = mp;
@@ -350,31 +364,70 @@ fn parse_compiler_options(line: &str, view: &mut View) {
     }
 }
 
-fn map_entry(path: &Path, model: &ProjectModel) -> SearchPathEntry {
-    if let Some(module) = model.modules.iter().find(|m| {
-        path == m.output_dirs.main
-            || path == m.output_dirs.test
-            || (path.parent() == Some(m.root.join("target").as_path())
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with(&m.name)))
-    }) {
-        return SearchPathEntry::ModuleOutput {
-            module_id: module.id.clone(),
-            classes_dir: module.output_dirs.main.clone(),
-            scope: DependencyScope::Compile,
-        };
+fn map_entry(
+    path: &Path,
+    model: &ProjectModel,
+    root: &Path,
+    failures: &mut Vec<(String, String)>,
+    id: &str,
+) -> SearchPathEntry {
+    let key = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let owner = model.modules.iter().find(|module| {
+        [&module.output_dirs.main, &module.output_dirs.test]
+            .iter()
+            .any(|output| {
+                let output = if output.is_absolute() {
+                    (*output).clone()
+                } else {
+                    module.root.join(output)
+                };
+                key == output
+            })
+    });
+    let (entry, gap) = sync::search_entry(path, root, owner.map(|module| module.id.as_str()));
+    if let Some(gap) = gap {
+        failures.push((id.to_owned(), gap));
     }
-    SearchPathEntry::ExternalJar {
-        jar: path.to_path_buf(),
-        logical_filename: path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        sha256: None,
-        sources_jar: None,
-        scope: DependencyScope::Compile,
-        coordinates: None,
+    entry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_entry;
+    use crate::model::SearchPathEntry;
+    use std::fs;
+
+    #[test]
+    fn compiler_slots_preserve_output_and_archive_paths() {
+        let temp = tempfile::tempdir().expect("temporary project");
+        let root = temp.path();
+        let mut model = crate::discover::detached(root, None).expect("detached project");
+        let module = &mut model.modules[0];
+        module.id = "library".into();
+        module.name = "library".into();
+        module.root = root.to_path_buf();
+        module.output_dirs.main = root.join("target/classes");
+        module.output_dirs.test = root.join("target/test-classes");
+        fs::create_dir_all(root.join("target/classes")).expect("main output");
+        fs::create_dir_all(root.join("target/test-classes")).expect("test output");
+        let archive = root.join("target/library-third-party.jar");
+        fs::write(&archive, []).expect("archive fixture");
+        let mut failures = Vec::new();
+        for path in [
+            root.join("target/classes"),
+            root.join("target/test-classes"),
+        ] {
+            assert!(
+                matches!(map_entry(&path, &model, root, &mut failures, "library"), SearchPathEntry::ModuleOutput { module_id, classes_dir, .. } if module_id == "library" && classes_dir == path)
+            );
+        }
+        assert!(
+            matches!(map_entry(&archive, &model, root, &mut failures, "library"), SearchPathEntry::ExternalJar { jar, logical_filename, .. } if jar == archive && logical_filename == "library-third-party.jar")
+        );
+        assert!(failures.is_empty(), "unexpected gaps: {failures:?}");
     }
 }

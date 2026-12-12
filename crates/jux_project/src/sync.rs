@@ -62,6 +62,58 @@ pub(crate) fn clear_static_resolution_gaps(model: &mut ProjectModel) {
     }
 }
 
+pub(crate) fn search_entry(
+    path: &Path,
+    root: &Path,
+    owner: Option<&str>,
+) -> (crate::model::SearchPathEntry, Option<String>) {
+    use crate::model::{DependencyScope, SearchPathEntry};
+    let key = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let jar = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"));
+    if key.is_dir() || (!jar && owner.is_some() && !key.is_file()) {
+        return (
+            SearchPathEntry::ModuleOutput {
+                module_id: owner.unwrap_or("standalone").to_owned(),
+                classes_dir: path.to_path_buf(),
+                scope: DependencyScope::Compile,
+            },
+            owner.is_none().then(|| {
+                format!(
+                    "directory {} has no representable project ownership",
+                    path.display()
+                )
+            }),
+        );
+    }
+    let gap = (!jar && !key.is_file()).then(|| {
+        format!(
+            "search path {} has unconfirmed physical kind",
+            path.display()
+        )
+    });
+    (
+        SearchPathEntry::ExternalJar {
+            jar: path.to_path_buf(),
+            logical_filename: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            sha256: None,
+            sources_jar: None,
+            scope: DependencyScope::Compile,
+            coordinates: None,
+        },
+        gap,
+    )
+}
+
 pub(crate) fn executable(root: &Path, wrapper: &str, fallback: &str) -> std::path::PathBuf {
     #[cfg(windows)]
     let wrapper = format!(

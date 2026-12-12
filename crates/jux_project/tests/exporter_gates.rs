@@ -176,6 +176,75 @@ fn gradle_sync_preserves_dynamic_source_gap() {
 }
 
 #[test]
+fn exported_slots_keep_physical_identity() {
+    let _gradle = GRADLE_GATE.lock().expect("Gradle gate lock poisoned");
+    let temp = tempfile::tempdir().expect("temporary project");
+    put(
+        temp.path(),
+        "settings.gradle",
+        "rootProject.name = 'gate'\ninclude 'lib'\n",
+    );
+    put(
+        temp.path(),
+        "build.gradle",
+        "plugins { id 'java' }\ntasks.compileJava.classpath = files('a.jar', 'prebuilt', 'directory.jar', project(':lib').layout.buildDirectory.dir('classes/extra'), 'lib/build/libs/lib.jar', 'lib/target/lib-third-party.jar', 'unknown')\n",
+    );
+    put(
+        temp.path(),
+        "lib/build.gradle",
+        "plugins { id 'java' }\nsourceSets.main.output.classesDirs.from(layout.buildDirectory.dir('classes/extra'))\n",
+    );
+    for file in [
+        "a.jar",
+        "lib/build/libs/lib.jar",
+        "lib/target/lib-third-party.jar",
+    ] {
+        put(temp.path(), file, "");
+    }
+    fs::create_dir(temp.path().join("prebuilt")).expect("create prebuilt directory");
+    fs::create_dir(temp.path().join("directory.jar")).expect("create directory with jar suffix");
+    let model = sync(temp.path(), None).expect("real Gradle export succeeds");
+    let root = model
+        .modules
+        .iter()
+        .find(|module| module.id == ":")
+        .expect("root Java module");
+    let actual: Vec<_> = root
+        .ordered_classpath
+        .iter()
+        .map(|entry| match entry {
+            SearchPathEntry::ModuleOutput { classes_dir, .. } => (classes_dir.clone(), true),
+            SearchPathEntry::ExternalJar { jar, .. } => (jar.clone(), false),
+            other => panic!("unexpected search slot: {other:?}"),
+        })
+        .collect();
+    // Gradle reports paths relative to its resolved project directory. Resolve only
+    // the existing fixture root so even ungenerated slot names remain comparable.
+    let project_root = fs::canonicalize(temp.path()).expect("canonical fixture root");
+    let expected: Vec<_> = [
+        ("a.jar", false),
+        ("prebuilt", true),
+        ("directory.jar", true),
+        ("lib/build/classes/extra", true),
+        ("lib/build/libs/lib.jar", false),
+        ("lib/target/lib-third-party.jar", false),
+        ("unknown", false),
+    ]
+    .into_iter()
+    .map(|(p, dir)| (project_root.join(p), dir))
+    .collect();
+    assert_eq!(actual, expected, "physical kind and ordered paths");
+    assert_eq!(model.completeness.status, CompletenessStatus::Partial);
+    assert!(
+        model
+            .completeness
+            .gaps
+            .iter()
+            .any(|gap| gap.detail.contains("unconfirmed physical kind"))
+    );
+}
+
+#[test]
 fn gradle_sync_keeps_interleaved_project_and_file_dependencies() {
     let _gradle = GRADLE_GATE.lock().expect("Gradle gate lock poisoned");
     let temp = tempfile::tempdir().expect("temporary project");
@@ -216,34 +285,26 @@ fn gradle_sync_keeps_interleaved_project_and_file_dependencies() {
     let oracle: Vec<_> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.strip_prefix("GATE_PATH="))
-        .map(|path| {
-            let path = Path::new(path);
-            if path.starts_with("lib") {
-                "lib".to_owned()
-            } else {
-                path.file_name()
-                    .expect("classpath filename")
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        })
+        .map(std::path::PathBuf::from)
         .collect();
+    let fixture_root = fs::canonicalize(temp.path()).expect("canonical fixture root");
     let actual: Vec<_> = root
         .ordered_classpath
         .iter()
-        .map(|entry| match entry {
-            SearchPathEntry::ExternalJar {
-                logical_filename, ..
-            } => logical_filename.clone(),
-            SearchPathEntry::ModuleOutput { module_id, .. } => {
-                module_id.trim_start_matches(':').to_owned()
-            }
-            _ => panic!("unexpected search path entry"),
+        .map(|entry| {
+            let path = match entry {
+                SearchPathEntry::ExternalJar { jar, .. } => jar,
+                SearchPathEntry::ModuleOutput { classes_dir, .. } => classes_dir,
+                _ => panic!("unexpected search path entry"),
+            };
+            path.strip_prefix(&fixture_root)
+                .expect("fixture path")
+                .to_path_buf()
         })
         .collect();
     assert_eq!(
         oracle,
-        ["a.jar", "lib", "b.jar"],
+        ["a.jar", "lib/build/classes/java/main", "b.jar"].map(std::path::PathBuf::from),
         "oracle must exercise mixed slots"
     );
     assert_eq!(
