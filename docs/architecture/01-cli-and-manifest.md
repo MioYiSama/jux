@@ -12,6 +12,8 @@
 
 ### 1.1 命令拓扑总览
 
+> 以下为目标态设计，包含尚未实现的命令；当前可用命令与入门示例见[项目 README](../../README.md)。
+
 | 命令组 | 核心子命令 | 功能定位 | 是否触发 JVM |
 | :--- | :--- | :--- | :--- |
 | **JDK 管理** | `jux jdk install / list / use / pin / uninstall / path` | 自动拉取、校验、切换本地 JDK 与预览通道 | 否 |
@@ -298,6 +300,8 @@ flowchart TD
 ```
 
 ### 4.2 `jux-project.json` 核心契约 Schema
+
+> 以下格式 1 为目标态设计，当前仅支持实验性格式 0；可运行用法见[项目 README](../../README.md)。
 
 `jux metadata --format-version 1` 与手工/Bazel 生成的 `jux-project.json` 共用同一份严格版本化的 JSON Schema：
 
