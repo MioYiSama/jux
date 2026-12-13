@@ -982,6 +982,7 @@ name = "jux_build"
 version = "0.4.0"
 dependencies = [
  "blake3",
+ "dunce",
  "jux_base",
  "jux_cache",
  "jux_classfile",
@@ -1031,6 +1032,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
+ "dunce",
  "ignore",
  "jux_base",
  "jux_build",

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+dunce.workspace = true
 jux_base.workspace = true
 jux_cache.workspace = true
 jux_classfile.workspace = true

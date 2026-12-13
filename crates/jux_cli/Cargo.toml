@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+dunce.workspace = true
 ignore.workspace = true
 jux_base.workspace = true
 jux_build.workspace = true

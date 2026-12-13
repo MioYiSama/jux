@@ -463,7 +463,8 @@ fn entry_paths(
     Ok(paths)
 }
 fn path_arg(paths: &[PathBuf]) -> Result<String, BuildError> {
-    std::env::join_paths(paths)
+    // The JVM's classpath URL loader does not handle Windows verbatim paths.
+    std::env::join_paths(paths.iter().map(|path| dunce::simplified(path)))
         .map_err(|e| invalid(e.to_string()))?
         .into_string()
         .map_err(|_| invalid("non-UTF-8 search path"))
@@ -1320,7 +1321,7 @@ pub fn run_tests(
         "-classpath".into(),
         path_arg(&paths)?,
         "dev.jux.testrunner.TestRunner".into(),
-        path_text(classes)?.into(),
+        path_text(dunce::simplified(classes))?.into(),
         options.filter.unwrap_or("").into(),
     ]);
     let sequence = NEXT_ARGFILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

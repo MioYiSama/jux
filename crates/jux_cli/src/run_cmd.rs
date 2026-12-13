@@ -337,7 +337,7 @@ pub(crate) fn valid_main(main: &str) -> Result<()> {
 }
 
 pub(crate) fn paths_arg(paths: &[PathBuf]) -> Result<String> {
-    env::join_paths(paths)?
+    env::join_paths(paths.iter().map(|path| dunce::simplified(path)))?
         .into_string()
         .map_err(|_| anyhow::anyhow!("Java search path is not valid UTF-8"))
 }

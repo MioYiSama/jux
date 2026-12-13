@@ -176,5 +176,26 @@ public class InvocationTest {
     let junit = report(root, &[], 1);
     assert_eq!(junit["executed_invocations"], tests);
     assert_eq!(junit["failed"], failures);
+
+    let sources = root.join("app/src/main/java/gate");
+    fs::create_dir_all(&sources)?;
+    fs::write(
+        sources.join("Main.java"),
+        "package gate; public class Main { public static void main(String[] args) { System.out.println(Library.value()); } }",
+    )?;
+    let launch = output(
+        jux(root).args([
+            "run",
+            "--package",
+            "gate:app",
+            "--main",
+            "gate.Main",
+            "--no-daemon",
+            "--offline",
+            "--locked",
+        ]),
+        0,
+    );
+    assert_eq!(String::from_utf8_lossy(&launch.stdout).trim(), "42");
     Ok(())
 }

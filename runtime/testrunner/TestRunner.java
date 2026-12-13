@@ -111,9 +111,11 @@ public final class TestRunner {
         for (Object child : (Set<?>)invoke(descriptor, "getChildren")) n += count(child);
         return n;
     }
-    private static void junit4(Path root) throws Exception {
+    private static boolean junit4(Path root) throws Exception {
+        Class<?> core;
+        try { core = Class.forName("org.junit.runner.JUnitCore"); }
+        catch (ClassNotFoundException ignored) { return false; }
         Class<?> request = Class.forName("org.junit.runner.Request");
-        Class<?> core = Class.forName("org.junit.runner.JUnitCore");
         try (Stream<Path> paths = Files.walk(root)) {
             for (Path file : paths.filter(p -> p.toString().endsWith(".class") && !p.getFileName().toString().contains("$")).sorted().collect(Collectors.toList())) {
                 String name = root.relativize(file).toString().replace(File.separatorChar, '.');
@@ -131,6 +133,7 @@ public final class TestRunner {
                 for (Object failure : (List<?>)invoke(result, "getFailures")) failures.add(failure.toString());
             }
         }
+        return true;
     }
     public static void main(String[] args) throws Exception {
         if (args.length < 1) throw new IllegalArgumentException("expected test classes directory");
@@ -138,9 +141,8 @@ public final class TestRunner {
         boolean platform = false;
         try { Class.forName("org.junit.platform.engine.TestEngine"); platform = true; } catch (ClassNotFoundException ignored) { }
         boolean vintage = platform && platform(root);
-        if (!vintage) {
-            try { Class.forName("org.junit.runner.JUnitCore"); junit4(root); }
-            catch (ClassNotFoundException ignored) { if (!platform) throw new IllegalStateException("no JUnit engine or JUnit 4 found"); }
+        if (!vintage && !junit4(root) && !platform) {
+            throw new IllegalStateException("no JUnit engine or JUnit 4 found");
         }
         System.out.println("{\"discovered_tests\":" + discovered + ",\"executed_invocations\":" + executed + ",\"passed\":" + passed + ",\"failed\":" + failed + ",\"skipped\":" + skipped + ",\"aborted\":" + aborted + ",\"failures\":[" + failures.stream().map(TestRunner::json).collect(Collectors.joining(",")) + "]}");
         if (failed != 0) System.exit(1);
