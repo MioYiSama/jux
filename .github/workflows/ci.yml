@@ -33,6 +33,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
+  dependency-health:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: Dependency health
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install dependency tools
+        run: |
+          cargo install cargo-deny --locked --version '=0.22.3'
+          cargo install cargo-audit --locked --version '=0.23.0'
+          cargo deny --version
+          cargo audit --version
+      - name: Report duplicate dependencies
+        run: cargo tree --locked --workspace --duplicates
+      - name: Check dependency policies
+        if: always() && !cancelled()
+        run: cargo deny --locked check bans sources
+      - name: Audit dependencies
+        if: always() && !cancelled()
+        run: cargo audit --file Cargo.lock
+
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: Fuzz (${{ matrix.target }})

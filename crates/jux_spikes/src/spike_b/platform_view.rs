@@ -179,7 +179,7 @@ fn lookup_in_ct_sym(
 
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx)?;
-        let name = entry.name();
+        let name = entry.name()?;
         if !name.ends_with(&suffix) {
             continue;
         }
