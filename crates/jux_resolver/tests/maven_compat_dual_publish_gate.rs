@@ -169,7 +169,7 @@ fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
         ("test", &maven.graph.test_runtime),
     ] {
         let out = temp.path().join(format!("{scope}.classpath"));
-        let status = Command::new("mvn")
+        let status = Command::new(if cfg!(windows) { "mvn.cmd" } else { "mvn" })
             .args(["--batch-mode", "-f"])
             .arg(&pom)
             .arg(format!("-DincludeScope={scope}"))
