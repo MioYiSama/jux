@@ -70,7 +70,7 @@ jobs:
       matrix:
         target: [fuzz_lexer, fuzz_parser, fuzz_classfile, fuzz_manifest, fuzz_maven]
     env:
-      CARGO_FUZZ_VERSION: "0.13.1"
+      CARGO_FUZZ_VERSION: "0.13.2"
       FUZZ_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
