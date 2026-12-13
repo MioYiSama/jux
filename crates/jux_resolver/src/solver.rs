@@ -429,9 +429,9 @@ fn role_graph(
             continue;
         }
         if pending.depth > 0
-            && let Some(over) = management.iter().find(|m| {
-                m.group == dep.group && m.artifact == dep.artifact && m.classifier == dep.classifier
-            })
+            && let Some(over) = management
+                .iter()
+                .find(|m| m.management_key() == dep.management_key())
         {
             if over.version.is_some() {
                 dep.version.clone_from(&over.version);
@@ -683,9 +683,10 @@ fn resolve_module_with_exports(
     for dependency in dependencies.iter_mut().chain(&mut processors) {
         if let Dependency::External(dep) = dependency
             && dep.version.is_none()
-            && let Some(managed) = request.management.iter().find(|m| {
-                m.group == dep.group && m.artifact == dep.artifact && m.classifier == dep.classifier
-            })
+            && let Some(managed) = request
+                .management
+                .iter()
+                .find(|m| m.management_key() == dep.management_key())
         {
             dep.version.clone_from(&managed.version);
         }
@@ -1075,24 +1076,13 @@ fn lock_target(
                 version,
             };
             for managed in poms.resolve(&coord)?.dependency_management {
-                if !request.management.iter().any(|old| {
-                    old.group == managed.group
-                        && old.artifact == managed.artifact
-                        && old.classifier == managed.classifier
-                }) {
-                    request.management.push(managed);
-                }
-            }
-        }
-        for dep in &mut request.dependencies {
-            if let Dependency::External(dep) = dep
-                && dep.version.is_none()
-                && let Some(managed) = request
+                if !request
                     .management
                     .iter()
-                    .find(|m| m.group == dep.group && m.artifact == dep.artifact)
-            {
-                dep.version.clone_from(&managed.version);
+                    .any(|old| old.management_key() == managed.management_key())
+                {
+                    request.management.push(managed);
+                }
             }
         }
         requests.insert(module.id.clone(), request);

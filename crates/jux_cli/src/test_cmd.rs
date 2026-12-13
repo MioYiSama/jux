@@ -44,6 +44,12 @@ pub(crate) fn run(args: &TestArgs) -> Result<ExitCode> {
         build_cmd::Target::Test,
     )?;
     let total = test_workspace(&build, args)?;
+    if let Some(filter) = &args.filter
+        && filter.contains('#')
+        && total.discovered_tests == 0
+    {
+        anyhow::bail!("no tests discovered for selection {filter}");
+    }
     let mut out = io::stdout().lock();
     match args.format {
         Format::Json => {
@@ -132,7 +138,7 @@ fn test_module(
             build
                 .dirs
                 .build_cache_dir()
-                .join("test/v1")
+                .join("test/v2")
                 .join(format!("{key}.json")),
         )
     } else {
@@ -141,6 +147,7 @@ fn test_module(
     if let Some(path) = &cache
         && let Ok(bytes) = fs::read(path)
         && let Ok(report) = serde_json::from_slice::<TestSuiteReport>(&bytes)
+        && report.executed_invocations > 0
         && report.failed == 0
         && report.aborted == 0
     {
@@ -160,6 +167,7 @@ fn test_module(
         },
     )?;
     if let Some(path) = &cache
+        && report.executed_invocations > 0
         && report.failed == 0
         && report.aborted == 0
     {
@@ -192,7 +200,7 @@ fn test_key(
     paths: &[PathBuf],
     filter: Option<&str>,
 ) -> Result<Digest> {
-    let mut hash = DigestHasher::new_domain("jux.test-result.v1");
+    let mut hash = DigestHasher::new_domain("jux.test-result.v2");
     let options = &module.manifest.test;
     hash.update_bytes(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update_bytes(build.jdk.home.as_os_str().as_encoded_bytes());

@@ -27,7 +27,11 @@ public final class TestRunner {
     }
     private static boolean test(Object descriptor) throws Exception { return (boolean) invoke(descriptor, "isTest"); }
     private static Object proxy(Class<?> iface, InvocationHandler handler) { return Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, handler); }
-    private static boolean platform(Path root) throws Exception {
+    private static final class Providers {
+        boolean any;
+        boolean vintage;
+    }
+    private static Providers platform(Path root) throws Exception {
         Class<?> engineType = Class.forName("org.junit.platform.engine.TestEngine");
         Class<?> selector = Class.forName("org.junit.platform.engine.discovery.DiscoverySelectors");
         Object selectors;
@@ -94,24 +98,25 @@ public final class TestRunner {
             return null;
         });
         Class<?> executionRequest = Class.forName("org.junit.platform.engine.ExecutionRequest");
-        boolean vintage = false;
+        Providers providers = new Providers();
         for (Object engine : ServiceLoader.load(engineType)) {
+            providers.any = true;
             String id = (String)engineType.getMethod("getId").invoke(engine);
-            if (id.equals("junit-vintage")) vintage = true;
+            if (id.equals("junit-vintage")) providers.vintage = true;
             Object uid = uniqueId.getMethod("forEngine", String.class).invoke(null, id);
             Object descriptor = engineType.getMethod("discover", requestType, uniqueId).invoke(engine, request, uid);
             discovered += count(descriptor);
             Object execution = executionRequest.getConstructor(Class.forName("org.junit.platform.engine.TestDescriptor"), listenerType, configuration).newInstance(descriptor, listener, config);
             engineType.getMethod("execute", executionRequest).invoke(engine, execution);
         }
-        return vintage;
+        return providers;
     }
     private static long count(Object descriptor) throws Exception {
         long n = test(descriptor) ? 1 : 0;
         for (Object child : (Set<?>)invoke(descriptor, "getChildren")) n += count(child);
         return n;
     }
-    private static boolean junit4(Path root) throws Exception {
+    private static boolean junit4(Path root, String selectedClass, String methodName) throws Exception {
         Class<?> core;
         try { core = Class.forName("org.junit.runner.JUnitCore"); }
         catch (ClassNotFoundException ignored) { return false; }
@@ -120,13 +125,22 @@ public final class TestRunner {
             for (Path file : paths.filter(p -> p.toString().endsWith(".class") && !p.getFileName().toString().contains("$")).sorted().collect(Collectors.toList())) {
                 String name = root.relativize(file).toString().replace(File.separatorChar, '.');
                 name = name.substring(0, name.length() - 6);
-                if (filter != null && !name.contains(filter)) continue;
+                if (selectedClass != null ? !name.equals(selectedClass) : filter != null && !name.contains(filter)) continue;
                 Class<?> type = Class.forName(name, false, Thread.currentThread().getContextClassLoader());
-                boolean candidate = false;
-                for (Method method : type.getMethods()) for (java.lang.annotation.Annotation a : method.getAnnotations()) if (a.annotationType().getName().equals("org.junit.Test")) candidate = true;
+                boolean candidate = false, methodExists = methodName == null;
+                for (Method method : type.getMethods()) {
+                    for (java.lang.annotation.Annotation a : method.getAnnotations()) {
+                        if (a.annotationType().getName().equals("org.junit.Test")) {
+                            candidate = true;
+                            if (method.getName().equals(methodName)) methodExists = true;
+                        }
+                    }
+                }
                 for (java.lang.annotation.Annotation a : type.getAnnotations()) if (a.annotationType().getName().equals("org.junit.runner.RunWith")) candidate = true;
-                if (!candidate || Modifier.isAbstract(type.getModifiers())) continue;
-                Object req = request.getMethod("aClass", Class.class).invoke(null, type);
+                if (!candidate || !methodExists || Modifier.isAbstract(type.getModifiers())) continue;
+                Object req = methodName == null
+                    ? request.getMethod("aClass", Class.class).invoke(null, type)
+                    : request.getMethod("method", Class.class, String.class).invoke(null, type, methodName);
                 Object result = core.getMethod("run", request).invoke(core.getConstructor().newInstance(), req);
                 int runs = (int)invoke(result, "getRunCount"), errors = (int)invoke(result, "getFailureCount"), ignored = (int)invoke(result, "getIgnoreCount");
                 discovered += runs + ignored; executed += runs; failed += errors; passed += runs - errors; skipped += ignored;
@@ -138,11 +152,17 @@ public final class TestRunner {
     public static void main(String[] args) throws Exception {
         if (args.length < 1) throw new IllegalArgumentException("expected test classes directory");
         Path root = Paths.get(args[0]); filter = args.length > 1 && !args[1].isEmpty() ? args[1] : null;
-        boolean platform = false;
-        try { Class.forName("org.junit.platform.engine.TestEngine"); platform = true; } catch (ClassNotFoundException ignored) { }
-        boolean vintage = platform && platform(root);
-        if (!vintage && !junit4(root) && !platform) {
-            throw new IllegalStateException("no JUnit engine or JUnit 4 found");
+        int separator = filter == null ? -1 : filter.indexOf('#');
+        String selectedClass = separator < 0 ? null : filter.substring(0, separator);
+        String methodName = separator < 0 ? null : filter.substring(separator + 1);
+        boolean matchesRoot = selectedClass == null || Files.isRegularFile(root.resolve(selectedClass.replace('.', File.separatorChar) + ".class"));
+        if (matchesRoot) {
+            boolean hasPlatform = false;
+            try { Class.forName("org.junit.platform.engine.TestEngine"); hasPlatform = true; } catch (ClassNotFoundException ignored) { }
+            Providers providers = hasPlatform ? platform(root) : new Providers();
+            if (!providers.vintage && !junit4(root, selectedClass, methodName) && !providers.any) {
+                throw new IllegalStateException("no JUnit engine or JUnit 4 found");
+            }
         }
         System.out.println("{\"discovered_tests\":" + discovered + ",\"executed_invocations\":" + executed + ",\"passed\":" + passed + ",\"failed\":" + failed + ",\"skipped\":" + skipped + ",\"aborted\":" + aborted + ",\"failures\":[" + failures.stream().map(TestRunner::json).collect(Collectors.joining(",")) + "]}");
         if (failed != 0) System.exit(1);

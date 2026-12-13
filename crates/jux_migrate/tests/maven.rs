@@ -216,3 +216,106 @@ fn cyclic_and_missing_properties_produce_diagnostics() {
         assert!(migrate_maven_workspace(&dir.path().join("pom.xml")).is_err());
     }
 }
+
+#[test]
+fn conditional_profile_reactor_and_default_control() {
+    let dir = TempDir::new().expect("temporary directory");
+    let dep = "<dependency><groupId>external</groupId><artifactId>lib</artifactId><version>1</version></dependency>";
+    let profile = |id: &str, activation: &str, body: String| {
+        format!("<profile><id>{id}</id><activation>{activation}</activation>{body}</profile>")
+    };
+    let root_profiles = [
+        profile(
+            "matching-arch",
+            "<os><arch>!never-an-architecture</arch></os>",
+            format!("<dependencies>{dep}</dependencies>"),
+        ),
+        profile(
+            "nonmatching-os",
+            "<os><name>never-an-os</name></os>",
+            format!(
+                "<dependencyManagement><dependencies>{dep}</dependencies></dependencyManagement>"
+            ),
+        ),
+        profile(
+            "jdk",
+            "<jdk>!never-a-jdk</jdk>",
+            format!(
+                "<dependencies>{}</dependencies>",
+                dep.replace(
+                    "<artifactId>lib</artifactId>",
+                    "<artifactId>jdk-lib</artifactId>"
+                )
+            ),
+        ),
+        profile(
+            "default",
+            "<activeByDefault>true</activeByDefault>",
+            format!("<dependencies>{dep}</dependencies>"),
+        ),
+    ]
+    .join("");
+    write(
+        dir.path(),
+        "pom.xml",
+        &format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging><modules><module>child</module></modules><profiles>{root_profiles}</profiles></project>"
+        ),
+    );
+    write(
+        dir.path(),
+        "child/pom.xml",
+        &format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>child</artifactId><profiles>{}</profiles></project>",
+            profile(
+                "child-os",
+                "<os><name>never-an-os</name></os>",
+                format!("<dependencies>{dep}</dependencies>")
+            )
+        ),
+    );
+    let plan = migrate_maven_workspace(&dir.path().join("pom.xml")).expect("migration");
+    let expected = [
+        "module g:root: profile jdk in g:root:1",
+        "module g:root: profile matching-arch in g:root:1",
+        "module g:root: profile nonmatching-os in g:root:1",
+        "module g:child: profile jdk in g:root:1",
+        "module g:child: profile matching-arch in g:root:1",
+        "module g:child: profile nonmatching-os in g:root:1",
+        "module g:child: profile child-os in g:child:1",
+    ];
+    assert_eq!(
+        plan.unmapped_plugins.len(),
+        expected.len(),
+        "{:?}",
+        plan.unmapped_plugins
+    );
+    for prefix in expected {
+        assert_eq!(
+            plan.unmapped_plugins
+                .iter()
+                .filter(|warning| warning.starts_with(prefix)
+                    && warning.contains("host-specific dependency selection"))
+                .count(),
+            1,
+            "{prefix}: {:?}",
+            plan.unmapped_plugins
+        );
+    }
+}
+
+#[test]
+fn conditional_profile_default_only_is_not_reported() {
+    let dir = TempDir::new().expect("temporary directory");
+    write(
+        dir.path(),
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>plain</artifactId><version>1</version><profiles><profile><id>default</id><activation><activeByDefault>true</activeByDefault></activation><dependencies><dependency><groupId>external</groupId><artifactId>lib</artifactId><version>1</version></dependency></dependencies></profile></profiles></project>",
+    );
+    let plan = migrate_maven_workspace(&dir.path().join("pom.xml")).expect("plain migration");
+    assert!(
+        plan.unmapped_plugins.is_empty(),
+        "{:?}",
+        plan.unmapped_plugins
+    );
+}

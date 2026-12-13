@@ -95,6 +95,230 @@ fn report(root: &Path, extras: &[&str], exit: i32) -> Value {
     serde_json::from_slice(&result.stdout).expect("parse jux test report")
 }
 
+fn migrate(root: &Path) -> String {
+    output(jux(root).args(["migrate", "--from", "maven"]), 0);
+    let workspace = jux_manifest::LoadedWorkspace::load(root).expect("load migrated workspace");
+    workspace
+        .modules
+        .iter()
+        .find(|module| module.root.ends_with("app"))
+        .expect("app module")
+        .id
+        .clone()
+}
+
+fn pure(root: &Path) -> io::Result<()> {
+    let path = root.join("app/jux.toml");
+    let manifest = fs::read_to_string(&path)?;
+    fs::write(path, format!("{manifest}\n[test]\npure = true\n"))
+}
+
+#[test]
+fn runner_contract_missing_engine_is_launcher_error() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(
+        root,
+        "<groupId>org.junit.platform</groupId><artifactId>junit-platform-engine</artifactId><version>1.11.3</version>",
+        "package gate; public class InvocationTest {}",
+    )?;
+    let package = migrate(root);
+    pure(root)?;
+    let result = output(
+        jux(root).args(["test", "--no-daemon", "--cache", "--package", &package]),
+        2,
+    );
+    assert!(
+        root.join("app/target/test-classes/gate/InvocationTest.class")
+            .is_file()
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no JUnit engine or JUnit 4 found"));
+    assert!(!root.join("tool-home/cache/build/test/v2").exists());
+    Ok(())
+}
+
+#[test]
+fn runner_contract_junit4_method_and_cache() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(
+        root,
+        "<groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>",
+        r#"package gate;
+import org.junit.Test;
+public class InvocationTest {
+  @Test public void passing() {}
+  @Test public void failing() { org.junit.Assert.fail("expected failure"); }
+}"#,
+    )?;
+    let package = migrate(root);
+    pure(root)?;
+    let workspace = report(root, &[], 1);
+    assert_eq!(workspace["executed_invocations"], 2);
+    let control = report(root, &["--package", &package], 1);
+    assert!(
+        root.join("app/target/test-classes/gate/InvocationTest.class")
+            .is_file()
+    );
+    assert_eq!(control["executed_invocations"], 2);
+    let passing = report(
+        root,
+        &[
+            "--package",
+            &package,
+            "--filter",
+            "gate.InvocationTest#passing",
+            "--cache",
+        ],
+        0,
+    );
+    assert_eq!(passing["executed_invocations"], 1);
+    assert_eq!(passing["passed"], 1);
+    let cache = root.join("tool-home/cache/build/test/v2");
+    let entries = fs::read_dir(&cache)?.collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(entries.len(), 1);
+    let mut cached = passing.clone();
+    cached["failures"] = serde_json::json!(["cache-reuse-marker"]);
+    fs::write(entries[0].path(), serde_json::to_vec(&cached)?)?;
+    assert_eq!(
+        report(
+            root,
+            &[
+                "--package",
+                &package,
+                "--filter",
+                "gate.InvocationTest#passing",
+                "--cache"
+            ],
+            0
+        ),
+        cached
+    );
+    let failing = report(
+        root,
+        &[
+            "--package",
+            &package,
+            "--filter",
+            "gate.InvocationTest#failing",
+        ],
+        1,
+    );
+    assert_eq!(failing["executed_invocations"], 1);
+    assert_eq!(failing["failed"], 1);
+    assert_eq!(
+        report(
+            root,
+            &["--package", &package, "--filter", "InvocationTest"],
+            1
+        )["executed_invocations"],
+        2
+    );
+    for selector in [
+        "gate.InvocationTest#absent",
+        "gate.InvocationTest#toString",
+        "gate.Missing#passing",
+    ] {
+        for _ in 0..2 {
+            output(
+                jux(root).args([
+                    "test",
+                    "--no-daemon",
+                    "--cache",
+                    "--package",
+                    &package,
+                    "--filter",
+                    selector,
+                ]),
+                2,
+            );
+        }
+    }
+    assert_eq!(fs::read_dir(cache)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn runner_contract_platform_and_junit4_fallback() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(
+        root,
+        "<groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>",
+        "package gate; public class InvocationTest { @org.junit.Test public void passing() {} }",
+    )?;
+    let pom = root.join("app/pom.xml");
+    let text = fs::read_to_string(&pom)?;
+    fs::write(&pom, text.replace("</dependencies>", "<dependency><groupId>org.junit.platform</groupId><artifactId>junit-platform-engine</artifactId><version>1.11.3</version><scope>test</scope></dependency></dependencies>"))?;
+    let package = migrate(root);
+    assert_eq!(
+        report(
+            root,
+            &[
+                "--package",
+                &package,
+                "--filter",
+                "gate.InvocationTest#passing"
+            ],
+            0
+        )["executed_invocations"],
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn runner_contract_mixed_engines_method_runs_once() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(
+        root,
+        "<groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>",
+        "package gate; public class InvocationTest { @org.junit.Test public void passing() {} }",
+    )?;
+    let pom = root.join("app/pom.xml");
+    let text = fs::read_to_string(&pom)?;
+    fs::write(&pom, text.replace("</dependencies>", "<dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.11.3</version><scope>test</scope></dependency><dependency><groupId>org.junit.vintage</groupId><artifactId>junit-vintage-engine</artifactId><version>5.11.3</version><scope>test</scope></dependency></dependencies>"))?;
+    let package = migrate(root);
+    let selected = report(
+        root,
+        &[
+            "--package",
+            &package,
+            "--filter",
+            "gate.InvocationTest#passing",
+        ],
+        0,
+    );
+    assert_eq!(selected["executed_invocations"], 1);
+    Ok(())
+}
+
+#[test]
+fn runner_contract_platform_method_across_modules() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(
+        root,
+        "<groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.11.3</version>",
+        "package gate; public class InvocationTest { @org.junit.jupiter.api.Test void passing() {} }",
+    )?;
+    let other = root.join("lib/src/test/java/gate");
+    fs::create_dir_all(&other)?;
+    fs::write(
+        other.join("OtherTest.java"),
+        "package gate; public class OtherTest {}",
+    )?;
+    migrate(root);
+    let selected = report(root, &["--filter", "gate.InvocationTest#passing"], 0);
+    assert_eq!(selected["executed_invocations"], 1);
+    assert!(
+        root.join("lib/target/test-classes/gate/OtherTest.class")
+            .is_file()
+    );
+    Ok(())
+}
+
 #[test]
 fn junit_platform_runs_all_twenty_parameters_dynamic_tests_and_changed_external_state()
 -> io::Result<()> {
@@ -250,5 +474,37 @@ public class InvocationTest {
         0,
     );
     assert_eq!(String::from_utf8_lossy(&launch.stdout).trim(), "42");
+    Ok(())
+}
+
+#[test]
+fn conditional_profile_cli_warning() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>gate</groupId><artifactId>profile</artifactId><version>1</version><profiles><profile><id>other-os</id><activation><os><name>never-an-os</name></os></activation><dependencies><dependency><groupId>external</groupId><artifactId>lib</artifactId><version>1</version></dependency></dependencies></profile></profiles></project>",
+    )?;
+    let preview = output(
+        jux(root).args(["migrate", "--from", "maven", "--dry-run"]),
+        0,
+    );
+    let stdout = String::from_utf8_lossy(&preview.stdout);
+    let stderr = String::from_utf8_lossy(&preview.stderr);
+    assert!(stdout.contains("[package]"), "{stdout}");
+    assert!(!stdout.contains("host-specific dependency selection"));
+    assert!(
+        stderr.contains("profile other-os in gate:profile:1")
+            && stderr.contains("host-specific dependency selection"),
+        "{stderr}"
+    );
+    assert!(!root.join("jux.toml").exists());
+    fs::write(root.join("jux.toml"), "# retained comment\n")?;
+    let actual = output(jux(root).args(["migrate", "--from", "maven"]), 0);
+    let actual_stderr = String::from_utf8_lossy(&actual.stderr);
+    assert_eq!(stderr, actual_stderr);
+    let manifest = fs::read_to_string(root.join("jux.toml"))?;
+    assert!(manifest.contains("# retained comment"));
+    let _: toml::Value = toml::from_str(&manifest).expect("parse manifest");
     Ok(())
 }

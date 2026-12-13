@@ -114,13 +114,10 @@ impl Provider<'_> {
                 continue;
             }
             if managed
-                && let Some(override_dep) = self.management.iter().find(|m| {
-                    m.group == dep.group
-                        && m.artifact == dep.artifact
-                        && m.classifier == dep.classifier
-                        && m.kind.as_deref().unwrap_or("jar")
-                            == dep.kind.as_deref().unwrap_or("jar")
-                })
+                && let Some(override_dep) = self
+                    .management
+                    .iter()
+                    .find(|m| m.management_key() == dep.management_key())
             {
                 if override_dep.version.is_some() {
                     dep.version.clone_from(&override_dep.version);

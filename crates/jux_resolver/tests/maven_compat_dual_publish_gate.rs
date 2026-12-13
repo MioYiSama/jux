@@ -267,6 +267,289 @@ fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
 }
 
 #[test]
+fn bom_identity_direct_variants() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    let group = "identity.fixture";
+    for version in ["1", "2", "3"] {
+        publish(&repo, group, "item", version, "");
+        for classifier in ["special", "tests"] {
+            let bytes = format!("{version}-{classifier}");
+            let path = repo.join(format!(
+                "identity/fixture/item/{version}/item-{version}-{classifier}.jar"
+            ));
+            fs::write(&path, &bytes).expect("write classified artifact");
+            fs::write(
+                format!("{}.sha256", path.display()),
+                Sha256Digest::hash(bytes.as_bytes()).to_string(),
+            )
+            .expect("write checksum");
+        }
+    }
+    let client = RepositoryClient::new(
+        vec![Repository {
+            id: "fixture".into(),
+            url: file_url(&repo),
+            releases: true,
+            snapshots: false,
+        }],
+        temp.path().join("cache"),
+    )
+    .expect("create client");
+    let managed = [
+        MavenDependency {
+            group: group.into(),
+            artifact: "item".into(),
+            version: Some("1".into()),
+            ..MavenDependency::default()
+        },
+        MavenDependency {
+            group: group.into(),
+            artifact: "item".into(),
+            version: Some("2".into()),
+            classifier: Some("special".into()),
+            ..MavenDependency::default()
+        },
+        MavenDependency {
+            group: group.into(),
+            artifact: "item".into(),
+            version: Some("3".into()),
+            kind: Some("test-jar".into()),
+            ..MavenDependency::default()
+        },
+    ];
+    for reverse in [false, true] {
+        let mut management = managed.to_vec();
+        if reverse {
+            management.reverse();
+        }
+        for (kind, classifier, expected) in [
+            (None, None, "item-1.jar"),
+            (Some("jar"), None, "item-1.jar"),
+            (None, Some("special"), "item-2-special.jar"),
+            (Some("test-jar"), None, "item-3-tests.jar"),
+        ] {
+            let dep = MavenDependency {
+                group: group.into(),
+                artifact: "item".into(),
+                kind: kind.map(str::to_owned),
+                classifier: classifier.map(str::to_owned),
+                ..MavenDependency::default()
+            };
+            let request = ModuleRequest {
+                id: "root".into(),
+                dependencies: vec![Dependency::External(dep)],
+                management: management.clone(),
+                ..ModuleRequest::default()
+            };
+            let resolution = resolve_module(&client, ResolutionProfile::MavenCompat, &request)
+                .expect("resolve managed variant");
+            assert_eq!(
+                names(&resolution.graph.runtime),
+                [expected],
+                "kind {kind:?}, classifier {classifier:?}, reverse {reverse}"
+            );
+        }
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the gate compares the same BOM fixture across resolvers and Maven"
+)]
+fn bom_identity_workspace_and_maven() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    let group = "identity.workspace";
+    for version in ["1", "2", "3"] {
+        publish(&repo, group, "item", version, "");
+        for classifier in ["special", "tests", "other"] {
+            let bytes = format!("{version}-{classifier}");
+            let path = repo.join(format!(
+                "identity/workspace/item/{version}/item-{version}-{classifier}.jar"
+            ));
+            fs::write(&path, &bytes).expect("write classified jar");
+            fs::write(
+                format!("{}.sha256", path.display()),
+                Sha256Digest::hash(bytes.as_bytes()).to_string(),
+            )
+            .expect("write checksum");
+        }
+    }
+    publish(
+        &repo,
+        group,
+        "parent",
+        "1",
+        &edge(group, "item", "1", "<type>test-jar</type>"),
+    );
+    publish(
+        &repo,
+        group,
+        "other-parent",
+        "1",
+        &edge(group, "item", "2", "<classifier>other</classifier>"),
+    );
+    let rows = [
+        edge(group, "item", "1", ""),
+        edge(group, "item", "2", "<classifier>special</classifier>"),
+        edge(group, "item", "3", "<type>test-jar</type>"),
+    ];
+    for (bom, reverse) in [("bom-a", false), ("bom-b", true)] {
+        let dir = repo.join(format!("identity/workspace/{bom}/1"));
+        fs::create_dir_all(&dir).expect("create BOM directory");
+        let mut ordered = rows.clone();
+        if reverse {
+            ordered.reverse();
+        }
+        fs::write(dir.join(format!("{bom}-1.pom")), format!("<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>{bom}</artifactId><version>1</version><packaging>pom</packaging><dependencyManagement><dependencies>{}</dependencies></dependencyManagement></project>", ordered.join(""))).expect("write BOM");
+    }
+    for (bom, variant, extra, expected) in [
+        ("bom-a", "plain", "", "item-1.jar"),
+        ("bom-b", "plain", "", "item-1.jar"),
+        (
+            "bom-a",
+            "classified",
+            "classifier='special'",
+            "item-2-special.jar",
+        ),
+        (
+            "bom-b",
+            "classified",
+            "classifier='special'",
+            "item-2-special.jar",
+        ),
+        ("bom-a", "test", "ext='test-jar'", "item-3-tests.jar"),
+        ("bom-b", "test", "ext='test-jar'", "item-3-tests.jar"),
+        ("bom-a", "explicit", "version='2'", "item-2.jar"),
+        ("bom-a", "missing", "classifier='unmatched'", ""),
+    ] {
+        let project = temp.path().join(format!("{bom}-{variant}"));
+        fs::create_dir(&project).expect("create project");
+        fs::write(project.join("jux.toml"), format!("[package]\nname='app'\n[workspace]\nresolver='maven-compat'\n[dependencies]\n'{group}:item'={{ {extra} }}\n[boms]\n'{group}:{bom}'='1'\n[[repositories]]\nid='fixture'\nurl='{}'\n", file_url(&repo))).expect("write manifest");
+        let workspace = LoadedWorkspace::load(&project).expect("load workspace");
+        let dirs = JuxDirs::from_root(project.join("home")).expect("isolated cache");
+        let lock = jux_resolver::resolve_workspace(&workspace, &dirs);
+        if variant == "missing" {
+            assert!(lock.is_err(), "unmatched classifier borrowed a version");
+            continue;
+        }
+        let lock = lock.expect("resolve workspace");
+        let lock =
+            Lockfile::from_toml(&lock.to_toml().expect("serialize lock")).expect("reload lock");
+        let graph = jux_resolver::restore_locked_module(
+            &lock,
+            &workspace.modules[0].id,
+            &CasStore::new(dirs.cas_dir()),
+        )
+        .expect("restore lock");
+        assert_eq!(names(&graph.runtime), [expected], "{bom} {variant}");
+        if bom == "bom-a" && matches!(variant, "classified" | "test") {
+            let extra_xml = if variant == "classified" {
+                "<classifier>special</classifier>"
+            } else {
+                "<type>test-jar</type>"
+            };
+            let pom = project.join("pom.xml");
+            fs::write(&pom, format!("<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>root</artifactId><version>1</version><repositories><repository><id>fixture</id><url>{}</url></repository></repositories><dependencyManagement><dependencies>{}</dependencies></dependencyManagement><dependencies><dependency><groupId>{group}</groupId><artifactId>item</artifactId>{extra_xml}</dependency></dependencies></project>", file_url(&repo), edge(group, bom, "1", "<type>pom</type><scope>import</scope>"))).expect("write Maven project");
+            let out = project.join("classpath");
+            let status = Command::new(if cfg!(windows) { "mvn.cmd" } else { "mvn" })
+                .args(["--batch-mode", "-f"])
+                .arg(&pom)
+                .arg(format!(
+                    "-Dmaven.repo.local={}",
+                    temp.path().join("m2").display()
+                ))
+                .arg(format!("-Dmdep.outputFile={}", out.display()))
+                .arg("org.apache.maven.plugins:maven-dependency-plugin:3.6.1:build-classpath")
+                .status()
+                .expect("run Maven");
+            assert!(status.success(), "Maven failed for {variant}");
+            let classpath = fs::read_to_string(out).expect("read Maven classpath");
+            let expected_maven: Vec<_> = std::env::split_paths(classpath.trim())
+                .map(|path| {
+                    path.file_name()
+                        .expect("classpath filename")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            assert_eq!(
+                names(&graph.runtime),
+                expected_maven,
+                "Maven {variant} classpath"
+            );
+        }
+    }
+    let client = RepositoryClient::new(
+        vec![Repository {
+            id: "fixture".into(),
+            url: file_url(&repo),
+            releases: true,
+            snapshots: false,
+        }],
+        temp.path().join("direct-cache"),
+    )
+    .expect("create client");
+    let management = jux_maven::EffectivePomResolver::new(&client)
+        .resolve(&jux_maven::ArtifactCoord {
+            group: group.into(),
+            artifact: "bom-a".into(),
+            version: "1".into(),
+        })
+        .expect("resolve BOM")
+        .dependency_management;
+    for profile in [ResolutionProfile::MavenCompat, ResolutionProfile::PubGrub] {
+        let request = ModuleRequest {
+            id: "root".into(),
+            dependencies: vec![dep(group, "parent", "1", "compile")],
+            processors: vec![Dependency::External(MavenDependency {
+                group: group.into(),
+                artifact: "item".into(),
+                kind: Some("test-jar".into()),
+                ..MavenDependency::default()
+            })],
+            management: management.clone(),
+            ..ModuleRequest::default()
+        };
+        let resolved = resolve_module(&client, profile, &request)
+            .expect("resolve managed transitive and processor");
+        assert_eq!(
+            names(&resolved.graph.runtime),
+            ["parent-1.jar", "item-3-tests.jar"]
+        );
+        assert_eq!(names(&resolved.graph.processor), ["item-3-tests.jar"]);
+        let other = ModuleRequest {
+            id: "root".into(),
+            dependencies: vec![dep(group, "other-parent", "1", "compile")],
+            management: management.clone(),
+            ..ModuleRequest::default()
+        };
+        let resolved =
+            resolve_module(&client, profile, &other).expect("resolve unrelated classifier");
+        assert_eq!(
+            names(&resolved.graph.runtime),
+            ["other-parent-1.jar", "item-2-other.jar"]
+        );
+        let classified = ModuleRequest {
+            id: "root".into(),
+            dependencies: vec![Dependency::External(MavenDependency {
+                group: group.into(),
+                artifact: "item".into(),
+                classifier: Some("special".into()),
+                ..MavenDependency::default()
+            })],
+            management: management.clone(),
+            ..ModuleRequest::default()
+        };
+        let resolved =
+            resolve_module(&client, profile, &classified).expect("resolve classified variant");
+        assert_eq!(names(&resolved.graph.runtime), ["item-2-special.jar"]);
+    }
+}
+
+#[test]
 fn one_lock_restores_all_supported_native_classifier_targets_offline() {
     let temp = tempfile::tempdir().expect("create fixture directory");
     let repo = temp.path().join("repo");

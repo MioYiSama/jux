@@ -213,6 +213,52 @@ fn clean_parity_source_case(
 }
 
 #[test]
+fn snapshot_damage_rebuilds_cleanly() {
+    let incremental = tempfile::tempdir().expect("incremental workspace");
+    let clean = tempfile::tempdir().expect("clean workspace");
+    let root = incremental.path();
+    let plan = fixture(root, "class A { static class Inner {} }", None);
+    let clean_plan = fixture(clean.path(), "class A { static class Inner {} }", None);
+    let dirs = JuxDirs::from_root(root.join("jux-home")).expect("dirs");
+    let clean_dirs = JuxDirs::from_root(clean.path().join("jux-home")).expect("clean dirs");
+    let jdk = jdk();
+    assert_eq!(
+        build(&plan, &jdk, None, &dirs)
+            .expect("initial build")
+            .stats
+            .javac_modules_invoked,
+        1
+    );
+    let namespace = dirs.build_cache_dir().join("v2");
+    let shard = fs::read_dir(namespace)
+        .expect("shards")
+        .next()
+        .expect("shard")
+        .expect("entry")
+        .path();
+    let snapshot = fs::read_dir(shard)
+        .expect("snapshots")
+        .map(|e| e.expect("entry").path())
+        .find(|p| p.is_dir())
+        .expect("snapshot");
+    let class = snapshot.join("tree/classes/A.class");
+    let mut bytes = fs::read(&class).expect("snapshot class");
+    bytes[0] ^= 1;
+    fs::write(class, bytes).expect("damage snapshot");
+    fs::remove_dir_all(root.join("target")).expect("remove managed outputs and state");
+    let rebuilt = build(&plan, &jdk, None, &dirs).expect("rebuild damaged snapshot");
+    assert_eq!(rebuilt.stats.javac_modules_invoked, 1);
+    let clean_result = build(&clean_plan, &jdk, None, &clean_dirs).expect("clean build");
+    assert_eq!(clean_result.stats.javac_modules_invoked, 1);
+    assert_eq!(inventory(root), inventory(clean.path()));
+    fs::remove_dir_all(root.join("target")).expect("remove managed outputs and state");
+    let restored = build(&plan, &jdk, None, &dirs).expect("restore repaired snapshot");
+    assert_eq!(restored.stats.javac_modules_invoked, 0);
+    assert!(restored.stats.cache_hits > 0);
+    assert_eq!(inventory(root), inventory(clean.path()));
+}
+
+#[test]
 fn clean_parity_deleted_source() {
     clean_parity_source_case(
         "class A {}",

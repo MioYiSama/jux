@@ -39,7 +39,7 @@ jux build --locked
 jux test --locked --format json
 ```
 
-迁移会报告无法直接转换的 Maven 插件和带过滤规则或重映射路径的资源目录；这些配置需要手工迁移。提交 `jux.lock` 以固定版本、校验和和搜索路径顺序。若 POM 按 OS 或架构选择依赖，锁文件会分别记录 Linux、macOS 和 Windows 的 x86_64 / aarch64 搜索路径。`jux sync --locked` 按锁文件填充缓存，`jux build --locked --offline` 只使用本地数据。`jux test` 默认每次运行测试；只有 `[test] pure = true` 且显式传入 `--cache` 时才可复用通过结果。`jux task --list` 显示已声明任务，`jux clean` 删除项目内的受管构建产物。
+迁移会报告无法直接转换的 Maven 插件和带过滤规则或重映射路径的资源目录；这些配置需要手工迁移。迁移会按当前主机选择依赖，并提示受条件 profile 影响的配置，请手工检查其他目标平台的依赖选择。提交 `jux.lock` 以固定版本、校验和和搜索路径顺序。若 POM 按 OS 或架构选择依赖，锁文件会分别记录 Linux、macOS 和 Windows 的 x86_64 / aarch64 搜索路径。`jux sync --locked` 按锁文件填充缓存，`jux build --locked --offline` 只使用本地数据。`jux test` 默认每次运行测试；只有 `[test] pure = true` 且显式传入 `--cache` 时才可复用通过结果。`jux task --list` 显示已声明任务，`jux clean` 删除项目内的受管构建产物。
 
 用 `jux run --main com.example.App -- arg` 启动项目，或用 `jux run Script.java arg` 运行带 `/// jux` 依赖头的单文件脚本。`jux x group:artifact:version arg` 解析 Maven 应用及其运行期传递依赖，可用 `--resolver maven-compat` 采用 Maven 的版本调解规则；`jux jdk setup-proxies` 同时安装可直接调用的 `juxx` 别名。
 

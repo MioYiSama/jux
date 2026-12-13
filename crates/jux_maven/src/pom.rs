@@ -2,7 +2,7 @@ use crate::{ArtifactCoord, ExclusionPattern, MavenError, RepositoryClient};
 use quick_xml::{Reader, events::Event};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::Path,
 };
@@ -419,6 +419,14 @@ pub struct EffectivePom {
     pub build: Build,
     /// Reactor module paths.
     pub modules: Vec<String>,
+    conditional_profiles: BTreeSet<(String, String)>,
+    managed_conditional_profiles: BTreeSet<(String, String)>,
+}
+impl EffectivePom {
+    /// Returns owning POM coordinates and profile IDs whose dependencies depend on the host.
+    pub fn conditional_dependency_profiles(&self) -> &BTreeSet<(String, String)> {
+        &self.conditional_profiles
+    }
 }
 /// Resolves effective POMs using a repository and optional local parents.
 pub struct EffectivePomResolver<'a> {
@@ -436,13 +444,17 @@ impl std::fmt::Debug for EffectivePomResolver<'_> {
             .finish_non_exhaustive()
     }
 }
-fn key(d: &Dependency) -> (&str, &str, &str, &str) {
-    (
-        &d.group,
-        &d.artifact,
-        d.kind.as_deref().unwrap_or("jar"),
-        d.classifier.as_deref().unwrap_or(""),
-    )
+impl Dependency {
+    /// Maven management identity, defaulting an absent type to jar and classifier to empty.
+    #[must_use]
+    pub fn management_key(&self) -> (&str, &str, &str, &str) {
+        (
+            &self.group,
+            &self.artifact,
+            self.kind.as_deref().unwrap_or("jar"),
+            self.classifier.as_deref().unwrap_or(""),
+        )
+    }
 }
 fn interpolate(s: &str, props: &BTreeMap<String, String>) -> Result<String, MavenError> {
     let mut value = s.to_owned();
@@ -506,7 +518,10 @@ fn interp_dep(d: &mut Dependency, p: &BTreeMap<String, String>) -> Result<(), Ma
 }
 fn merge_deps(target: &mut Vec<Dependency>, incoming: Vec<Dependency>) {
     for d in incoming {
-        if !target.iter().any(|x| key(x) == key(&d)) {
+        if !target
+            .iter()
+            .any(|x| x.management_key() == d.management_key())
+        {
             target.push(d);
         }
     }
@@ -747,6 +762,27 @@ impl<'a> EffectivePomResolver<'a> {
         let group = interpolate(&group, &props)?;
         let artifact = interpolate(&raw.artifact, &props)?;
         let version = interpolate(&version, &props)?;
+        let mut conditional_profiles = parent
+            .as_ref()
+            .map_or_else(BTreeSet::new, |p| p.conditional_profiles.clone());
+        let mut managed_conditional_profiles = parent
+            .as_ref()
+            .map_or_else(BTreeSet::new, |p| p.managed_conditional_profiles.clone());
+        for profile in &raw.profiles {
+            if profile.os_family.is_some()
+                || profile.os_name.is_some()
+                || profile.arch.is_some()
+                || profile.jdk.is_some()
+            {
+                let owner = || (format!("{group}:{artifact}:{version}"), profile.id.clone());
+                if !profile.dependencies.is_empty() || !profile.dependency_management.is_empty() {
+                    conditional_profiles.insert(owner());
+                }
+                if !profile.dependency_management.is_empty() {
+                    managed_conditional_profiles.insert(owner());
+                }
+            }
+        }
         for p in active {
             raw.dependencies.extend(p.dependencies);
             raw.dependency_management.extend(p.dependency_management);
@@ -776,6 +812,8 @@ impl<'a> EffectivePomResolver<'a> {
                     .ok_or_else(|| MavenError::Invalid("BOM import has no version".into()))?,
             };
             let b = self.resolve_coord(&c, seen)?;
+            conditional_profiles.extend(b.managed_conditional_profiles.iter().cloned());
+            managed_conditional_profiles.extend(b.managed_conditional_profiles);
             merge_deps(&mut management, b.dependency_management);
         }
         if let Some(p) = &parent {
@@ -783,7 +821,10 @@ impl<'a> EffectivePomResolver<'a> {
             merge_deps(&mut raw.dependencies, p.dependencies.clone());
         }
         for d in &mut raw.dependencies {
-            if let Some(m) = management.iter().find(|m| key(m) == key(d)) {
+            if let Some(m) = management
+                .iter()
+                .find(|m| m.management_key() == d.management_key())
+            {
                 if d.version.is_none() {
                     d.version.clone_from(&m.version);
                 }
@@ -883,6 +924,8 @@ impl<'a> EffectivePomResolver<'a> {
             build_template,
             build,
             modules: raw.modules,
+            conditional_profiles,
+            managed_conditional_profiles,
         })
     }
 }

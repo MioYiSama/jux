@@ -30,7 +30,7 @@ pub struct MavenMigrationFile {
 pub struct MavenMigrationPlan {
     /// Manifests to publish, beginning with the root manifest.
     pub files: Vec<MavenMigrationFile>,
-    /// Explicit Maven plugins that require manual review.
+    /// Maven configuration and host-specific selections that require manual review.
     pub unmapped_plugins: Vec<String>,
 }
 
@@ -635,6 +635,12 @@ pub fn migrate_maven_workspace(pom_path: &Path) -> Result<MavenMigrationPlan, Mi
     for (index, p) in projects.iter().enumerate() {
         if index != 0 && p.node.value("packaging") == Some("pom") {
             continue;
+        }
+        for (owner, profile) in p.effective.conditional_dependency_profiles() {
+            unmapped.insert(format!(
+                "module {}:{}: profile {profile} in {owner}: host-specific dependency selection; review selections on other targets",
+                p.group, p.artifact
+            ));
         }
         let base = p.path.parent().unwrap_or(Path::new("."));
         let path = base.join("jux.toml");
