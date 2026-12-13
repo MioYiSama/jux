@@ -117,7 +117,7 @@ impl Settings {
         }
         let text = fs::read_to_string(path)?;
         let entries: BTreeMap<String, Credentials> = toml::from_str(&text)
-            .map_err(|e| MavenError::Invalid(format!("invalid credentials: {e}")))?;
+            .map_err(|_| MavenError::Invalid(format!("invalid credentials: {}", path.display())))?;
         self.servers.extend(entries);
         Ok(())
     }

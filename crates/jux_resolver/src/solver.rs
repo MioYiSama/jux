@@ -67,7 +67,15 @@ enum Role {
     Processor,
 }
 
-fn visible(role: Role, scope: &str) -> bool {
+fn visible(profile: ResolutionProfile, role: Role, scope: &str) -> bool {
+    if profile == ResolutionProfile::MavenCompat
+        && matches!(role, Role::TestCompile | Role::TestRuntime)
+    {
+        return matches!(
+            scope,
+            "compile" | "provided" | "runtime" | "test" | "system"
+        );
+    }
     match role {
         Role::Compile => matches!(scope, "compile" | "provided" | "system"),
         Role::Runtime | Role::Processor => matches!(scope, "compile" | "runtime"),
@@ -231,7 +239,7 @@ fn role_graph(
                     Dependency::External(d) => d.scope.as_deref().unwrap_or("compile"),
                     Dependency::Module { scope, .. } => scope,
                 };
-                visible(role, scope)
+                visible(profile, role, scope)
             })
             .cloned()
             .collect();
@@ -272,8 +280,8 @@ fn role_graph(
                         }
                         Dependency::Module { scope, .. } => scope,
                     };
-                    let Some(scope) =
-                        transitive_scope(&scope, child_scope).filter(|scope| visible(role, scope))
+                    let Some(scope) = transitive_scope(&scope, child_scope)
+                        .filter(|scope| visible(profile, role, scope))
                     else {
                         continue;
                     };
@@ -323,7 +331,7 @@ fn role_graph(
             Dependency::External(d) => d.scope.as_deref().unwrap_or("compile"),
             Dependency::Module { scope, .. } => scope,
         };
-        if visible(role, scope) {
+        if visible(profile, role, scope) {
             queue.push_back(Pending {
                 dep: dep.clone(),
                 exclusions: Vec::new(),
@@ -367,7 +375,7 @@ fn role_graph(
                         None => continue,
                     }
                 };
-                if !visible(role, &scope) {
+                if !visible(profile, role, &scope) {
                     continue;
                 }
                 let key = format!("module:{module_id}");
@@ -443,7 +451,7 @@ fn role_graph(
                 None => continue,
             }
         };
-        if !visible(role, &scope) {
+        if !visible(profile, role, &scope) {
             continue;
         }
         let key = format!(

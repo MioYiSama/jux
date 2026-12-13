@@ -71,14 +71,70 @@ pub fn restore_locked_module_for_target(
     os: &str,
     arch: &str,
 ) -> Result<ResolvedGraph, ResolveError> {
-    let module = lock
-        .target_modules(os, arch)
-        .iter()
-        .find(|m| m.id == module_id)
-        .ok_or_else(|| {
-            ResolveError::Invalid(format!("module {module_id} is not in the lockfile"))
-        })?;
-    restore_module(lock, module, cas, os, arch)
+    RestoreSession::for_target(lock, cas, os, arch).restore(module_id)
+}
+
+/// Verifies each digest once during a single workspace restoration pass.
+///
+/// Create a fresh session for each pass. The cache contents must not change during a pass.
+#[derive(Debug)]
+pub struct RestoreSession<'a> {
+    lock: &'a Lockfile,
+    cas: &'a CasStore,
+    os: &'a str,
+    arch: &'a str,
+    verified: std::collections::HashSet<Sha256Digest>,
+}
+
+impl<'a> RestoreSession<'a> {
+    /// Creates a session for the current host target.
+    pub fn new(lock: &'a Lockfile, cas: &'a CasStore) -> Self {
+        Self::for_target(lock, cas, std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// Creates a session for a fixed target.
+    pub fn for_target(lock: &'a Lockfile, cas: &'a CasStore, os: &'a str, arch: &'a str) -> Self {
+        Self {
+            lock,
+            cas,
+            os,
+            arch,
+            verified: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Restores a module, verifying any digest not yet verified in this session.
+    ///
+    /// # Errors
+    /// Returns an error for invalid references or missing or corrupt artifacts.
+    pub fn restore(&mut self, module_id: &str) -> Result<ResolvedGraph, ResolveError> {
+        let cas = self.cas;
+        self.restore_with(module_id, &mut |digest| cas.has_verified_jar(digest))
+    }
+
+    fn restore_with(
+        &mut self,
+        module_id: &str,
+        verify: &mut impl FnMut(Sha256Digest) -> std::io::Result<bool>,
+    ) -> Result<ResolvedGraph, ResolveError> {
+        let module = self
+            .lock
+            .target_modules(self.os, self.arch)
+            .iter()
+            .find(|m| m.id == module_id)
+            .ok_or_else(|| {
+                ResolveError::Invalid(format!("module {module_id} is not in the lockfile"))
+            })?;
+        restore_module(
+            self.lock,
+            module,
+            self.cas,
+            self.os,
+            self.arch,
+            &mut self.verified,
+            verify,
+        )
+    }
 }
 
 fn restore_module(
@@ -87,8 +143,9 @@ fn restore_module(
     cas: &CasStore,
     os: &str,
     arch: &str,
+    verified: &mut std::collections::HashSet<Sha256Digest>,
+    verify: &mut impl FnMut(Sha256Digest) -> std::io::Result<bool>,
 ) -> Result<ResolvedGraph, ResolveError> {
-    let mut verified = std::collections::HashSet::new();
     let mut restore = |entries: &[String]| -> Result<Vec<ResolvedEntry>, ResolveError> {
         entries
             .iter()
@@ -145,7 +202,7 @@ fn restore_module(
                         ResolveError::Invalid(format!("invalid digest for {entry}: {e}"))
                     })?;
                 if !verified.contains(&digest) {
-                    if !cas.has_verified_jar(digest)? {
+                    if !verify(digest)? {
                         return Err(ResolveError::Invalid(format!(
                             "locked artifact {entry} is not in the verified cache"
                         )));
@@ -176,4 +233,77 @@ fn restore_module(
         test_runtime: restore(&module.test_runtime)?,
         processor: restore(&module.processor)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jux_manifest::{LockArtifact, LockPackage};
+
+    #[test]
+    fn verification_scales_with_unique_digests() {
+        let temp = tempfile::tempdir().expect("create cache");
+        let cas = CasStore::new(temp.path());
+        let first = cas.put_jar_bytes(b"first", None).expect("store first");
+        let second = cas.put_jar_bytes(b"second", None).expect("store second");
+        let mut lock = Lockfile {
+            package: vec![LockPackage {
+                id: "g:a:1".into(),
+                group: "g".into(),
+                artifact: "a".into(),
+                version: "1".into(),
+                artifacts: [first, second]
+                    .into_iter()
+                    .map(|digest| LockArtifact {
+                        ext: "jar".into(),
+                        sha256: digest.to_string(),
+                        ..LockArtifact::default()
+                    })
+                    .collect(),
+                ..LockPackage::default()
+            }],
+            ..Lockfile::default()
+        };
+        lock.module = (0..20)
+            .map(|i| LockModule {
+                id: i.to_string(),
+                compile: vec![format!("pkg:g:a:1@{first}"), format!("pkg:g:a:1@{second}")],
+                ..LockModule::default()
+            })
+            .collect();
+        for modules in [1, 20] {
+            for _ in 0..2 {
+                let mut count = 0;
+                let mut session = RestoreSession::new(&lock, &cas);
+                for i in 0..modules {
+                    session
+                        .restore_with(&i.to_string(), &mut |digest| {
+                            count += 1;
+                            cas.has_verified_jar(digest)
+                        })
+                        .expect("restore graph");
+                }
+                assert_eq!(count, 2);
+            }
+        }
+        std::fs::remove_file(cas.jar_path(first)).expect("remove first");
+        let mut session = RestoreSession::new(&lock, &cas);
+        let mut count = 0;
+        assert!(
+            session
+                .restore_with("0", &mut |digest| {
+                    count += 1;
+                    cas.has_verified_jar(digest)
+                })
+                .is_err()
+        );
+        cas.put_jar_bytes(b"first", None).expect("repair first");
+        session
+            .restore_with("0", &mut |digest| {
+                count += 1;
+                cas.has_verified_jar(digest)
+            })
+            .expect("retry after repair");
+        assert_eq!(count, 3);
+    }
 }

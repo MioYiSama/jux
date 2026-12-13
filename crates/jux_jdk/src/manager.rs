@@ -318,14 +318,28 @@ impl JdkManager {
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
             .as_table_like_mut()
             .ok_or_else(|| JdkError::Invalid("toolchain is not a table".into()))?;
+        let mut selectors = ["jdk", "java", "version"]
+            .into_iter()
+            .filter(|key| toolchain.contains_key(key));
+        let key = selectors.next().unwrap_or("jdk");
+        if selectors.next().is_some() {
+            return Err(JdkError::Invalid("multiple toolchain selectors".into()));
+        }
         // The new spec determines both vendor and channel independently of the old pin.
         toolchain.remove("vendor");
         toolchain.remove("preview");
+        if toolchain
+            .get("workspace")
+            .and_then(toml_edit::Item::as_bool)
+            == Some(true)
+        {
+            toolchain.remove("workspace");
+        }
         let mut value = toml_edit::Value::from(spec);
-        if let Some(old) = toolchain.get("jdk").and_then(toml_edit::Item::as_value) {
+        if let Some(old) = toolchain.get(key).and_then(toml_edit::Item::as_value) {
             *value.decor_mut() = old.decor().clone();
         }
-        toolchain.insert("jdk", toml_edit::Item::Value(value));
+        toolchain.insert(key, toml_edit::Item::Value(value));
         let updated = document.to_string();
         if updated == original && path.exists() {
             return Ok(());

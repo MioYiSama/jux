@@ -213,8 +213,10 @@ pub struct Profile {
     pub id: String,
     /// Activate when no other profile in this POM is active.
     pub active_by_default: bool,
-    /// Operating system family or name.
-    pub os: Option<String>,
+    /// Operating system family activation predicate.
+    pub os_family: Option<String>,
+    /// Operating system name activation predicate.
+    pub os_name: Option<String>,
     /// Architecture condition.
     pub arch: Option<String>,
     /// JDK version condition.
@@ -281,9 +283,8 @@ fn profiles(p: &Node) -> Result<Vec<Profile>, MavenError> {
             Ok(Profile {
                 id: opt(x, "id").unwrap_or_default(),
                 active_by_default: a.and_then(|a| a.value("activeByDefault")) == Some("true"),
-                os: os
-                    .and_then(|o| o.value("family").or_else(|| o.value("name")))
-                    .map(str::to_owned),
+                os_family: os.and_then(|o| opt(o, "family")),
+                os_name: os.and_then(|o| opt(o, "name")),
                 arch: os.and_then(|o| opt(o, "arch")),
                 jdk: a.and_then(|a| opt(a, "jdk")),
                 properties: properties(x),
@@ -316,9 +317,9 @@ impl RawPom {
             .transpose()?;
         let profiles = profiles(p)?;
         let platform_sensitive = xml.contains("${os.detected.")
-            || profiles
-                .iter()
-                .any(|profile| profile.os.is_some() || profile.arch.is_some());
+            || profiles.iter().any(|profile| {
+                profile.os_family.is_some() || profile.os_name.is_some() || profile.arch.is_some()
+            });
         let build = p
             .child("build")
             .map(|b| Build {
@@ -649,9 +650,20 @@ impl<'a> EffectivePomResolver<'a> {
             .profiles
             .iter()
             .filter(|p| {
-                let has = p.os.is_some() || p.arch.is_some() || p.jdk.is_some();
-                has && p.os.as_ref().is_none_or(|v| condition(v, &self.os))
-                    && p.arch.as_ref().is_none_or(|v| condition(v, &self.arch))
+                let has = p.os_family.is_some()
+                    || p.os_name.is_some()
+                    || p.arch.is_some()
+                    || p.jdk.is_some();
+                has && p
+                    .os_family
+                    .as_ref()
+                    .is_none_or(|v| condition(v, &self.os, true))
+                    && p.os_name
+                        .as_ref()
+                        .is_none_or(|v| condition(v, &self.os, false))
+                    && p.arch
+                        .as_ref()
+                        .is_none_or(|v| condition(v, &self.arch, false))
                     && p.jdk.as_ref().is_none_or(|v| jdk_condition(v, &self.jdk))
             })
             .cloned()
@@ -874,9 +886,9 @@ impl<'a> EffectivePomResolver<'a> {
         })
     }
 }
-fn condition(pattern: &str, value: &str) -> bool {
+fn condition(pattern: &str, value: &str, family: bool) -> bool {
     if let Some(p) = pattern.strip_prefix('!') {
-        return !condition(p, value);
+        return !condition(p, value, family);
     }
     let normalize = |v: &str| match v.to_ascii_lowercase().as_str() {
         "amd64" | "x86_64" => "x86_64".to_owned(),
@@ -885,8 +897,8 @@ fn condition(pattern: &str, value: &str) -> bool {
         other => other.to_owned(),
     };
     normalize(value) == normalize(pattern)
-        || (pattern.eq_ignore_ascii_case("unix") && value != "windows")
-        || (pattern.eq_ignore_ascii_case("mac") && value == "macos")
+        || (family && pattern.eq_ignore_ascii_case("unix") && value != "windows")
+        || (family && pattern.eq_ignore_ascii_case("mac") && value == "macos")
 }
 fn host_jdk_version() -> String {
     std::env::var("JAVA_VERSION").unwrap_or_else(|_| {

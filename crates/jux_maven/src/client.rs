@@ -8,11 +8,12 @@ use jux_cache::{
 };
 use sha2::Digest as _;
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 /// A Maven repository endpoint.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -109,6 +110,7 @@ pub struct RepositoryClient {
     settings: Settings,
     offline: bool,
     network: OnceLock<Network>,
+    refreshed: Mutex<HashSet<(String, [u8; 8])>>,
 }
 impl std::fmt::Debug for RepositoryClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -238,6 +240,7 @@ impl RepositoryClient {
             settings,
             offline: false,
             network: OnceLock::new(),
+            refreshed: Mutex::new(HashSet::new()),
         })
     }
     /// Disables all remote requests while retaining verified local cache access.
@@ -379,7 +382,22 @@ impl RepositoryClient {
             *b"maven001",
             rkyv::from_bytes::<Vec<u8>, rkyv::rancor::Error>,
             rkyv::to_bytes,
-            Ok,
+            |bytes| {
+                if path.ends_with("/maven-metadata.xml") {
+                    let xml = std::str::from_utf8(&bytes)
+                        .map_err(|e| MavenError::Invalid(e.to_string()))?;
+                    let root = parse_xml(xml)?;
+                    if root.children.len() != 1
+                        || root.child("metadata").is_none()
+                        || !root.text.trim().is_empty()
+                    {
+                        return Err(MavenError::Invalid("invalid Maven metadata root".into()));
+                    }
+                } else if snapshot && path.ends_with(".module") {
+                    GradleModule::parse(&bytes)?;
+                }
+                Ok(bytes)
+            },
         )
     }
 
@@ -392,6 +410,12 @@ impl RepositoryClient {
         encode: impl Fn(&T) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error>,
         parse: impl Fn(Vec<u8>) -> Result<T, MavenError>,
     ) -> Result<Option<T>, MavenError> {
+        let mutable = path.ends_with("/maven-metadata.xml")
+            || (snapshot
+                && matches!(
+                    Path::new(path).extension().and_then(|s| s.to_str()),
+                    Some("pom" | "module")
+                ));
         for repo in &self.repos {
             if (snapshot && !repo.snapshots) || (!snapshot && !repo.releases) {
                 continue;
@@ -399,24 +423,52 @@ impl RepositoryClient {
             let cache_key = format!("{}:{path}", repo.url);
             let cache_path = self.cache_path(&cache_key);
             let ns = CacheNamespace::new(schema, Digest::hash(cache_key.as_bytes()));
-            if let Some(parsed) = rkyv_cache::read(&cache_path, ns, &decode)? {
+            let refreshed_key = (cache_key, schema);
+            if (!mutable
+                || self.offline
+                || self
+                    .refreshed
+                    .lock()
+                    .expect("refresh lock poisoned")
+                    .contains(&refreshed_key))
+                && let Some(parsed) = rkyv_cache::read(&cache_path, ns, &decode)?
+            {
                 return Ok(Some(parsed));
             }
-            if let Some(local) = self
+            if !mutable
+                && let Some(local) = self
+                    .settings
+                    .local_repository
+                    .as_ref()
+                    .map(|p| p.join(path))
+                    .filter(|p| p.is_file())
+            {
+                return parse(fs::read(local)?).map(Some);
+            }
+            if (!mutable || !self.offline)
+                && let Some(bytes) = self.read_url(repo, path)?
+            {
+                let parsed = parse(bytes)?;
+                let encoded = encode(&parsed).map_err(|e| MavenError::Invalid(e.to_string()))?;
+                rkyv_cache::write(&cache_path, ns, &encoded)?;
+                if mutable {
+                    self.refreshed
+                        .lock()
+                        .expect("refresh lock poisoned")
+                        .insert(refreshed_key);
+                }
+                return Ok(Some(parsed));
+            }
+        }
+        if mutable
+            && let Some(local) = self
                 .settings
                 .local_repository
                 .as_ref()
                 .map(|p| p.join(path))
                 .filter(|p| p.is_file())
-            {
-                return parse(fs::read(local)?).map(Some);
-            }
-            if let Some(bytes) = self.read_url(repo, path)? {
-                let parsed = parse(bytes)?;
-                let encoded = encode(&parsed).map_err(|e| MavenError::Invalid(e.to_string()))?;
-                rkyv_cache::write(&cache_path, ns, &encoded)?;
-                return Ok(Some(parsed));
-            }
+        {
+            return parse(fs::read(local)?).map(Some);
         }
         Ok(None)
     }
@@ -495,7 +547,7 @@ impl RepositoryClient {
         self.metadata_with(
             &path,
             c.version.ends_with("-SNAPSHOT"),
-            *b"mavenpom",
+            *b"mavenp02",
             rkyv::from_bytes::<RawPom, rkyv::rancor::Error>,
             rkyv::to_bytes,
             |bytes| {
@@ -818,6 +870,7 @@ impl RepositoryClient {
         s: &ArtifactFileSpec,
     ) -> Result<Artifact, MavenError> {
         let name = self.resolved_filename(c, s)?;
+        let mutable = c.version.ends_with("-SNAPSHOT") && name == filename(c, s)?;
         let path = format!("{}/{name}", coordinate_path(c)?);
         let store = CasStore::new(self.cache.join("cas"));
         for repo in &self.repos {
@@ -829,10 +882,11 @@ impl RepositoryClient {
             let cache_key = format!("artifact:{}:{path}", repo.url);
             let index = self.cache_path(&cache_key);
             let ns = CacheNamespace::new(*b"mavenjar", Digest::hash(cache_key.as_bytes()));
-            if let Some(digest) = rkyv_cache::read(&index, ns, |data| {
-                rkyv::from_bytes::<String, rkyv::rancor::Error>(data)
-            })?
-            .and_then(|s| Sha256Digest::from_str(&s).ok())
+            if (!mutable || self.offline)
+                && let Some(digest) = rkyv_cache::read(&index, ns, |data| {
+                    rkyv::from_bytes::<String, rkyv::rancor::Error>(data)
+                })?
+                .and_then(|s| Sha256Digest::from_str(&s).ok())
                 && store.has_verified_jar(digest)?
             {
                 let path = store.jar_path(digest);
@@ -852,20 +906,23 @@ impl RepositoryClient {
                 .as_ref()
                 .map(|p| p.join(&path))
                 .filter(|p| p.is_file());
-            let local_data = local.and_then(|local| {
-                let checksum = |ext: &str| fs::read(format!("{}.{}", local.display(), ext)).ok();
-                let sha256 = checksum("sha256");
-                let sha1 = if sha256.is_none() {
-                    checksum("sha1")
-                } else {
-                    None
-                };
-                if sha256.is_some() || sha1.is_some() {
-                    Some((local, sha256, sha1))
-                } else {
-                    None
-                }
-            });
+            let local_data = local
+                .filter(|_| !mutable || self.offline)
+                .and_then(|local| {
+                    let checksum =
+                        |ext: &str| fs::read(format!("{}.{}", local.display(), ext)).ok();
+                    let sha256 = checksum("sha256");
+                    let sha1 = if sha256.is_none() {
+                        checksum("sha1")
+                    } else {
+                        None
+                    };
+                    if sha256.is_some() || sha1.is_some() {
+                        Some((local, sha256, sha1))
+                    } else {
+                        None
+                    }
+                });
             let (mut file, sha256, sha1) = if let Some((local, sha256, sha1)) = local_data {
                 (fs::File::open(local)?, sha256, sha1)
             } else {

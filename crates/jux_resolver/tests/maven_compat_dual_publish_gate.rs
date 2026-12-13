@@ -80,6 +80,9 @@ fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
         ("runtime-only", "1"),
         ("managed", "1"),
         ("managed", "2"),
+        ("provided-child", "1"),
+        ("runtime-child", "1"),
+        ("test-only", "1"),
     ] {
         publish(&repo, &group, name, version, "");
     }
@@ -105,7 +108,22 @@ fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
         "1",
         &edge(&group, "common", "2", ""),
     );
-    publish(&repo, &group, "tool", "1", "");
+    publish(
+        &repo,
+        &group,
+        "tool",
+        "1",
+        &edge(&group, "runtime-child", "1", ""),
+    );
+    publish(
+        &repo,
+        &group,
+        "provided",
+        "1",
+        &edge(&group, "provided-child", "1", ""),
+    );
+    let system_jar = temp.path().join("system-1.jar");
+    fs::write(&system_jar, "system jar").expect("write system jar");
     let module = r#"{"formatVersion":"1.1","variants":[{"name":"apiElements","attributes":{"org.gradle.usage":"java-api"},"dependencies":[{"group":"gate","module":"api-only","version":{"requires":"1"}}]},{"name":"runtimeElements","attributes":{"org.gradle.usage":"java-runtime"},"dependencies":[{"group":"gate","module":"runtime-only","version":{"requires":"1"}}]}]}"#;
     let module = module.replace(r#""gate""#, &format!(r#""{group}""#));
     let module_path = repo
@@ -116,12 +134,23 @@ fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
     fs::create_dir_all(&bom_dir).expect("create BOM directory");
     fs::write(bom_dir.join("bom-1.pom"), format!("<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>bom</artifactId><version>1</version><packaging>pom</packaging><dependencyManagement><dependencies>{}</dependencies></dependencyManagement></project>", edge(&group, "managed", "2", ""))).expect("write BOM");
     let project = format!(
-        "<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>root</artifactId><version>1</version><repositories><repository><id>fixture</id><url>{}</url></repository></repositories><dependencyManagement><dependencies>{}</dependencies></dependencyManagement><dependencies>{}{}{}</dependencies></project>",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>root</artifactId><version>1</version><repositories><repository><id>fixture</id><url>{}</url></repository></repositories><dependencyManagement><dependencies>{}</dependencies></dependencyManagement><dependencies>{}{}{}{}{}{}</dependencies></project>",
         file_url(&repo),
         edge(&group, "bom", "1", "<type>pom</type><scope>import</scope>"),
         edge(&group, "first", "1", &exclusions),
         edge(&group, "second", "1", ""),
-        edge(&group, "tool", "1", "<scope>runtime</scope>")
+        edge(&group, "tool", "1", "<scope>runtime</scope>"),
+        edge(&group, "provided", "1", "<scope>provided</scope>"),
+        edge(&group, "test-only", "1", "<scope>test</scope>"),
+        edge(
+            &group,
+            "system",
+            "1",
+            &format!(
+                "<scope>system</scope><systemPath>{}</systemPath>",
+                system_jar.display()
+            )
+        )
     );
     let pom = temp.path().join("pom.xml");
     fs::write(&pom, project).expect("write root POM");
@@ -157,11 +186,21 @@ fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
             Dependency::External(first),
             dep(&group, "second", "1", "compile"),
             dep(&group, "tool", "1", "runtime"),
+            dep(&group, "provided", "1", "provided"),
+            dep(&group, "test-only", "1", "test"),
         ],
         management,
         ..ModuleRequest::default()
     };
-    let maven = resolve_module(&client, ResolutionProfile::MavenCompat, &request)
+    let mut maven_request = request.clone();
+    let Dependency::External(mut system) = dep(&group, "system", "1", "system") else {
+        unreachable!("fixture dependency is external")
+    };
+    system.system_path = Some(system_jar.to_string_lossy().into_owned());
+    maven_request
+        .dependencies
+        .push(Dependency::External(system));
+    let maven = resolve_module(&client, ResolutionProfile::MavenCompat, &maven_request)
         .expect("resolve Maven graph");
     for (scope, actual) in [
         ("compile", &maven.graph.compile),
@@ -188,7 +227,36 @@ fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
             })
             .collect();
         assert_eq!(names(actual), expected, "Maven {scope} path differs");
+        if scope == "test" {
+            assert_eq!(
+                names(&maven.graph.test_compile),
+                expected,
+                "Maven test compile path differs"
+            );
+        }
     }
+    assert!(!names(&maven.graph.runtime).contains(&"provided-1.jar".into()));
+    let lock = Lockfile {
+        resolver: ResolutionProfile::MavenCompat,
+        package: maven.packages.clone(),
+        module: vec![maven.module.clone()],
+        ..Lockfile::default()
+    };
+    let lock = Lockfile::from_toml(&lock.to_toml().expect("serialize lock")).expect("reload lock");
+    let restored = jux_resolver::restore_locked_module(
+        &lock,
+        "root",
+        &CasStore::new(temp.path().join("cache/cas")),
+    )
+    .expect("restore Maven graph");
+    assert_eq!(
+        names(&restored.test_compile),
+        names(&maven.graph.test_compile)
+    );
+    assert_eq!(
+        names(&restored.test_runtime),
+        names(&maven.graph.test_runtime)
+    );
     fs::write(&module_path, module).expect("publish valid Gradle metadata");
     let pubgrub = resolve_module(&client, ResolutionProfile::PubGrub, &request)
         .expect("resolve Gradle variants");
@@ -261,6 +329,47 @@ fn one_lock_restores_all_supported_native_classifier_targets_offline() {
             expected.push("shim-1.jar".into());
         }
         assert_eq!(names(&graph.runtime), expected);
+    }
+}
+
+#[test]
+fn combined_os_profile_lock() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    let group = "matrix.fixture";
+    publish(&repo, group, "platform", "1", "");
+    publish(&repo, group, "shim", "1", "");
+    fs::write(repo.join("matrix/fixture/platform/1/platform-1.pom"), format!(
+        "<project><groupId>{group}</groupId><artifactId>platform</artifactId><version>1</version><profiles><profile><id>linux</id><activation><os><family>unix</family><name>Linux</name></os></activation><dependencies>{}</dependencies></profile></profiles></project>",
+        edge(group, "shim", "1", "")
+    )).expect("write platform POM");
+    let project = temp.path().join("app");
+    fs::create_dir(&project).expect("create project");
+    fs::write(project.join("jux.toml"), format!("[package]\nname='app'\n[dependencies]\n'{group}:platform'='1'\n[[repositories]]\nid='fixture'\nurl='{}'\n", file_url(&repo))).expect("write project manifest");
+    let workspace = LoadedWorkspace::load(&project).expect("load manifest");
+    let dirs = JuxDirs::from_root(temp.path().join("home")).expect("isolated cache");
+    let lock = jux_resolver::resolve_workspace(&workspace, &dirs).expect("resolve target matrix");
+    let text = lock.to_toml().expect("serialize lock");
+    let lock = Lockfile::from_toml(&text).expect("reload lock");
+    fs::remove_dir_all(repo).expect("make original repository unavailable");
+    let cas = CasStore::new(dirs.cas_dir());
+    for (os, arch, expected) in [
+        ("linux", "x86_64", vec!["platform-1.jar", "shim-1.jar"]),
+        ("linux", "aarch64", vec!["platform-1.jar", "shim-1.jar"]),
+        ("macos", "x86_64", vec!["platform-1.jar"]),
+        ("macos", "aarch64", vec!["platform-1.jar"]),
+        ("windows", "x86_64", vec!["platform-1.jar"]),
+        ("windows", "aarch64", vec!["platform-1.jar"]),
+    ] {
+        let graph = jux_resolver::restore_locked_module_for_target(
+            &lock,
+            &workspace.modules[0].id,
+            &cas,
+            os,
+            arch,
+        )
+        .expect("restore without repository");
+        assert_eq!(names(&graph.runtime), expected, "target {os}/{arch}");
     }
 }
 

@@ -74,7 +74,7 @@ pub(crate) fn run(args: &RunArgs) -> Result<ExitCode> {
     let modular = module_info.is_file();
     let mut paths = vec![output.to_path_buf()];
     paths.extend(build_cmd::runtime_paths(
-        build.graph(&id)?.runtime,
+        build.runtime(&id)?,
         &build,
         modular,
     )?);

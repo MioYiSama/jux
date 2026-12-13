@@ -2,7 +2,7 @@
 
 use jux_cache::CasStore;
 use jux_manifest::{LockArtifact, LockModule, LockPackage, Lockfile};
-use jux_resolver::{ResolvedEntry, restore_locked_module};
+use jux_resolver::{ResolvedEntry, RestoreSession, restore_locked_module};
 
 #[test]
 fn locked_paths_preserve_interleaving_and_reject_corruption() {
@@ -49,6 +49,81 @@ fn locked_paths_preserve_interleaving_and_reject_corruption() {
         restore_locked_module(&lock, "root", &cas).is_err(),
         "missing artifact must not silently satisfy an offline lock"
     );
+}
+
+#[test]
+fn shared_jar_order_and_fresh_validation() {
+    let temp = tempfile::tempdir().expect("create cache");
+    let cas = CasStore::new(temp.path());
+    let first = cas.put_jar_bytes(b"first", None).expect("store first");
+    let second = cas.put_jar_bytes(b"second", None).expect("store second");
+    let refs = vec![
+        format!("pkg:g:a:1@{first}"),
+        format!("pkg:g:a:1@{second}"),
+        format!("pkg:g:a:1@{first}"),
+    ];
+    let lock = Lockfile {
+        package: vec![LockPackage {
+            id: "g:a:1".into(),
+            group: "g".into(),
+            artifact: "a".into(),
+            version: "1".into(),
+            artifacts: vec![
+                LockArtifact {
+                    ext: "jar".into(),
+                    sha256: first.to_string(),
+                    logical_filename: Some("first.jar".into()),
+                    ..LockArtifact::default()
+                },
+                LockArtifact {
+                    ext: "jar".into(),
+                    sha256: second.to_string(),
+                    logical_filename: Some("second.jar".into()),
+                    ..LockArtifact::default()
+                },
+            ],
+            ..LockPackage::default()
+        }],
+        module: ["one", "two"]
+            .into_iter()
+            .map(|id| LockModule {
+                id: id.into(),
+                compile: refs.clone(),
+                runtime: refs.clone(),
+                test_runtime: refs.clone(),
+                ..LockModule::default()
+            })
+            .collect(),
+        ..Lockfile::default()
+    };
+    let expected = vec![
+        ResolvedEntry::ExternalJar {
+            path: cas.jar_path(first),
+            digest: first,
+            logical_filename: "first.jar".into(),
+        },
+        ResolvedEntry::ExternalJar {
+            path: cas.jar_path(second),
+            digest: second,
+            logical_filename: "second.jar".into(),
+        },
+        ResolvedEntry::ExternalJar {
+            path: cas.jar_path(first),
+            digest: first,
+            logical_filename: "first.jar".into(),
+        },
+    ];
+    let mut session = RestoreSession::new(&lock, &cas);
+    for id in ["one", "two"] {
+        let graph = session.restore(id).expect("restore shared graph");
+        assert_eq!(graph.compile, expected);
+        assert_eq!(graph.runtime, expected);
+        assert_eq!(graph.test_runtime, expected);
+    }
+    std::fs::remove_file(cas.jar_path(first)).expect("remove artifact");
+    assert!(restore_locked_module(&lock, "one", &cas).is_err());
+    std::fs::write(cas.jar_path(first), b"corrupt").expect("replace artifact");
+    assert!(restore_locked_module(&lock, "two", &cas).is_err());
 }
 
 #[test]

@@ -121,7 +121,7 @@ fn test_module(
         .context("a local Java 17+ JDK is required to bootstrap the test launcher")?;
     let mut paths = vec![build.output(&module.id)?.to_path_buf()];
     paths.extend(build_cmd::runtime_paths(
-        build.graph(&module.id)?.test_runtime,
+        build.runtime(&module.id)?,
         build,
         false,
     )?);

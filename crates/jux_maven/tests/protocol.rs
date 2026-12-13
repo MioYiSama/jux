@@ -7,6 +7,58 @@ use jux_maven::{
 use std::fs;
 
 #[test]
+fn credentials_errors_are_redacted() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("credentials.toml");
+    let marker = format!("private_marker_{}", std::process::id());
+    fs::write(&path, "[existing]\ntoken = \"original\"\n").expect("write credentials");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private permissions");
+    }
+    let mut settings = jux_maven::Settings::default();
+    settings
+        .load_credentials(&path)
+        .expect("load valid credentials");
+    for text in [
+        format!("[broken]\ntoken = \"{marker}\n"),
+        format!("[broken]\ntoken = [{marker:?}]\n"),
+    ] {
+        fs::write(&path, text).expect("write invalid credentials");
+        let error = settings
+            .load_credentials(&path)
+            .expect_err("invalid credentials");
+        let display = format!("{error}");
+        assert!(
+            display.contains(&path.display().to_string()),
+            "missing file context"
+        );
+        for diagnostic in [display, format!("{error:?}")] {
+            assert!(
+                !diagnostic.contains(&marker),
+                "credentials leaked in diagnostic"
+            );
+        }
+        assert_eq!(
+            settings.servers["existing"].token.as_deref(),
+            Some("original")
+        );
+        assert!(!settings.servers.contains_key("broken"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+            .expect("permissive permissions");
+        let error = settings
+            .load_credentials(&path)
+            .expect_err("unsafe permissions");
+        assert!(error.to_string().contains("unsafe permissions"));
+    }
+}
+
+#[test]
 fn qualifiers_and_unions() {
     let parse = |s: &str| s.parse::<MavenVersion>().expect("valid version");
     assert_eq!(parse("1.0.0"), parse("1-ga"));
@@ -87,6 +139,111 @@ fn namespace_cdata_and_relative_parent() {
         system.dependencies[0].system_path.as_deref(),
         Some("${project.basedir}/local.jar")
     );
+}
+
+#[test]
+fn os_profile_combines_family_name_arch() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let client = RepositoryClient::new(vec![], dir.path().join("cache")).expect("client");
+    let path = dir.path().join("pom.xml");
+    let profile = |id: &str, os: &str| {
+        format!(
+            "<profile><id>{id}</id><activation><os>{os}</os></activation><dependencies><dependency><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version></dependency></dependencies></profile>"
+        )
+    };
+    let profiles = [
+        profile(
+            "linux-amd64",
+            "<family>unix</family><name>Linux</name><arch>amd64</arch>",
+        ),
+        profile(
+            "linux-arm64",
+            "<family>unix</family><name>Linux</name><arch>aarch64</arch>",
+        ),
+        profile("not-linux", "<family>unix</family><name>!Linux</name>"),
+        profile("unix", "<family>unix</family>"),
+        profile("mac", "<name>Mac OS X</name>"),
+        profile("windows", "<name>Windows</name>"),
+        profile("arm", "<arch>arm64</arch>"),
+    ]
+    .join("");
+    fs::write(&path, format!("<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version><profiles>{profiles}</profiles></project>")).expect("write POM");
+    for (os, arch, expected) in [
+        ("linux", "x86_64", vec!["linux-amd64", "unix"]),
+        ("linux", "aarch64", vec!["linux-arm64", "unix", "arm"]),
+        ("macos", "x86_64", vec!["not-linux", "unix", "mac"]),
+        ("windows", "x86_64", vec!["windows"]),
+    ] {
+        let resolver = EffectivePomResolver::new(&client).with_target(os, arch, "21");
+        let pom = resolver.resolve_file(&path).expect("resolve POM");
+        let names: Vec<_> = pom
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.artifact.as_str())
+            .collect();
+        assert_eq!(names, expected, "target {os}/{arch}");
+        assert!(resolver.platform_sensitive(), "target {os}/{arch}");
+    }
+    let default = "<profile><id>default</id><activation><activeByDefault>true</activeByDefault></activation><dependencies><dependency><groupId>g</groupId><artifactId>fallback</artifactId><version>1</version></dependency></dependencies></profile>";
+    fs::write(&path, format!("<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version><profiles>{}{default}</profiles></project>", profile("linux", "<family>unix</family><name>Linux</name>"))).expect("write fallback POM");
+    let resolver = EffectivePomResolver::new(&client).with_target("windows", "x86_64", "21");
+    let pom = resolver.resolve_file(&path).expect("resolve fallback POM");
+    let names: Vec<_> = pom
+        .dependencies
+        .iter()
+        .map(|dependency| dependency.artifact.as_str())
+        .collect();
+    assert_eq!(names, ["fallback"]);
+    assert!(resolver.platform_sensitive());
+}
+
+#[test]
+fn os_profile_cached_repository_round_trip() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let repo = dir.path().join("repo");
+    let folder = repo.join("g/a/1");
+    fs::create_dir_all(&folder).expect("repository");
+    fs::write(folder.join("a-1.pom"), "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version><profiles><profile><id>linux</id><activation><os><family>unix</family><name>Linux</name></os></activation><dependencies><dependency><groupId>g</groupId><artifactId>shim</artifactId><version>1</version></dependency></dependencies></profile></profiles></project>").expect("POM");
+    let repository = Repository {
+        id: "fixture".into(),
+        url: format!("file://{}", repo.display()),
+        releases: true,
+        snapshots: false,
+    };
+    let cache = dir.path().join("cache");
+    let coord: ArtifactCoord = "g:a:1".parse().expect("coordinate");
+    let client = RepositoryClient::new(vec![repository.clone()], cache.clone()).expect("client");
+    let resolver = EffectivePomResolver::new(&client).with_target("linux", "x86_64", "21");
+    let pom = resolver.resolve(&coord).expect("parse repository POM");
+    assert_eq!(
+        pom.dependencies
+            .iter()
+            .map(|d| d.artifact.as_str())
+            .collect::<Vec<_>>(),
+        ["shim"]
+    );
+    assert!(resolver.platform_sensitive());
+    fs::remove_dir_all(repo).expect("remove fixture repository");
+    let offline = RepositoryClient::new(vec![repository], cache)
+        .expect("client")
+        .offline();
+    for (os, expected) in [
+        ("linux", vec!["shim"]),
+        ("macos", vec![]),
+        ("windows", vec![]),
+    ] {
+        let resolver = EffectivePomResolver::new(&offline).with_target(os, "x86_64", "21");
+        let pom = resolver.resolve(&coord).expect("reload cached POM");
+        assert_eq!(
+            pom.dependencies
+                .iter()
+                .map(|d| d.artifact.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "target {os}"
+        );
+        assert!(resolver.platform_sensitive());
+    }
 }
 
 #[test]
@@ -204,6 +361,287 @@ fn http_artifact_and_checksum_requests_overlap() -> std::io::Result<()> {
     assert_eq!(
         fs::read(artifact.expect("verified artifact").path)?,
         b"content"
+    );
+    Ok(())
+}
+
+#[test]
+fn mutable_metadata_refreshes_across_clients() {
+    use sha2::Digest as _;
+
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let repo = dir.path().join("repo");
+    let release = repo.join("g/a");
+    let snapshot = release.join("2-SNAPSHOT");
+    let plain = repo.join("g/plain/2-SNAPSHOT");
+    fs::create_dir_all(&snapshot).expect("snapshot directory");
+    fs::create_dir_all(&plain).expect("plain snapshot directory");
+    let publish = |version: &str, stamp: &str, bytes: &[u8]| {
+        fs::write(release.join("maven-metadata.xml"), format!("<metadata><versioning><release>{version}</release><versions><version>{version}</version></versions></versioning></metadata>")).expect("release metadata");
+        fs::write(snapshot.join("maven-metadata.xml"), format!("<metadata><versioning><snapshot><timestamp>{stamp}</timestamp><buildNumber>1</buildNumber></snapshot></versioning></metadata>")).expect("snapshot metadata");
+        let name = format!("a-2-{stamp}-1");
+        fs::write(
+            snapshot.join(format!("{name}.pom")),
+            format!("<project><artifactId>a</artifactId><version>{version}</version></project>"),
+        )
+        .expect("snapshot POM");
+        fs::write(snapshot.join(format!("{name}.jar")), bytes).expect("snapshot jar");
+        fs::write(
+            snapshot.join(format!("{name}.jar.sha256")),
+            format!("{:x}", sha2::Sha256::digest(bytes)),
+        )
+        .expect("snapshot checksum");
+        fs::write(plain.join("plain-2-SNAPSHOT.jar"), bytes).expect("plain snapshot jar");
+        fs::write(
+            plain.join("plain-2-SNAPSHOT.jar.sha256"),
+            format!("{:x}", sha2::Sha256::digest(bytes)),
+        )
+        .expect("plain snapshot checksum");
+    };
+    let repository = Repository {
+        id: "fixture".into(),
+        url: format!("file://{}", repo.display()),
+        releases: true,
+        snapshots: true,
+    };
+    let cache = dir.path().join("cache");
+    let ga = "g:a".parse().expect("group artifact");
+    let coord: ArtifactCoord = "g:a:2-SNAPSHOT".parse().expect("coordinate");
+    let plain_coord: ArtifactCoord = "g:plain:2-SNAPSHOT".parse().expect("coordinate");
+    let check = |client: &RepositoryClient, release: &str, stamp: &str, bytes: &[u8]| {
+        assert_eq!(
+            client.latest_release(&ga).expect("release").as_deref(),
+            Some(release)
+        );
+        assert_eq!(client.versions(&ga).expect("versions"), vec![release]);
+        assert_eq!(
+            client.pom(&coord).expect("POM").version.as_deref(),
+            Some(release)
+        );
+        let artifact = client
+            .artifact(&coord, &ArtifactFileSpec::default())
+            .expect("snapshot jar");
+        assert_eq!(artifact.logical_filename, format!("a-2-{stamp}-1.jar"));
+        assert_eq!(fs::read(artifact.path).expect("snapshot bytes"), bytes);
+        let plain_artifact = client
+            .artifact(&plain_coord, &ArtifactFileSpec::default())
+            .expect("plain snapshot jar");
+        assert_eq!(
+            fs::read(plain_artifact.path).expect("plain snapshot bytes"),
+            bytes
+        );
+    };
+    publish("1", "20260101.123456", b"old");
+    let first =
+        RepositoryClient::new(vec![repository.clone()], cache.clone()).expect("first client");
+    check(&first, "1", "20260101.123456", b"old");
+    publish("2", "20260102.123456", b"new");
+    let second =
+        RepositoryClient::new(vec![repository.clone()], cache.clone()).expect("second client");
+    check(&second, "2", "20260102.123456", b"new");
+    fs::remove_dir_all(repo).expect("remove repository");
+    let offline = RepositoryClient::new(vec![repository], cache)
+        .expect("offline client")
+        .offline();
+    check(&offline, "2", "20260102.123456", b"new");
+}
+
+#[test]
+fn mutable_metadata_bad_refresh_preserves_offline() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let repo = dir.path().join("repo");
+    let folder = repo.join("g/a");
+    let snapshot = folder.join("2-SNAPSHOT");
+    let release = folder.join("1");
+    fs::create_dir_all(&snapshot).expect("snapshot directory");
+    fs::create_dir_all(&release).expect("release directory");
+    let metadata = folder.join("maven-metadata.xml");
+    fs::write(
+        &metadata,
+        "<metadata><versioning><release>1</release></versioning></metadata>",
+    )
+    .expect("metadata");
+    fs::write(
+        release.join("a-1.pom"),
+        "<project><artifactId>a</artifactId><version>1</version></project>",
+    )
+    .expect("POM");
+    fs::write(snapshot.join("a-2-SNAPSHOT.jar"), b"content").expect("jar");
+    fs::write(
+        snapshot.join("a-2-SNAPSHOT.jar.sha256"),
+        "ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73",
+    )
+    .expect("checksum");
+    let repository = Repository {
+        id: "fixture".into(),
+        url: format!("file://{}", repo.display()),
+        releases: true,
+        snapshots: true,
+    };
+    let cache = dir.path().join("cache");
+    let ga = "g:a".parse().expect("group artifact");
+    let coord = "g:a:2-SNAPSHOT".parse().expect("snapshot coordinate");
+    let release_coord = "g:a:1".parse().expect("release coordinate");
+    let client = RepositoryClient::new(vec![repository.clone()], cache.clone()).expect("client");
+    assert_eq!(
+        client.latest_release(&ga).expect("release").as_deref(),
+        Some("1")
+    );
+    client.pom(&release_coord).expect("release POM");
+    client
+        .artifact(&coord, &ArtifactFileSpec::default())
+        .expect("snapshot");
+    fs::remove_file(release.join("a-1.pom")).expect("remove release POM");
+    fs::write(&metadata, "<metadata><versioning>").expect("bad metadata");
+    fs::write(snapshot.join("a-2-SNAPSHOT.jar"), b"changed").expect("changed jar");
+    let fresh =
+        RepositoryClient::new(vec![repository.clone()], cache.clone()).expect("fresh client");
+    assert!(
+        fresh.latest_release(&ga).is_err(),
+        "malformed metadata must fail"
+    );
+    assert!(
+        fresh
+            .artifact(&coord, &ArtifactFileSpec::default())
+            .is_err(),
+        "invalid checksum must fail"
+    );
+    assert_eq!(
+        fresh
+            .pom(&release_coord)
+            .expect("cached immutable POM")
+            .version
+            .as_deref(),
+        Some("1")
+    );
+    fs::remove_dir_all(repo).expect("remove repository");
+    let offline = RepositoryClient::new(vec![repository], cache)
+        .expect("offline client")
+        .offline();
+    assert_eq!(
+        offline
+            .latest_release(&ga)
+            .expect("cached release")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        fs::read(
+            offline
+                .artifact(&coord, &ArtifactFileSpec::default())
+                .expect("cached snapshot")
+                .path
+        )
+        .expect("jar bytes"),
+        b"content"
+    );
+}
+
+fn read_request_headers(socket: &mut std::net::TcpStream) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Error, ErrorKind, Read};
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(socket.take(16 * 1024));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Err(Error::new(
+                ErrorKind::UnexpectedEof,
+                "incomplete request headers",
+            ));
+        }
+        if line == b"\r\n" {
+            return Ok(());
+        }
+    }
+}
+
+#[test]
+fn mutable_metadata_http_single_refresh_and_unavailable_recovery() -> std::io::Result<()> {
+    use std::{
+        io::Write,
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    listener.set_nonblocking(true)?;
+    let done = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server_done = Arc::clone(&done);
+    let server_requests = Arc::clone(&requests);
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let body = "<metadata><versioning><release>1</release></versioning></metadata>";
+        while !server_done.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    read_request_headers(&mut socket)?;
+                    server_requests.fetch_add(1, Ordering::SeqCst);
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::park_timeout(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    });
+    let repository = Repository {
+        id: "http".into(),
+        url,
+        releases: true,
+        snapshots: false,
+    };
+    let cache = dir.path().join("cache");
+    let ga = "g:a".parse().expect("group artifact");
+    let client = RepositoryClient::new(vec![repository.clone()], cache.clone()).expect("client");
+    assert_eq!(
+        client
+            .latest_release(&ga)
+            .expect("first release")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        client
+            .latest_release(&ga)
+            .expect("second release")
+            .as_deref(),
+        Some("1")
+    );
+    done.store(true, Ordering::SeqCst);
+    server.join().expect("server thread")?;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "same client should fetch only once"
+    );
+    let fresh =
+        RepositoryClient::new(vec![repository.clone()], cache.clone()).expect("fresh client");
+    assert!(
+        fresh.latest_release(&ga).is_err(),
+        "unavailable repository must fail"
+    );
+    let offline = RepositoryClient::new(vec![repository], cache)
+        .expect("offline client")
+        .offline();
+    assert_eq!(
+        offline
+            .latest_release(&ga)
+            .expect("cached release")
+            .as_deref(),
+        Some("1")
     );
     Ok(())
 }

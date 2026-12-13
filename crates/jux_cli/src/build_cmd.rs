@@ -1,5 +1,6 @@
 //! Incremental build command and shared workspace execution setup.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -8,10 +9,10 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::Args;
 use jux_build::{BuildOptions, BuildResult, PathEntry};
-use jux_cache::{CasStore, JuxDirs};
+use jux_cache::JuxDirs;
 use jux_jdk::{InstalledJdk, JdkManager};
-use jux_manifest::{LoadedWorkspace, Lockfile};
-use jux_resolver::{ResolvedEntry, ResolvedGraph};
+use jux_manifest::LoadedWorkspace;
+use jux_resolver::ResolvedEntry;
 
 use crate::pkg_cmd::{self, LockOptions};
 
@@ -44,7 +45,7 @@ pub(crate) struct BuildArgs {
 
 pub(crate) struct WorkspaceBuild {
     pub(crate) workspace: LoadedWorkspace,
-    pub(crate) lock: Lockfile,
+    pub(crate) runtime: BTreeMap<String, Vec<PathEntry>>,
     pub(crate) dirs: JuxDirs,
     pub(crate) jdk: InstalledJdk,
     pub(crate) host: Option<InstalledJdk>,
@@ -84,7 +85,33 @@ pub(crate) fn execute(
         manager.resolve_daemon_host_jdk(cwd, &jdk)?
     };
     let lock = pkg_cmd::sync_lock(&workspace, &dirs, &options.lock)?;
-    let plan = jux_build::plan_workspace(&workspace, &lock, &dirs, include_tests)?;
+    let runtime_target = match target {
+        Target::Build { .. } => None,
+        Target::Run => Some(jux_build::RuntimeTarget::Main),
+        Target::Test => Some(jux_build::RuntimeTarget::Test),
+    };
+    let (plan, runtime) = match runtime_target {
+        None => (
+            jux_build::plan_workspace(&workspace, &lock, &dirs, include_tests)?,
+            BTreeMap::new(),
+        ),
+        Some(runtime_target) => {
+            let (plan, entries) = jux_build::plan_workspace_with_runtime(
+                &workspace,
+                &lock,
+                &dirs,
+                include_tests,
+                runtime_target,
+            )?;
+            (
+                plan,
+                entries
+                    .into_iter()
+                    .map(|(id, entries)| (id, entries.into_iter().map(path_entry).collect()))
+                    .collect(),
+            )
+        }
+    };
     let additional_packages = if let Some(module) = selected
         && matches!(target, Target::Run | Target::Test)
     {
@@ -119,7 +146,7 @@ pub(crate) fn execute(
     )?;
     Ok(WorkspaceBuild {
         workspace,
-        lock,
+        runtime,
         dirs,
         jdk,
         host,
@@ -141,12 +168,11 @@ pub(crate) fn execution_jdk(
 }
 
 impl WorkspaceBuild {
-    pub(crate) fn graph(&self, id: &str) -> Result<ResolvedGraph> {
-        Ok(jux_resolver::restore_locked_module(
-            &self.lock,
-            id,
-            &CasStore::new(self.dirs.cas_dir()),
-        )?)
+    pub(crate) fn runtime(&self, id: &str) -> Result<&[PathEntry]> {
+        self.runtime
+            .get(id)
+            .map(Vec::as_slice)
+            .with_context(|| format!("module {id} is not in the lockfile"))
     }
 
     pub(crate) fn output(&self, id: &str) -> Result<&Path> {
@@ -174,13 +200,12 @@ pub(crate) fn path_entry(entry: ResolvedEntry) -> PathEntry {
 }
 
 pub(crate) fn runtime_paths(
-    entries: Vec<ResolvedEntry>,
+    entries: &[PathEntry],
     build: &WorkspaceBuild,
     module_path: bool,
 ) -> Result<Vec<PathBuf>> {
-    let entries: Vec<_> = entries.into_iter().map(path_entry).collect();
     Ok(jux_build::runtime_paths(
-        &entries,
+        entries,
         &build.result.outputs,
         &build.dirs,
         module_path,

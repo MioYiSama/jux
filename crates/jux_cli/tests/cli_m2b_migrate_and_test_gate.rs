@@ -148,6 +148,59 @@ public class InvocationTest {
 }
 
 #[test]
+fn maven_test_scope_parity() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(
+        root,
+        "<groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>",
+        r#"package gate;
+import org.junit.Test;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.codec.binary.Hex;
+import static org.junit.Assert.assertEquals;
+public class InvocationTest {
+  @Test public void scopes() throws Exception {
+    assertEquals("ABC", StringUtils.upperCase("abc"));
+    assertEquals("61", Hex.encodeHexString(new byte[] { 97 }));
+  }
+}
+"#,
+    )?;
+    let pom_path = root.join("app/pom.xml");
+    let pom = fs::read_to_string(&pom_path)?;
+    fs::write(&pom_path, pom.replace("</dependencies>", "<dependency><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId><version>3.17.0</version><scope>runtime</scope></dependency><dependency><groupId>commons-codec</groupId><artifactId>commons-codec</artifactId><version>1.17.1</version><scope>provided</scope></dependency></dependencies>"))?;
+    output(&mut maven(root), 0);
+    let (tests, failures) = maven_counts(root)?;
+    assert_eq!((tests, failures), (1, 0));
+    output(jux(root).args(["migrate", "--from", "maven"]), 0);
+    let first = report(root, &[], 0);
+    assert_eq!(first["executed_invocations"], tests);
+    assert_eq!(first["failed"], failures);
+    let lock = jux_manifest::Lockfile::from_toml(&fs::read_to_string(root.join("jux.lock"))?)
+        .expect("parse generated lock");
+    let app = lock
+        .module
+        .iter()
+        .find(|module| module.id.ends_with("app"))
+        .expect("app module");
+    assert!(
+        !app.runtime
+            .iter()
+            .any(|entry| entry.contains("commons-codec"))
+    );
+    assert!(
+        app.test_runtime
+            .iter()
+            .any(|entry| entry.contains("commons-codec"))
+    );
+    let offline = report(root, &["--locked", "--offline"], 0);
+    assert_eq!(offline["executed_invocations"], tests);
+    assert_eq!(offline["failed"], failures);
+    Ok(())
+}
+
+#[test]
 fn junit_four_runs_each_parameter_after_migration() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

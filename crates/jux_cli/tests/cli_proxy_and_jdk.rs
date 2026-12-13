@@ -181,6 +181,123 @@ fn pin_preserves_unrelated_toml() {
 }
 
 #[test]
+fn pin_aliases_round_trip() {
+    let fixture = Fixture::new();
+    let jdk = fixture.adopt("21.0.5");
+    let proxy = fixture.setup();
+    let path = fixture.project.join("jux.toml");
+    for key in ["java", "version", "jdk"] {
+        for inline in [false, true] {
+            let (original, expected) = if inline {
+                (
+                    format!(
+                        "# note\ntoolchain = {{ {key} = '11', vendor = 'temurin', preview = true }} # chosen\n[package]\nname = 'app'\n[fmt.nested]\nstyle = 'kept'\n"
+                    ),
+                    format!(
+                        "# note\ntoolchain = {{ {key} = \"21\"}} # chosen\n[package]\nname = 'app'\n[fmt.nested]\nstyle = 'kept'\n"
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "# note\n[package]\nname = 'app'\n[fmt.nested]\nstyle = 'kept'\n[toolchain]\n{key} = '11' # chosen\nvendor = 'temurin'\npreview = true\n"
+                    ),
+                    format!(
+                        "# note\n[package]\nname = 'app'\n[fmt.nested]\nstyle = 'kept'\n[toolchain]\n{key} = \"21\" # chosen\n"
+                    ),
+                )
+            };
+            fs::write(&path, original).expect("write config");
+            assert_ok(&fixture.jdk(&["pin", "21"]));
+            let loaded = jux_manifest::LoadedWorkspace::load(&fixture.project)
+                .expect("load pinned workspace");
+            assert_eq!(
+                loaded.modules[0]
+                    .manifest
+                    .toolchain
+                    .as_ref()
+                    .and_then(|t| t.java.as_deref()),
+                Some("21")
+            );
+            assert_eq!(fs::read_to_string(&path).expect("read config"), expected);
+            fixture.check_proxy(&proxy, &jdk, None, None);
+            assert_ok(&fixture.jdk(&["pin", "21"]));
+            assert_eq!(
+                fs::read_to_string(&path).expect("read repeated pin"),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn pin_inherited_and_ambiguous_selectors() {
+    let mut fixture = Fixture::new();
+    let jdk = fixture.adopt("21.0.5");
+    let proxy = fixture.setup();
+    let root_path = fixture.project.join("jux.toml");
+    let root = "[workspace]\nmembers = ['member']\n[workspace.toolchain]\njava = '17'\n";
+    fs::write(&root_path, root).expect("write workspace");
+    fixture.project = fixture.project.join("member");
+    fs::create_dir(&fixture.project).expect("create member");
+    let path = fixture.project.join("jux.toml");
+    fs::write(
+        &path,
+        "toolchain = { workspace = true }\n[package]\nname = 'app'\n",
+    )
+    .expect("write member");
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    let loaded = jux_manifest::LoadedWorkspace::load(&fixture.project).expect("load workspace");
+    assert_eq!(
+        loaded.modules[0]
+            .manifest
+            .toolchain
+            .as_ref()
+            .and_then(|t| t.java.as_deref()),
+        Some("21")
+    );
+    assert_eq!(
+        fs::read_to_string(&root_path).expect("read workspace"),
+        root
+    );
+    fixture.check_proxy(&proxy, &jdk, None, None);
+    let pinned = fs::read_to_string(&path).expect("read member");
+    assert!(!pinned.contains("workspace = true"));
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    assert_eq!(
+        fs::read_to_string(&path).expect("read repeated pin"),
+        pinned
+    );
+
+    let explicit = "[package]\nname = 'app'\n[toolchain]\nworkspace = false # keep\njava = '11'\n";
+    fs::write(&path, explicit).expect("write explicit member");
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    assert_eq!(
+        fs::read_to_string(&path).expect("read explicit member"),
+        "[package]\nname = 'app'\n[toolchain]\nworkspace = false # keep\njava = \"21\"\n"
+    );
+    fixture.check_proxy(&proxy, &jdk, None, None);
+
+    for conflicting in [
+        "[package]\nname = 'app'\n[toolchain]\njdk = '11'\njava = '17'\n",
+        "toolchain = { java = '11', version = '17' }\n[package]\nname = 'app'\n",
+    ] {
+        fs::write(&path, conflicting).expect("write conflicting selectors");
+        let output = fixture.jdk(&["pin", "21"]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read conflicting config"),
+            conflicting
+        );
+    }
+}
+
+#[test]
 fn priority_argument_forwarding_and_ea_isolation() {
     let fixture = Fixture::new();
     let eight = fixture.adopt("8.0.392");

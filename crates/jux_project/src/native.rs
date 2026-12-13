@@ -110,9 +110,10 @@ fn restore_workspace_dependencies(
     match Lockfile::load(&lock_path) {
         Ok(lock) if lock.manifest_hash == format!("sha256:{}", workspace.manifest_hash()) => {
             let cas = CasStore::new(JuxDirs::discover()?.cas_dir());
+            let mut session = jux_resolver::RestoreSession::new(&lock, &cas);
             for index in 0..model.modules.len() {
                 let id = model.modules[index].id.clone();
-                match jux_resolver::restore_locked_module(&lock, &id, &cas) {
+                match session.restore(&id) {
                     Ok(graph) => {
                         let paths = convert_entries(model, graph.compile).and_then(|classpath| {
                             convert_entries(model, graph.processor)

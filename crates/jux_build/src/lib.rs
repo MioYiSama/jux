@@ -854,7 +854,7 @@ fn build_module(
         SpecChannel::Stable
     };
     let mut h = blake3::Hasher::new();
-    feed(&mut h, "jux.action-key.v1");
+    feed(&mut h, "jux.action-key.v2");
     feed(&mut h, &channel.cache_namespace());
     fingerprint_toolchain(&mut h, jdk)?;
     if let Some(host) = host {
@@ -977,13 +977,31 @@ fn build_module(
     }
     fs::create_dir_all(&classes)?;
     fs::create_dir_all(&apt)?;
+    let isolated_classpath = if !java.is_empty()
+        && classpath.is_empty()
+        && !module.options.iter().any(|option| {
+            matches!(option.as_str(), "-cp" | "-classpath" | "--class-path")
+                || option.starts_with("--class-path=")
+        }) {
+        let path = staging.join("empty-classpath");
+        fs::create_dir(&path)?;
+        Some([path])
+    } else {
+        None
+    };
     let (options, explicit_source_target) = compile_options(
         module,
         jdk,
         host,
         &classes,
         &apt,
-        [&classpath, &modulepath, &processors],
+        [
+            isolated_classpath
+                .as_ref()
+                .map_or(classpath.as_slice(), |path| path.as_slice()),
+            &modulepath,
+            &processors,
+        ],
     )?;
     if !java.is_empty() {
         result.stats.javac_modules_invoked += 1;
@@ -1028,6 +1046,9 @@ fn build_module(
             });
         }
     }
+    if let Some([path]) = isolated_classpath {
+        fs::remove_dir(path)?;
+    }
     for root in &module.resources {
         copy_tree(&joined(&module.root, root), &classes, &mut result.stats)?;
     }
@@ -1054,24 +1075,72 @@ fn build_module(
 ///
 /// # Errors
 /// Returns an error if the lockfile is stale, dependencies are unavailable, or a module is invalid.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Main and test plans derive together from each module's resolved graph"
-)]
 pub fn plan_workspace(
     workspace: &jux_manifest::LoadedWorkspace,
     lock: &jux_manifest::Lockfile,
     dirs: &JuxDirs,
     include_tests: bool,
 ) -> Result<BuildPlan, BuildError> {
+    Ok(plan_workspace_inner(workspace, lock, dirs, include_tests, None)?.0)
+}
+
+/// Selects the ordered runtime dependencies retained during planning.
+#[derive(Clone, Copy, Debug)]
+pub enum RuntimeTarget {
+    /// Main execution dependencies.
+    Main,
+    /// Test execution dependencies.
+    Test,
+}
+
+/// Plans a workspace and retains runtime entries for execution.
+///
+/// # Errors
+/// Returns an error if the lockfile is stale, dependencies are unavailable, or a module is invalid.
+pub fn plan_workspace_with_runtime(
+    workspace: &jux_manifest::LoadedWorkspace,
+    lock: &jux_manifest::Lockfile,
+    dirs: &JuxDirs,
+    include_tests: bool,
+    target: RuntimeTarget,
+) -> Result<
+    (
+        BuildPlan,
+        BTreeMap<String, Vec<jux_resolver::ResolvedEntry>>,
+    ),
+    BuildError,
+> {
+    plan_workspace_inner(workspace, lock, dirs, include_tests, Some(target))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Main and test plans derive together from each module's resolved graph"
+)]
+fn plan_workspace_inner(
+    workspace: &jux_manifest::LoadedWorkspace,
+    lock: &jux_manifest::Lockfile,
+    dirs: &JuxDirs,
+    include_tests: bool,
+    target: Option<RuntimeTarget>,
+) -> Result<
+    (
+        BuildPlan,
+        BTreeMap<String, Vec<jux_resolver::ResolvedEntry>>,
+    ),
+    BuildError,
+> {
     if lock.manifest_hash != format!("sha256:{}", workspace.manifest_hash()) {
         return Err(invalid("lockfile does not match workspace manifests"));
     }
     let cas = jux_cache::CasStore::new(dirs.cas_dir());
     let mut plan = BuildPlan::default();
+    let mut runtime = BTreeMap::new();
+    let mut session = jux_resolver::RestoreSession::new(lock, &cas);
     for module in &workspace.modules {
         let manifest = &module.manifest;
-        let graph = jux_resolver::restore_locked_module(lock, &module.id, &cas)
+        let graph = session
+            .restore(&module.id)
             .map_err(|e| invalid(e.to_string()))?;
         let mut options = vec!["-encoding".into(), manifest.compile.encoding.clone()];
         for (flag, value) in [
@@ -1203,8 +1272,15 @@ pub fn plan_workspace(
                 test: true,
             });
         }
+        if let Some(target) = target {
+            let entries = match target {
+                RuntimeTarget::Main => graph.runtime,
+                RuntimeTarget::Test => graph.test_runtime,
+            };
+            runtime.insert(module.id.clone(), entries);
+        }
     }
-    Ok(plan)
+    Ok((plan, runtime))
 }
 
 /// Constructs ordered physical paths for launching a module, preserving duplicates.
@@ -1421,11 +1497,11 @@ fn task_digest(
         if exact_dir {
             found = true;
         }
-        let prefix = pattern.split(['*', '?']).next().unwrap_or("");
-        let base = if exact_dir || prefix.ends_with('/') {
-            root.join(prefix)
+        let base = if let Some(wildcard) = pattern.find(['*', '?']) {
+            let prefix = &pattern[..wildcard];
+            root.join(prefix.rsplit_once('/').map_or("", |(dir, _)| dir))
         } else {
-            root.join(prefix).parent().unwrap_or(root).to_path_buf()
+            root.join(pattern)
         };
         let mut files = Vec::new();
         collect(&base, &mut BuildWorkloadStats::default(), &mut files)?;

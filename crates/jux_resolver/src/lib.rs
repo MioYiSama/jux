@@ -5,7 +5,8 @@ mod pubgrub_solver;
 mod solver;
 
 pub use graph::{
-    ResolvedEntry, ResolvedGraph, restore_locked_module, restore_locked_module_for_target,
+    ResolvedEntry, ResolvedGraph, RestoreSession, restore_locked_module,
+    restore_locked_module_for_target,
 };
 pub use jux_manifest::ResolutionProfile;
 pub use solver::{

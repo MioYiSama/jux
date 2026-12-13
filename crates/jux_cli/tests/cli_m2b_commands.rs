@@ -11,6 +11,41 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 const JUX: &str = env!("CARGO_BIN_EXE_jux");
 
+#[test]
+fn credentials_cli_error_is_redacted() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let config = root.join("config");
+    fs::create_dir(&config)?;
+    let path = config.join("credentials.toml");
+    let marker = format!("private_marker_{}", std::process::id());
+    fs::write(&path, format!("[fixture]\ntoken = \"{marker}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    let output = Command::new(JUX)
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("profile"))
+        .env("JUX_CONFIG_HOME", &config)
+        .env("JUX_HOME", root.join("jux"))
+        .env_remove("JUX_CACHE")
+        .env_remove("JUX_CACHE_DIR")
+        .args(["x", "--offline", "example.fixture:demo:1"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "unexpected stdout");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("invalid credentials: {}", path.display())),
+        "missing safe context"
+    );
+    assert!(!stderr.contains(&marker), "credentials leaked in stderr");
+    Ok(())
+}
+
 fn run(command: &mut Command) -> Output {
     let out = command.output().expect("launch command");
     assert!(
@@ -125,6 +160,79 @@ fn publish_tool(root: &Path, repo: &Path) -> io::Result<()> {
 }
 
 #[test]
+fn versionless_x_refreshes_release() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = root.join("repo");
+    let caller = root.join("caller");
+    fs::create_dir(&caller)?;
+    publish_tool(root, &repo)?;
+    let repository = format!("fixture={}", file_url(&repo));
+    let command = || {
+        let mut command = Command::new(JUX);
+        command
+            .current_dir(&caller)
+            .env("JUX_HOME", root.join("home"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env_remove("JUX_CONFIG_HOME")
+            .env_remove("JUX_CACHE")
+            .env_remove("JUX_CACHE_DIR")
+            .env_remove("JUX_JDK");
+        command
+    };
+    let first = run(command().args(["x", "--repository", &repository, "local:tool", "arg"]));
+    assert_eq!(
+        String::from_utf8_lossy(&first.stdout).trim(),
+        "dependency:arg"
+    );
+    let source = root.join("Tool.java");
+    fs::write(
+        &source,
+        "package cli; public class Tool { public static void main(String[] args) { System.out.println(\"new\"); } }",
+    )?;
+    run(Command::new(javac())
+        .args(["--release", "17", "-d"])
+        .arg(root.join("classes"))
+        .arg(&source));
+    let tool = fs::read(root.join("classes/cli/Tool.class"))?;
+    let staging = root.join("staging");
+    let jar = publish(
+        &staging,
+        "tool",
+        "",
+        &[("cli/Tool.class", &tool)],
+        Some("cli.Tool"),
+    )?;
+    let version = repo.join("local/tool/2.0");
+    fs::create_dir_all(&version)?;
+    put(&version.join("tool-2.0.jar"), &fs::read(jar)?)?;
+    put(&version.join("tool-2.0.pom"), b"<project><modelVersion>4.0.0</modelVersion><groupId>local</groupId><artifactId>tool</artifactId><version>2.0</version></project>")?;
+    fs::write(
+        repo.join("local/tool/maven-metadata.xml"),
+        "<metadata><versioning><release>2.0</release><versions><version>1.0</version><version>2.0</version></versions></versioning></metadata>",
+    )?;
+    let second = run(command().args(["x", "--repository", &repository, "local:tool", "arg"]));
+    assert_eq!(String::from_utf8_lossy(&second.stdout).trim(), "new");
+    let pinned = run(command().args(["x", "--repository", &repository, "local:tool:1.0", "arg"]));
+    assert_eq!(
+        String::from_utf8_lossy(&pinned.stdout).trim(),
+        "dependency:arg"
+    );
+    fs::remove_dir_all(repo)?;
+    let offline = run(command().args([
+        "x",
+        "--offline",
+        "--repository",
+        &repository,
+        "local:tool",
+        "arg",
+    ]));
+    assert_eq!(String::from_utf8_lossy(&offline.stdout).trim(), "new");
+    Ok(())
+}
+
+#[test]
 fn thin_jar_and_script_find_transitive_class_without_writing_project_files() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -216,6 +324,157 @@ fn compact_source(caller: &Path, repo: &Path, mut command: Command) -> io::Resul
             String::from_utf8_lossy(&output.stdout).trim(),
             "dependency:a # b:compact"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_classpath_ignores_ambient_inputs() -> io::Result<()> {
+    for option in ["--no-daemon", "--offline"] {
+        for ambient_source in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let project = root.join("project");
+            let sources = project.join("src/main/java");
+            let ambient = root.join("ambient");
+            fs::create_dir_all(&sources)?;
+            fs::create_dir(&ambient)?;
+            fs::write(project.join("jux.toml"), "[package]\nname='isolation'\n")?;
+            let helper = root.join("AmbientHelper.java");
+            fs::write(
+                &helper,
+                "package ambientfixture; public class AmbientHelper {}",
+            )?;
+            run(Command::new(javac()).arg("-d").arg(&ambient).arg(&helper));
+            fs::write(
+                sources.join("Example.java"),
+                "import ambientfixture.AmbientHelper; class Example { AmbientHelper value; }",
+            )?;
+            if ambient_source {
+                fs::create_dir(project.join("ambientfixture"))?;
+                fs::copy(&helper, project.join("ambientfixture/AmbientHelper.java"))?;
+            }
+            let mut command = Command::new(JUX);
+            command
+                .current_dir(&project)
+                .env("JUX_HOME", root.join("home"))
+                .env("JUX_CACHE_DIR", root.join("cache"))
+                .env("JUX_JAVACD_IDLE_SECONDS", "2")
+                .env_remove("JUX_NO_DAEMON")
+                .env_remove("JUX_JDK")
+                .args(["build", option]);
+            if ambient_source {
+                command.env_remove("CLASSPATH");
+            } else {
+                command.env("CLASSPATH", &ambient);
+            }
+            let output = command.output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{option}, ambient_source={ambient_source}: {stderr}"
+            );
+            assert!(stderr.contains("AmbientHelper"), "{stderr}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_classpath_warm_parity() -> io::Result<()> {
+    for option in ["--no-daemon", "--offline"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = root.join("project");
+        let sources = project.join("src/main/java");
+        let ambient = root.join("ambient");
+        fs::create_dir_all(&sources)?;
+        fs::create_dir(&ambient)?;
+        fs::write(project.join("jux.toml"), "[package]\nname='warm'\n")?;
+        let helper = root.join("AmbientHelper.java");
+        fs::write(
+            &helper,
+            "package ambientfixture; public class AmbientHelper {}",
+        )?;
+        run(Command::new(javac()).arg("-d").arg(&ambient).arg(&helper));
+        let source = sources.join("Example.java");
+        fs::write(&source, "class Example {}")?;
+        let command = |project: &Path, home: &str, cache: &str| {
+            let mut command = Command::new(JUX);
+            command
+                .current_dir(project)
+                .env("JUX_HOME", root.join(home))
+                .env("JUX_CACHE_DIR", root.join(cache))
+                .env("JUX_JAVACD_IDLE_SECONDS", "2")
+                .env_remove("JUX_NO_DAEMON")
+                .env_remove("JUX_JDK");
+            command
+        };
+        run(command(&project, "home", "cache")
+            .env_remove("CLASSPATH")
+            .args(["build", option]));
+        let warm = run(command(&project, "home", "cache")
+            .env("CLASSPATH", &ambient)
+            .args(["build", option, "--stats-json"]));
+        let stats: serde_json::Value = serde_json::from_slice(&warm.stdout)?;
+        assert_eq!(stats["javac_modules_invoked"], 0, "{stats}");
+        let invalid = "import ambientfixture.AmbientHelper; class Example { AmbientHelper value; }";
+        fs::write(&source, invalid)?;
+        let clean = root.join("clean");
+        fs::create_dir_all(clean.join("src/main/java"))?;
+        fs::write(clean.join("jux.toml"), "[package]\nname='warm'\n")?;
+        fs::write(clean.join("src/main/java/Example.java"), invalid)?;
+        for (project, home, cache) in [
+            (&project, "home", "cache"),
+            (&clean, "clean-home", "clean-cache"),
+        ] {
+            let output = command(project, home, cache)
+                .env("CLASSPATH", &ambient)
+                .args(["build", option])
+                .output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{stderr}");
+            assert!(stderr.contains("AmbientHelper"), "{stderr}");
+        }
+
+        let workspace = root.join("workspace");
+        let app = workspace.join("app");
+        let lib = workspace.join("lib");
+        fs::create_dir_all(app.join("src/main/java"))?;
+        fs::create_dir_all(lib.join("src/main/java"))?;
+        fs::write(
+            workspace.join("jux.toml"),
+            "[workspace]\nmembers=['app','lib']\n",
+        )?;
+        fs::write(
+            app.join("jux.toml"),
+            "[package]\ngroup='g'\nname='app'\n[dependencies]\n'g:lib'={path='../lib'}\n",
+        )?;
+        fs::write(lib.join("jux.toml"), "[package]\ngroup='g'\nname='lib'\n")?;
+        fs::write(
+            lib.join("src/main/java/Choice.java"),
+            "package choice; public class Choice { public static final int VALUE = 7; }",
+        )?;
+        fs::write(
+            app.join("src/main/java/Main.java"),
+            "class Main { public static void main(String[] args) { System.out.print(choice.Choice.VALUE); } }",
+        )?;
+        let conflict = root.join("Choice.java");
+        fs::write(
+            &conflict,
+            "package choice; public class Choice { public static final int VALUE = 9; }",
+        )?;
+        run(Command::new(javac()).arg("-d").arg(&ambient).arg(&conflict));
+        run(command(&app, "workspace-home", "workspace-cache")
+            .env("CLASSPATH", &ambient)
+            .args(["build", option]));
+        let java = javac().with_file_name(format!("java{}", env::consts::EXE_SUFFIX));
+        let output = run(Command::new(java)
+            .arg("-cp")
+            .arg(app.join("target/classes"))
+            .arg("Main"));
+        assert_eq!(output.stdout, b"7");
     }
     Ok(())
 }
