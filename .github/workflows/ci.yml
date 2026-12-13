@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [fuzz_lexer, fuzz_parser, fuzz_classfile]
+        target: [fuzz_lexer, fuzz_parser, fuzz_classfile, fuzz_manifest, fuzz_maven]
     env:
       CARGO_FUZZ_VERSION: "0.13.1"
       FUZZ_TARGET: ${{ matrix.target }}
@@ -112,9 +112,71 @@ jobs:
           cargo test --locked -p jux_classfile --test platform_jep247_gate --test mr_jar_jep238_gate
           cargo test --locked -p jux_project --test project_v0_gates --test exporter_gates
           cargo test --locked -p jux_cli --test cli_project
+      - name: M2B MavenCompat dual-publish parity
+        run: cargo test --locked -p jux_resolver --test maven_compat_dual_publish_gate
+      - name: M2B stale output pruning
+        run: cargo test --locked -p jux_build --test stale_output_pruning_gate
+      - name: M2B migration and test invocations
+        run: cargo test --locked -p jux_cli --test cli_m2b_migrate_and_test_gate
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: M2B incremental workload and isolated execution
+        run: |
+          cargo test --locked -p jux_build --test incremental_workload_and_contracts_gate
+          cargo test --locked -p jux_javacd --lib
+          cargo test --locked -p jux_cli --test cli_m2b_commands
       - name: Doc
         if: matrix.os == 'ubuntu-latest'
         run: cargo doc --workspace --all-features --no-deps
+
+  m2b-maven-parity:
+    name: M2B Maven reactor parity (${{ matrix.repo }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: apache/commons-geometry
+            sha: 5326851864f93a486409562628afaaa485b6d99f
+          - repo: apache/commons-numbers
+            sha: 77f715769e4039acb4babd9add80b78a06ca7279
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: .corpus/maven-parity
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: .corpus/maven-parity/**/pom.xml
+      - run: cargo build --locked -p jux_cli
+      - name: Compare actual Maven and jux invocations
+        env:
+          PINNED_SHA: ${{ matrix.sha }}
+        run: |
+          cd .corpus/maven-parity
+          test "$(git rev-parse HEAD)" = "$PINNED_SHA"
+          maven_checkout="$PWD"
+          jux_checkout="$(mktemp -d "$RUNNER_TEMP/m2b-native.XXXXXX")"
+          git archive HEAD | tar -x -C "$jux_checkout"
+          mvn -B -ntp test
+          cd "$jux_checkout"
+          "$GITHUB_WORKSPACE/target/debug/jux" migrate --from maven
+          "$GITHUB_WORKSPACE/target/debug/jux" test --jdk "$JAVA_HOME" --format json > "$RUNNER_TEMP/jux-tests.json"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/check_m2b_test_parity.py" "$maven_checkout" "$RUNNER_TEMP/jux-tests.json"
 
   java-corpus:
     name: Real Java Corpus (${{ matrix.name }} ${{ matrix.tag }})

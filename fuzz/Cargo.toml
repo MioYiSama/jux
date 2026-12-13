@@ -2,6 +2,7 @@
 name = "jux-fuzz"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.88"
 publish = false
 
 [package.metadata]
@@ -12,6 +13,8 @@ libfuzzer-sys = "0.4"
 jux_base = { path = "../crates/jux_base" }
 jux_classfile = { path = "../crates/jux_classfile" }
 jux_lexer = { path = "../crates/jux_lexer" }
+jux_manifest = { path = "../crates/jux_manifest" }
+jux_maven = { path = "../crates/jux_maven" }
 jux_syntax = { path = "../crates/jux_syntax" }
 
 [[bin]]
@@ -31,6 +34,20 @@ bench = false
 [[bin]]
 name = "fuzz_classfile"
 path = "fuzz_targets/fuzz_classfile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_manifest"
+path = "fuzz_targets/fuzz_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_maven"
+path = "fuzz_targets/fuzz_maven.rs"
 test = false
 doc = false
 bench = false

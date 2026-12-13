@@ -30,6 +30,7 @@ pub enum SyncError {
 pub fn sync(path: &Path, jdk: Option<&str>) -> Result<ProjectModel, SyncError> {
     let mut model = crate::discover::discover_build(path, jdk)?;
     match model.build_system {
+        BuildSystemKind::Jux => return crate::native::sync(&model.workspace_root, jdk),
         BuildSystemKind::Maven => crate::maven_export::export(&mut model)?,
         BuildSystemKind::Gradle => crate::gradle_export::export(&mut model)?,
         BuildSystemKind::Detached => return Ok(model),

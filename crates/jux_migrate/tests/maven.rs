@@ -1,0 +1,218 @@
+//! Integration coverage for Maven reactor migration.
+
+use std::fs;
+use std::path::Path;
+
+use jux_migrate::migrate_maven_workspace;
+use tempfile::TempDir;
+use toml::Value;
+
+fn write(root: &Path, path: &str, content: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().expect("fixture parent")).expect("create fixture directory");
+    fs::write(path, content).expect("write fixture");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one migrated reactor exercises all related manifest fields"
+)]
+fn reactor_preserves_comments_and_maps_local_dependencies_and_compiler() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path();
+    write(
+        root,
+        "pom.xml",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
+      <groupId>org.example</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging>
+      <properties><maven.compiler.release>17</maven.compiler.release><lib.version>2.1</lib.version></properties>
+      <modules><module>core</module><module>app</module></modules>
+      <dependencyManagement><dependencies><dependency><groupId>ext</groupId><artifactId>lib</artifactId><version>${lib.version}</version></dependency><dependency><groupId>ext</groupId><artifactId>lib</artifactId><classifier>tests</classifier><version>2.2</version></dependency></dependencies></dependencyManagement>
+      <build><resources><resource><directory>assets</directory></resource><resource><directory>${basedir}</directory><targetPath>META-INF</targetPath><includes><include>NOTICE.txt</include></includes></resource></resources></build>
+      </project>"#,
+    );
+    write(
+        root,
+        "core/pom.xml",
+        r"<project><modelVersion>4.0.0</modelVersion><parent><groupId>org.example</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>core</artifactId></project>",
+    );
+    write(
+        root,
+        "app/pom.xml",
+        r"<project><modelVersion>4.0.0</modelVersion><parent><groupId>org.example</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>app</artifactId>
+      <dependencies><dependency><groupId>org.example</groupId><artifactId>core</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>org.example</groupId><artifactId>core</artifactId><version>${project.version}</version><scope>test</scope><type>test-jar</type></dependency>
+      <dependency><groupId>ext</groupId><artifactId>lib</artifactId><scope>test</scope><classifier>tests</classifier><optional>true</optional><exclusions><exclusion><groupId>x</groupId><artifactId>*</artifactId></exclusion></exclusions></dependency>
+      <dependency><groupId>org.projectlombok</groupId><artifactId>lombok</artifactId><version>1.18</version><scope>provided</scope></dependency></dependencies>
+      <build><sourceDirectory>custom/java</sourceDirectory><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><parameters>true</parameters><compilerArgs><arg>-Xlint</arg></compilerArgs><annotationProcessorPaths><path><groupId>ext</groupId><artifactId>processor</artifactId><version>3</version></path></annotationProcessorPaths></configuration></plugin><plugin><groupId>org.example</groupId><artifactId>special-plugin</artifactId></plugin></plugins></build>
+      </project>",
+    );
+    let existing =
+        "# keep this comment\n[fmt]\nline-width = 88 # keep width\n[toolchain]\njava = \"21\"\n";
+    write(root, "app/jux.toml", existing);
+    let plan = migrate_maven_workspace(&root.join("pom.xml")).expect("migration");
+    assert_eq!(plan.files.len(), 3);
+    assert_eq!(plan.files[2].original.as_deref(), Some(existing));
+    assert!(plan.files[2].content.contains("# keep this comment"));
+    assert!(plan.files[2].content.contains("# keep width"));
+    assert_eq!(
+        fs::read_to_string(root.join("app/jux.toml")).expect("original"),
+        existing
+    );
+    let root_manifest: Value = toml::from_str(&plan.files[0].content).expect("root TOML");
+    assert_eq!(
+        root_manifest["workspace"]["resolver"].as_str(),
+        Some("maven-compat")
+    );
+    assert!(
+        root_manifest["workspace"].get("toolchain").is_none(),
+        "a compiler release is not a JDK pin"
+    );
+    assert_eq!(
+        root_manifest["workspace"]["dependencies"]["ext:lib"].as_str(),
+        Some("2.1")
+    );
+    let app: Value = toml::from_str(&plan.files[2].content).expect("app TOML");
+    assert_eq!(
+        app["dependencies"]["org.example:core"]["path"].as_str(),
+        Some("../core")
+    );
+    assert_eq!(
+        app["test-dependencies"]["org.example:core"]["path"].as_str(),
+        Some("../core")
+    );
+    assert_eq!(
+        app["test-dependencies"]["org.example:core"]["ext"].as_str(),
+        Some("test-jar")
+    );
+    assert_eq!(
+        app["test-dependencies"]["ext:lib"]["version"].as_str(),
+        Some("2.2")
+    );
+    assert_eq!(
+        app["test-dependencies"]["ext:lib"]["classifier"].as_str(),
+        Some("tests")
+    );
+    assert_eq!(
+        app["test-dependencies"]["ext:lib"]["exclusions"][0].as_str(),
+        Some("x:*")
+    );
+    assert_eq!(
+        app["annotation-processors"]["org.projectlombok:lombok"].as_str(),
+        Some("1.18")
+    );
+    assert_eq!(
+        app["annotation-processors"]["ext:processor"].as_str(),
+        Some("3")
+    );
+    assert_eq!(app["compile"]["parameters"].as_bool(), Some(true));
+    assert_eq!(app["sources"]["main"][0].as_str(), Some("custom/java"));
+    assert_eq!(
+        app["sources"]["resources"].as_array(),
+        Some(&vec![Value::String("assets".into())])
+    );
+    assert!(plan.unmapped_plugins.iter().any(|s| {
+        s.starts_with("configured resources directory")
+            && s.ends_with(
+                "app/pom.xml)"
+                    .replace('/', std::path::MAIN_SEPARATOR_STR)
+                    .as_str(),
+            )
+    }));
+    assert_eq!(app["toolchain"]["java"].as_str(), Some("21"));
+    assert!(
+        plan.unmapped_plugins
+            .iter()
+            .any(|s| s.contains("org.example:special-plugin"))
+    );
+}
+
+#[test]
+fn reactor_cycles_credentials_and_active_profiles_are_handled() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path();
+    write(
+        root,
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version><modules><module>.</module></modules></project>",
+    );
+    assert!(migrate_maven_workspace(&root.join("pom.xml")).is_err());
+    write(
+        root,
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version><repositories><repository><id>bad</id><url>https://user:pass@example.com/repo</url></repository></repositories></project>",
+    );
+    assert!(migrate_maven_workspace(&root.join("pom.xml")).is_err());
+    write(
+        root,
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version><profiles><profile><id>default</id><activation><activeByDefault>true</activeByDefault></activation><dependencies><dependency><groupId>example</groupId><artifactId>active</artifactId><version>2</version></dependency></dependencies></profile></profiles></project>",
+    );
+    let result = migrate_maven_workspace(&root.join("pom.xml")).expect("active profile");
+    let manifest: Value = toml::from_str(&result.files[0].content).expect("manifest");
+    assert_eq!(
+        manifest["dependencies"]["example:active"].as_str(),
+        Some("2")
+    );
+}
+
+#[test]
+fn nested_pom_aggregators_contribute_members_without_becoming_packages() {
+    let dir = TempDir::new().expect("temporary directory");
+    write(
+        dir.path(),
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging><modules><module>group</module></modules></project>",
+    );
+    write(
+        dir.path(),
+        "group/pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>group</artifactId><packaging>pom</packaging><modules><module>app</module></modules></project>",
+    );
+    write(
+        dir.path(),
+        "group/app/pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>group</artifactId><version>1</version></parent><artifactId>app</artifactId></project>",
+    );
+    let plan = migrate_maven_workspace(&dir.path().join("pom.xml")).expect("migration");
+    assert_eq!(plan.files.len(), 2);
+    let manifest: Value = toml::from_str(&plan.files[0].content).expect("root manifest");
+    assert!(manifest.get("package").is_none());
+    assert_eq!(
+        manifest["workspace"]["members"][0].as_str(),
+        Some("group/app")
+    );
+    assert!(plan.files[1].path.ends_with("group/app/jux.toml"));
+}
+
+#[test]
+fn toolchains_plugin_selects_jdk_separately_from_compiler_release() {
+    let dir = TempDir::new().expect("temporary directory");
+    write(
+        dir.path(),
+        "pom.xml",
+        r"<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version>
+      <properties><maven.compiler.release>17</maven.compiler.release><maven.compiler.source>1.8</maven.compiler.source><maven.compiler.target>1.8</maven.compiler.target></properties>
+      <build><plugins><plugin><artifactId>maven-toolchains-plugin</artifactId><executions><execution><configuration><toolchains><jdk><version>21</version><vendor>temurin</vendor></jdk></toolchains></configuration></execution></executions></plugin></plugins></build></project>",
+    );
+    let plan = migrate_maven_workspace(&dir.path().join("pom.xml")).expect("migration");
+    let manifest: Value = toml::from_str(&plan.files[0].content).expect("manifest");
+    assert_eq!(manifest["compile"]["release"].as_str(), Some("17"));
+    assert!(manifest["compile"].get("source").is_none());
+    assert!(manifest["compile"].get("target").is_none());
+    assert_eq!(manifest["toolchain"]["java"].as_str(), Some("21"));
+    assert_eq!(manifest["toolchain"]["vendor"].as_str(), Some("temurin"));
+}
+
+#[test]
+fn cyclic_and_missing_properties_produce_diagnostics() {
+    let dir = TempDir::new().expect("temporary directory");
+    for property in ["<x>${y}</x><y>${x}</y>", "<x>${missing}</x>"] {
+        let pom = format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>${{x}}</version><properties>{property}</properties></project>"
+        );
+        write(dir.path(), "pom.xml", &pom);
+        assert!(migrate_maven_workspace(&dir.path().join("pom.xml")).is_err());
+    }
+}

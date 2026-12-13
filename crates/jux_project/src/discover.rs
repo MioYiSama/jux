@@ -62,6 +62,17 @@ pub(crate) fn discover_build(path: &Path, jdk: Option<&str>) -> Result<ProjectMo
 }
 
 fn from_build_files(start: &Path, jdk: Option<&str>) -> Result<ProjectModel, ProjectError> {
+    for root in start.ancestors() {
+        let manifest = root.join("jux.toml");
+        if manifest.is_file() {
+            let text = fs::read_to_string(&manifest)?;
+            if jux_manifest::has_project_or_workspace_manifest(&text).map_err(|error| {
+                ProjectError::InvalidModel(format!("{}: {error}", manifest.display()))
+            })? {
+                return crate::native::discover(root, jdk);
+            }
+        }
+    }
     let root = start.ancestors().find(|p| {
         p.join("pom.xml").is_file()
             || p.join("settings.gradle").is_file()
@@ -86,7 +97,7 @@ fn from_build_files(start: &Path, jdk: Option<&str>) -> Result<ProjectModel, Pro
     match kind {
         BuildSystemKind::Maven => discover_maven(&mut model, &root, &mut Vec::new())?,
         BuildSystemKind::Gradle => discover_gradle(&mut model, &root)?,
-        BuildSystemKind::Detached => unreachable!(),
+        BuildSystemKind::Jux | BuildSystemKind::Detached => unreachable!(),
     }
     audit_static_gaps(&mut model)?;
     Ok(model)
@@ -113,7 +124,7 @@ pub fn detached(root: &Path, jdk: Option<&str>) -> Result<ProjectModel, ProjectE
     Ok(model)
 }
 
-fn base_model(
+pub(crate) fn base_model(
     root: &Path,
     build_system: BuildSystemKind,
     jdk: Option<&str>,

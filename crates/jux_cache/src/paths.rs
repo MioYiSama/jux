@@ -121,6 +121,30 @@ impl JuxDirs {
     pub fn cas_dir(&self) -> PathBuf {
         self.cache.join("cas")
     }
+    /// Directory containing `config.toml` and user-only credentials.
+    pub fn config_home(&self) -> &Path {
+        self.config.parent().unwrap_or_else(|| Path::new("."))
+    }
+    /// Root directory for disposable jux data.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache
+    }
+    /// Directory for checked repository metadata.
+    pub fn metadata_cache_dir(&self) -> PathBuf {
+        self.cache.join("metadata")
+    }
+    /// Directory for build output snapshots.
+    pub fn build_cache_dir(&self) -> PathBuf {
+        self.cache.join("build")
+    }
+    /// Directory for generated runtime JARs and control files.
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.cache.join("runtime")
+    }
+    /// Directory for logical archive names used by JPMS.
+    pub fn modulepath_cache_dir(&self) -> PathBuf {
+        self.cache.join("modulepath")
+    }
     /// Directory containing cached JDK index shards.
     pub fn jdk_index_cache_dir(&self) -> PathBuf {
         self.cache.join("jdk-index")

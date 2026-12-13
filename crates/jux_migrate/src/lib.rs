@@ -3,6 +3,9 @@
 mod checkstyle;
 mod editorconfig;
 mod mapping;
+mod maven;
+
+pub use maven::{MavenMigrationFile, MavenMigrationPlan, migrate_maven_workspace};
 
 use std::path::Path;
 
@@ -28,6 +31,18 @@ pub enum MigrationError {
     /// Invalid Checkstyle XML.
     #[error("invalid Checkstyle XML: {0}")]
     Xml(String),
+    /// An input or output file could not be read.
+    #[error("{path}: {source}")]
+    Io {
+        /// Affected file.
+        path: std::path::PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Maven project cannot be migrated faithfully.
+    #[error("invalid Maven project: {0}")]
+    Maven(String),
     /// Invalid existing TOML.
     #[error("invalid existing TOML: {0}")]
     Toml(#[from] toml_edit::TomlError),

@@ -1,0 +1,1293 @@
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    fmt::Write,
+};
+
+use jux_cache::{CasStore, JuxDirs};
+use jux_manifest::{
+    LoadedWorkspace, LockArtifact, LockModule, LockPackage, Lockfile, ResolutionProfile,
+};
+use jux_maven::{
+    ArtifactCoord, ArtifactFileSpec, EffectivePomResolver, ExclusionPattern, GroupArtifact,
+    MavenVersion, Repository, RepositoryClient, VersionConstraint,
+};
+
+use crate::{ResolveError, ResolvedEntry, ResolvedGraph};
+
+/// A dependency declared by a workspace module.
+#[derive(Debug, Clone)]
+pub enum Dependency {
+    /// A repository dependency.
+    External(jux_maven::Dependency),
+    /// Another workspace module.
+    Module {
+        /// Referenced module identifier.
+        module_id: String,
+        /// Maven scope for this edge.
+        scope: String,
+        /// Omit this edge when its declaring module is transitive.
+        optional: bool,
+        /// Exclusions inherited by all paths through this module.
+        exclusions: Vec<ExclusionPattern>,
+    },
+}
+
+/// Ordered declarations and management constraints for one module.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleRequest {
+    /// Workspace identifier.
+    pub id: String,
+    /// Dependencies in declaration order.
+    pub dependencies: Vec<Dependency>,
+    /// Independent annotation-processor dependencies.
+    pub processors: Vec<Dependency>,
+    /// Dependency-management overrides from imported BOMs.
+    pub management: Vec<jux_maven::Dependency>,
+    /// Direct dependencies exported by workspace modules, keyed by module ID.
+    pub module_exports: BTreeMap<String, Vec<Dependency>>,
+}
+
+/// Resolved paths and the corresponding lockfile records.
+#[derive(Debug, Clone)]
+pub struct Resolution {
+    /// Ordered role paths.
+    pub graph: ResolvedGraph,
+    /// External package records.
+    pub packages: Vec<LockPackage>,
+    /// Ordered module record.
+    pub module: LockModule,
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Compile,
+    Runtime,
+    TestCompile,
+    TestRuntime,
+    Processor,
+}
+
+fn visible(role: Role, scope: &str) -> bool {
+    match role {
+        Role::Compile => matches!(scope, "compile" | "provided" | "system"),
+        Role::Runtime | Role::Processor => matches!(scope, "compile" | "runtime"),
+        Role::TestCompile => matches!(scope, "compile" | "provided" | "system" | "test"),
+        Role::TestRuntime => matches!(scope, "compile" | "runtime" | "test"),
+    }
+}
+
+fn transitive_scope(parent: &str, child: &str) -> Option<&'static str> {
+    match (parent, child) {
+        ("compile", "compile") => Some("compile"),
+        ("compile", "runtime") | ("runtime", "compile" | "runtime") => Some("runtime"),
+        ("provided", "compile" | "runtime") => Some("provided"),
+        ("test", "compile" | "runtime") => Some("test"),
+        _ => None,
+    }
+}
+
+fn select_version(
+    client: &RepositoryClient,
+    dep: &jux_maven::Dependency,
+) -> Result<String, ResolveError> {
+    let requirement = dep.version.as_deref().ok_or_else(|| {
+        ResolveError::Invalid(format!(
+            "missing version for {}:{}",
+            dep.group, dep.artifact
+        ))
+    })?;
+    if !requirement.starts_with(['[', '(', '^', '~']) {
+        return Ok(requirement.to_owned());
+    }
+    let constraint: VersionConstraint = requirement.parse()?;
+    let ga = GroupArtifact {
+        group: dep.group.clone(),
+        artifact: dep.artifact.clone(),
+    };
+    let mut versions = client
+        .versions(&ga)?
+        .into_iter()
+        .map(|v| v.parse::<MavenVersion>())
+        .collect::<Result<Vec<_>, _>>()?;
+    versions.sort();
+    versions
+        .into_iter()
+        .rev()
+        .find(|v| constraint.contains(v))
+        .map(|v| v.to_string())
+        .ok_or_else(|| ResolveError::Invalid(format!("no version of {ga} satisfies {requirement}")))
+}
+
+pub(crate) struct GradleVariant {
+    coordinate: ArtifactCoord,
+    files: Vec<jux_maven::GradleFile>,
+    pub(crate) dependencies: Vec<jux_maven::Dependency>,
+    pub(crate) constraints: Vec<jux_maven::Dependency>,
+    pub(crate) capabilities: Vec<jux_maven::GradleCapability>,
+}
+
+pub(crate) fn gradle_variant(
+    client: &RepositoryClient,
+    coord: &ArtifactCoord,
+    compile: bool,
+) -> Result<Option<GradleVariant>, jux_maven::MavenError> {
+    let mut current = coord.clone();
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(current.to_string()) {
+            return Err(jux_maven::MavenError::Invalid(format!(
+                "Gradle metadata redirect cycle at {current}"
+            )));
+        }
+        let Some(module) = client.gradle_module(&current)? else {
+            return Ok(None);
+        };
+        let usage = if compile { "java-api" } else { "java-runtime" };
+        let Some(variant) = module.variants.into_iter().find(|v| {
+            v.attributes
+                .get("org.gradle.usage")
+                .and_then(|v| v.as_str())
+                == Some(usage)
+        }) else {
+            return Ok(None);
+        };
+        if let Some(redirect) = variant.available_at {
+            current = ArtifactCoord {
+                group: redirect.group,
+                artifact: redirect.module,
+                version: redirect.version,
+            };
+            continue;
+        }
+        let convert = |d: jux_maven::GradleDependency| jux_maven::Dependency {
+            group: d.group,
+            artifact: d.module,
+            version: d
+                .version
+                .and_then(|v| v.strictly.or(v.requires).or(v.prefers)),
+            scope: None,
+            kind: None,
+            classifier: None,
+            optional: false,
+            exclusions: d.excludes,
+            system_path: None,
+        };
+        let dependencies = variant.dependencies.into_iter().map(convert).collect();
+        let constraints = variant
+            .dependency_constraints
+            .into_iter()
+            .map(convert)
+            .collect();
+        return Ok(Some(GradleVariant {
+            coordinate: current,
+            files: variant.files,
+            dependencies,
+            constraints,
+            capabilities: variant.capabilities,
+        }));
+    }
+}
+
+pub(crate) fn extend_exclusions(
+    mut inherited: Vec<ExclusionPattern>,
+    added: Vec<ExclusionPattern>,
+) -> Vec<ExclusionPattern> {
+    if !added.is_empty() {
+        inherited.extend(added);
+        inherited.sort_unstable();
+        inherited.dedup();
+    }
+    inherited
+}
+
+#[derive(Clone)]
+struct Pending {
+    dep: Dependency,
+    exclusions: Vec<ExclusionPattern>,
+    scope: String,
+    depth: usize,
+    order: Vec<usize>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolution maintains shared traversal state across dependency kinds"
+)]
+fn role_graph(
+    poms: &EffectivePomResolver<'_>,
+    profile: ResolutionProfile,
+    roots: &[Dependency],
+    management: &[jux_maven::Dependency],
+    exports: &BTreeMap<String, Vec<Dependency>>,
+    role: Role,
+    packages: &mut BTreeMap<String, LockPackage>,
+) -> Result<(Vec<ResolvedEntry>, Vec<String>), ResolveError> {
+    let client = poms.repository();
+    let selected = if matches!(profile, ResolutionProfile::PubGrub) {
+        let mut selected_roots: Vec<_> = roots
+            .iter()
+            .filter(|dep| {
+                let scope = match dep {
+                    Dependency::External(d) => d.scope.as_deref().unwrap_or("compile"),
+                    Dependency::Module { scope, .. } => scope,
+                };
+                visible(role, scope)
+            })
+            .cloned()
+            .collect();
+        let mut pending: VecDeque<_> = selected_roots
+            .iter()
+            .filter_map(|dep| match dep {
+                Dependency::Module {
+                    module_id,
+                    scope,
+                    exclusions,
+                    ..
+                } => Some((module_id.clone(), scope.clone(), exclusions.clone())),
+                Dependency::External(_) => None,
+            })
+            .collect();
+        let mut visited = HashSet::new();
+        while let Some((id, scope, exclusions)) = pending.pop_front() {
+            if !visited.insert((id.clone(), scope.clone(), exclusions.clone())) {
+                continue;
+            }
+            if let Some(children) = exports.get(id.strip_suffix("#test").unwrap_or(&id)) {
+                for child in children {
+                    let child_scope = match child {
+                        Dependency::External(d)
+                            if d.optional
+                                || exclusions.iter().any(|e| e.matches(&d.group, &d.artifact)) =>
+                        {
+                            continue;
+                        }
+                        Dependency::External(d) => d.scope.as_deref().unwrap_or("compile"),
+                        Dependency::Module { optional: true, .. } => continue,
+                        Dependency::Module { module_id, .. }
+                            if module_id.split_once(':').is_some_and(|(g, a)| {
+                                exclusions.iter().any(|e| e.matches(g, a))
+                            }) =>
+                        {
+                            continue;
+                        }
+                        Dependency::Module { scope, .. } => scope,
+                    };
+                    let Some(scope) =
+                        transitive_scope(&scope, child_scope).filter(|scope| visible(role, scope))
+                    else {
+                        continue;
+                    };
+                    let mut child = child.clone();
+                    match &mut child {
+                        Dependency::External(d) => {
+                            d.scope = Some(scope.into());
+                            d.exclusions = extend_exclusions(
+                                exclusions.clone(),
+                                std::mem::take(&mut d.exclusions),
+                            );
+                        }
+                        Dependency::Module {
+                            module_id,
+                            scope: child_scope,
+                            exclusions: child_exclusions,
+                            ..
+                        } => {
+                            *child_scope = scope.into();
+                            *child_exclusions = extend_exclusions(
+                                exclusions.clone(),
+                                std::mem::take(child_exclusions),
+                            );
+                            pending.push_back((
+                                module_id.clone(),
+                                child_scope.clone(),
+                                child_exclusions.clone(),
+                            ));
+                        }
+                    }
+                    selected_roots.push(child);
+                }
+            }
+        }
+        crate::pubgrub_solver::solve(
+            poms,
+            &selected_roots,
+            management,
+            matches!(role, Role::Compile | Role::TestCompile),
+        )?
+    } else {
+        BTreeMap::new()
+    };
+    let mut queue = VecDeque::new();
+    for (index, dep) in roots.iter().enumerate() {
+        let scope = match dep {
+            Dependency::External(d) => d.scope.as_deref().unwrap_or("compile"),
+            Dependency::Module { scope, .. } => scope,
+        };
+        if visible(role, scope) {
+            queue.push_back(Pending {
+                dep: dep.clone(),
+                exclusions: Vec::new(),
+                scope: scope.to_owned(),
+                depth: 0,
+                order: vec![index],
+            });
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut expanded = HashSet::new();
+    let mut resolved = BTreeMap::<String, String>::new();
+    let mut edges = Vec::<(String, String)>::new();
+    let mut entries = Vec::new();
+    let mut references = Vec::new();
+    let mut order = Vec::new();
+    while let Some(pending) = queue.pop_front() {
+        let mut dep = match pending.dep {
+            Dependency::Module {
+                module_id,
+                scope: declared_scope,
+                optional,
+                exclusions,
+            } => {
+                if pending.depth > 0 && optional {
+                    continue;
+                }
+                if let Some((group, artifact)) = module_id.split_once(':')
+                    && pending
+                        .exclusions
+                        .iter()
+                        .any(|e| e.matches(group, artifact))
+                {
+                    continue;
+                }
+                let scope = if pending.depth == 0 {
+                    pending.scope.clone()
+                } else {
+                    match transitive_scope(&pending.scope, &declared_scope) {
+                        Some(scope) => scope.to_owned(),
+                        None => continue,
+                    }
+                };
+                if !visible(role, &scope) {
+                    continue;
+                }
+                let key = format!("module:{module_id}");
+                let first = seen.insert(key.clone());
+                let inherited = extend_exclusions(pending.exclusions, exclusions);
+                if profile == ResolutionProfile::MavenCompat {
+                    if !first {
+                        continue;
+                    }
+                } else if !expanded.insert((key.clone(), scope.clone(), inherited.clone())) {
+                    continue;
+                }
+                if first {
+                    order.push(pending.order.clone());
+                    references.push(key);
+                    entries.push(ResolvedEntry::ModuleOutput {
+                        module_id: module_id.clone(),
+                    });
+                }
+                if let Some(children) =
+                    exports.get(module_id.strip_suffix("#test").unwrap_or(&module_id))
+                {
+                    for (index, child) in children.iter().enumerate() {
+                        if matches!(child, Dependency::External(d) if d.optional)
+                            || matches!(child, Dependency::Module { optional: true, .. })
+                        {
+                            continue;
+                        }
+                        queue.push_back(Pending {
+                            dep: child.clone(),
+                            exclusions: inherited.clone(),
+                            scope: scope.clone(),
+                            depth: pending.depth + 1,
+                            order: {
+                                let mut order = pending.order.clone();
+                                order.push(index);
+                                order
+                            },
+                        });
+                    }
+                }
+                continue;
+            }
+            Dependency::External(dep) => dep,
+        };
+        if pending
+            .exclusions
+            .iter()
+            .any(|e| e.matches(&dep.group, &dep.artifact))
+        {
+            continue;
+        }
+        if pending.depth > 0
+            && let Some(over) = management.iter().find(|m| {
+                m.group == dep.group && m.artifact == dep.artifact && m.classifier == dep.classifier
+            })
+        {
+            if over.version.is_some() {
+                dep.version.clone_from(&over.version);
+            }
+            if over.scope.is_some() {
+                dep.scope.clone_from(&over.scope);
+            }
+            if !over.exclusions.is_empty() {
+                dep.exclusions.clone_from(&over.exclusions);
+            }
+        }
+        let scope = if pending.depth == 0 {
+            pending.scope.clone()
+        } else {
+            match transitive_scope(&pending.scope, dep.scope.as_deref().unwrap_or("compile")) {
+                Some(scope) => scope.to_owned(),
+                None => continue,
+            }
+        };
+        if !visible(role, &scope) {
+            continue;
+        }
+        let key = format!(
+            "{}:{}:{}:{}",
+            dep.group,
+            dep.artifact,
+            dep.kind.as_deref().unwrap_or("jar"),
+            dep.classifier.as_deref().unwrap_or("")
+        );
+        let first = seen.insert(key.clone());
+        let exclusions = extend_exclusions(pending.exclusions, std::mem::take(&mut dep.exclusions));
+        if scope == "system" || profile == ResolutionProfile::MavenCompat {
+            if !first {
+                continue;
+            }
+        } else if !expanded.insert((key, scope.clone(), exclusions.clone())) {
+            continue;
+        }
+        let ga = format!("{}:{}", dep.group, dep.artifact);
+        let version = selected
+            .get(&ga)
+            .cloned()
+            .map_or_else(|| select_version(client, &dep), Ok)?;
+        let mut coord = ArtifactCoord {
+            group: dep.group.clone(),
+            artifact: dep.artifact.clone(),
+            version,
+        };
+        if scope == "system" {
+            let system_path = dep.system_path.as_deref().ok_or_else(|| {
+                ResolveError::Invalid(format!("system dependency {coord} has no systemPath"))
+            })?;
+            let artifact = client.import_system_jar(std::path::Path::new(system_path))?;
+            let id = coord.to_string();
+            let reference = dep
+                .classifier
+                .as_ref()
+                .map_or_else(|| format!("pkg:{id}"), |c| format!("pkg:{id}:{c}"));
+            order.push(pending.order.clone());
+            references.push(reference);
+            entries.push(ResolvedEntry::ExternalJar {
+                path: artifact.path,
+                digest: artifact.sha256,
+                logical_filename: artifact.logical_filename.clone(),
+            });
+            packages.entry(id.clone()).or_insert_with(|| LockPackage {
+                id,
+                group: coord.group,
+                artifact: coord.artifact,
+                version: coord.version,
+                source: format!("system:{system_path}"),
+                repository_id: None,
+                artifacts: vec![LockArtifact {
+                    ext: "jar".into(),
+                    classifier: dep.classifier,
+                    os: None,
+                    arch: None,
+                    sha256: artifact.sha256.to_string(),
+                    size: artifact.size,
+                    optional: dep.optional,
+                    logical_filename: Some(artifact.logical_filename),
+                    url: None,
+                    coordinate: None,
+                }],
+                dependencies: Vec::new(),
+            });
+            continue;
+        }
+        let mut pom = poms.resolve(&coord)?;
+        let mut relocations = HashSet::new();
+        while let Some(relocation) = pom.relocation.clone() {
+            if !relocations.insert(coord.to_string()) {
+                return Err(ResolveError::Invalid(format!(
+                    "relocation cycle at {coord}"
+                )));
+            }
+            coord = relocation;
+            pom = poms.resolve(&coord)?;
+        }
+        let variant = if matches!(profile, ResolutionProfile::PubGrub) {
+            gradle_variant(
+                client,
+                &coord,
+                matches!(role, Role::Compile | Role::TestCompile),
+            )?
+        } else {
+            None
+        };
+        let id = coord.to_string();
+        resolved.insert(ga, id.clone());
+        let extension = if dep.kind.as_deref() == Some("test-jar") {
+            dep.classifier.get_or_insert_with(|| "tests".into());
+            "jar".into()
+        } else {
+            dep.kind.clone().unwrap_or_else(|| "jar".into())
+        };
+        if first && extension != "pom" {
+            let spec = ArtifactFileSpec {
+                extension: extension.clone(),
+                classifier: dep.classifier.clone(),
+            };
+            let files: Vec<_> = match &variant {
+                Some(variant) if !variant.files.is_empty() => variant
+                    .files
+                    .iter()
+                    .map(|file| {
+                        client
+                            .gradle_artifact(&variant.coordinate, file)
+                            .map(|artifact| (artifact, Some((&variant.coordinate, file))))
+                    })
+                    .collect::<Result<_, _>>()?,
+                _ => vec![(client.artifact(&coord, &spec)?, None)],
+            };
+            for (artifact, gradle_file) in files {
+                let mut reference = dep
+                    .classifier
+                    .as_ref()
+                    .map_or_else(|| format!("pkg:{id}"), |c| format!("pkg:{id}:{c}"));
+                if gradle_file.is_some() {
+                    write!(reference, "@{}", artifact.sha256)
+                        .expect("writing to a String cannot fail");
+                }
+                order.push(pending.order.clone());
+                references.push(reference);
+                entries.push(ResolvedEntry::ExternalJar {
+                    path: artifact.path,
+                    digest: artifact.sha256,
+                    logical_filename: artifact.logical_filename.clone(),
+                });
+                let package = packages.entry(id.clone()).or_insert_with(|| LockPackage {
+                    id: id.clone(),
+                    group: coord.group.clone(),
+                    artifact: coord.artifact.clone(),
+                    version: coord.version.clone(),
+                    source: artifact.repository,
+                    repository_id: Some(artifact.repository_id),
+                    artifacts: Vec::new(),
+                    dependencies: Vec::new(),
+                });
+                let sha256 = artifact.sha256.to_string();
+                if !package.artifacts.iter().any(|a| {
+                    a.ext == extension && a.classifier == dep.classifier && a.sha256 == sha256
+                }) {
+                    package.artifacts.push(LockArtifact {
+                        ext: extension.clone(),
+                        classifier: dep.classifier.clone(),
+                        os: None,
+                        arch: None,
+                        sha256,
+                        size: artifact.size,
+                        optional: dep.optional,
+                        logical_filename: Some(artifact.logical_filename),
+                        url: gradle_file.map(|(_, file)| file.url.clone()),
+                        coordinate: gradle_file.map(|(target, _)| target.to_string()),
+                    });
+                }
+            }
+        }
+        let children = variant.map_or(pom.dependencies, |variant| variant.dependencies);
+        for (index, child) in children.into_iter().enumerate() {
+            if child.optional
+                || exclusions
+                    .iter()
+                    .any(|e| e.matches(&child.group, &child.artifact))
+            {
+                continue;
+            }
+            edges.push((id.clone(), format!("{}:{}", child.group, child.artifact)));
+            queue.push_back(Pending {
+                dep: Dependency::External(child),
+                exclusions: exclusions.clone(),
+                scope: scope.clone(),
+                depth: pending.depth + 1,
+                order: {
+                    let mut order = pending.order.clone();
+                    order.push(index);
+                    order
+                },
+            });
+        }
+    }
+    for (parent, child) in edges {
+        if let (Some(package), Some(id)) = (packages.get_mut(&parent), resolved.get(&child))
+            && !package.dependencies.contains(id)
+        {
+            package.dependencies.push(id.clone());
+        }
+    }
+    // Mediate conflicts breadth-first, then emit winning nodes in Maven's preorder.
+    if matches!(profile, ResolutionProfile::MavenCompat) {
+        let mut ordered: Vec<_> = order.into_iter().zip(entries).zip(references).collect();
+        ordered.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        let (entries, references) = ordered
+            .into_iter()
+            .map(|((_, entry), reference)| (entry, reference))
+            .unzip();
+        Ok((entries, references))
+    } else {
+        Ok((entries, references))
+    }
+}
+
+/// Resolves all five ordered paths for a module.
+///
+/// # Errors
+/// Returns repository, metadata, version conflict, or artifact errors.
+pub fn resolve_module(
+    client: &RepositoryClient,
+    profile: ResolutionProfile,
+    request: &ModuleRequest,
+) -> Result<Resolution, ResolveError> {
+    resolve_module_with_exports(
+        &EffectivePomResolver::new(client),
+        profile,
+        request,
+        &request.module_exports,
+    )
+}
+
+fn resolve_module_with_exports(
+    poms: &EffectivePomResolver<'_>,
+    profile: ResolutionProfile,
+    request: &ModuleRequest,
+    exports: &BTreeMap<String, Vec<Dependency>>,
+) -> Result<Resolution, ResolveError> {
+    let mut packages = BTreeMap::new();
+    let mut dependencies = request.dependencies.clone();
+    let mut processors = request.processors.clone();
+    for dependency in dependencies.iter_mut().chain(&mut processors) {
+        if let Dependency::External(dep) = dependency
+            && dep.version.is_none()
+            && let Some(managed) = request.management.iter().find(|m| {
+                m.group == dep.group && m.artifact == dep.artifact && m.classifier == dep.classifier
+            })
+        {
+            dep.version.clone_from(&managed.version);
+        }
+    }
+    let (compile, lc) = role_graph(
+        poms,
+        profile,
+        &dependencies,
+        &request.management,
+        exports,
+        Role::Compile,
+        &mut packages,
+    )?;
+    let (runtime, lr) = role_graph(
+        poms,
+        profile,
+        &dependencies,
+        &request.management,
+        exports,
+        Role::Runtime,
+        &mut packages,
+    )?;
+    let (test_compile, ltc) = role_graph(
+        poms,
+        profile,
+        &dependencies,
+        &request.management,
+        exports,
+        Role::TestCompile,
+        &mut packages,
+    )?;
+    let (test_runtime, ltr) = role_graph(
+        poms,
+        profile,
+        &dependencies,
+        &request.management,
+        exports,
+        Role::TestRuntime,
+        &mut packages,
+    )?;
+    let (processor, lp) = role_graph(
+        poms,
+        profile,
+        &processors,
+        &request.management,
+        exports,
+        Role::Processor,
+        &mut packages,
+    )?;
+    Ok(Resolution {
+        graph: ResolvedGraph {
+            compile,
+            runtime,
+            test_compile,
+            test_runtime,
+            processor,
+        },
+        packages: packages.into_values().collect(),
+        module: LockModule {
+            id: request.id.clone(),
+            compile: lc,
+            runtime: lr,
+            test_compile: ltc,
+            test_runtime: ltr,
+            processor: lp,
+        },
+    })
+}
+
+/// Resolves an executable Maven coordinate and its runtime closure.
+///
+/// An omitted version selects the repository's release or the highest stable version.
+///
+/// # Errors
+/// Returns an error for malformed coordinates, missing releases, or resolution failures.
+pub fn resolve_execution(
+    client: &RepositoryClient,
+    profile: ResolutionProfile,
+    coord: &str,
+) -> Result<Vec<ResolvedEntry>, ResolveError> {
+    let parts: Vec<_> = coord.split(':').collect();
+    if !(parts.len() == 2 || parts.len() == 3) || parts.iter().any(|s| s.is_empty()) {
+        return Err(ResolveError::Invalid(format!("invalid coordinate {coord}")));
+    }
+    let version = if parts.len() == 3 {
+        parts[2].to_owned()
+    } else {
+        let ga = GroupArtifact {
+            group: parts[0].into(),
+            artifact: parts[1].into(),
+        };
+        if let Some(release) = client.latest_release(&ga)? {
+            release
+        } else {
+            let mut versions = client
+                .versions(&ga)?
+                .into_iter()
+                .filter(|v| {
+                    let lower = v.to_ascii_lowercase();
+                    ![
+                        "snapshot",
+                        "alpha",
+                        "beta",
+                        "milestone",
+                        "preview",
+                        "nightly",
+                        "-rc",
+                        ".rc",
+                        "-ea",
+                        ".ea",
+                        "-dev",
+                        ".dev",
+                    ]
+                    .iter()
+                    .any(|qualifier| lower.contains(qualifier))
+                })
+                .map(|v| v.parse::<MavenVersion>())
+                .collect::<Result<Vec<_>, _>>()?;
+            versions.sort();
+            versions
+                .pop()
+                .ok_or_else(|| ResolveError::Invalid(format!("no release for {ga}")))?
+                .to_string()
+        }
+    };
+    let dep = jux_maven::Dependency {
+        group: parts[0].into(),
+        artifact: parts[1].into(),
+        version: Some(version),
+        scope: None,
+        kind: None,
+        classifier: None,
+        optional: false,
+        exclusions: Vec::new(),
+        system_path: None,
+    };
+    let (runtime, _) = role_graph(
+        &EffectivePomResolver::new(client),
+        profile,
+        &[Dependency::External(dep)],
+        &[],
+        &BTreeMap::new(),
+        Role::Runtime,
+        &mut BTreeMap::new(),
+    )?;
+    Ok(runtime)
+}
+
+/// Resolves every workspace module and builds a deterministic lockfile.
+///
+/// # Errors
+/// Returns invalid-manifest, repository, resolution, or artifact errors.
+pub fn resolve_workspace(
+    workspace: &LoadedWorkspace,
+    dirs: &JuxDirs,
+) -> Result<Lockfile, ResolveError> {
+    resolve_workspace_with_mode(workspace, dirs, false)
+}
+
+/// Resolves a workspace using cached metadata and artifacts without network access.
+///
+/// # Errors
+/// Returns an error if required metadata or artifacts are not cached.
+pub fn resolve_workspace_offline(
+    workspace: &LoadedWorkspace,
+    dirs: &JuxDirs,
+) -> Result<Lockfile, ResolveError> {
+    resolve_workspace_with_mode(workspace, dirs, true)
+}
+
+fn resolve_workspace_with_mode(
+    workspace: &LoadedWorkspace,
+    dirs: &JuxDirs,
+    offline: bool,
+) -> Result<Lockfile, ResolveError> {
+    let mut repositories: Vec<Repository> = workspace
+        .manifest
+        .repositories
+        .iter()
+        .map(|r| Repository {
+            id: r.id.clone(),
+            url: r.url.clone(),
+            releases: r.releases,
+            snapshots: r.snapshots,
+        })
+        .collect();
+    for module in &workspace.modules {
+        for r in &module.manifest.repositories {
+            if !repositories.iter().any(|old| old.id == r.id) {
+                repositories.push(Repository {
+                    id: r.id.clone(),
+                    url: r.url.clone(),
+                    releases: r.releases,
+                    snapshots: r.snapshots,
+                });
+            }
+        }
+    }
+    let profile = workspace
+        .manifest
+        .workspace
+        .as_ref()
+        .map_or(ResolutionProfile::PubGrub, |w| w.resolver);
+    // Maven inherits Central from the super POM unless its ID is overridden.
+    if repositories.is_empty()
+        || profile == ResolutionProfile::MavenCompat
+            && !repositories.iter().any(|repo| repo.id == "central")
+    {
+        repositories.push(Repository {
+            id: "central".into(),
+            url: "https://repo.maven.apache.org/maven2".into(),
+            releases: true,
+            snapshots: false,
+        });
+    }
+    let client = RepositoryClient::new(repositories, dirs.cache_dir().to_path_buf())?;
+    let client = if offline { client.offline() } else { client };
+    let poms = EffectivePomResolver::new(&client).with_platform(TARGETS[0].0, TARGETS[0].1);
+    let baseline = lock_target(workspace, &poms, profile)?;
+    if !poms.platform_sensitive() {
+        return Ok(baseline);
+    }
+    let mut locks = Vec::with_capacity(TARGETS.len());
+    locks.push(baseline);
+    for &(os, arch) in &TARGETS[1..] {
+        let poms = EffectivePomResolver::new(&client).with_platform(os, arch);
+        locks.push(lock_target(workspace, &poms, profile).map_err(|error| {
+            ResolveError::Invalid(format!("resolving the {os}/{arch} lock: {error}"))
+        })?);
+    }
+    Ok(merge_targets(locks))
+}
+
+const TARGETS: &[(&str, &str)] = &[
+    ("linux", "x86_64"),
+    ("linux", "aarch64"),
+    ("macos", "x86_64"),
+    ("macos", "aarch64"),
+    ("windows", "x86_64"),
+    ("windows", "aarch64"),
+];
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "workspace request construction and lock assembly share context"
+)]
+fn lock_target(
+    workspace: &LoadedWorkspace,
+    poms: &EffectivePomResolver<'_>,
+    profile: ResolutionProfile,
+) -> Result<Lockfile, ResolveError> {
+    let client = poms.repository();
+    let mut requests = BTreeMap::new();
+    for module in &workspace.modules {
+        let mut request = ModuleRequest {
+            id: module.id.clone(),
+            ..ModuleRequest::default()
+        };
+        macro_rules! add_section {
+            ($section:expr, $scope:expr, $target:expr) => {
+                for (name, dependency) in $section {
+                    if let Some(path) = &dependency.path {
+                        let target = std::fs::canonicalize(module.root.join(path))?;
+                        let other = workspace
+                            .modules
+                            .iter()
+                            .find(|m| std::fs::canonicalize(&m.root).ok().as_ref() == Some(&target))
+                            .ok_or_else(|| {
+                                ResolveError::Invalid(format!(
+                                    "unknown workspace dependency {path}"
+                                ))
+                            })?;
+                        let exclusions = dependency
+                            .exclusions
+                            .iter()
+                            .map(|value| {
+                                let ga: GroupArtifact = value.parse()?;
+                                Ok(ExclusionPattern {
+                                    group: ga.group,
+                                    artifact: ga.artifact,
+                                })
+                            })
+                            .collect::<Result<Vec<_>, jux_maven::MavenError>>()?;
+                        $target.push(Dependency::Module {
+                            module_id: if dependency.ext.as_deref() == Some("test-jar") {
+                                format!("{}#test", other.id)
+                            } else {
+                                other.id.clone()
+                            },
+                            scope: $scope.into(),
+                            optional: dependency.optional,
+                            exclusions,
+                        });
+                    } else {
+                        let ga: GroupArtifact = name.parse()?;
+                        let exclusions = dependency
+                            .exclusions
+                            .iter()
+                            .map(|value| {
+                                let ga: GroupArtifact = value.parse()?;
+                                Ok(ExclusionPattern {
+                                    group: ga.group,
+                                    artifact: ga.artifact,
+                                })
+                            })
+                            .collect::<Result<Vec<_>, jux_maven::MavenError>>()?;
+                        $target.push(Dependency::External(jux_maven::Dependency {
+                            group: ga.group,
+                            artifact: ga.artifact,
+                            version: dependency.version.clone(),
+                            scope: Some($scope.into()),
+                            kind: dependency.ext.clone(),
+                            classifier: dependency.classifier.clone(),
+                            optional: dependency.optional,
+                            exclusions,
+                            system_path: None,
+                        }));
+                    }
+                }
+            };
+        }
+        add_section!(
+            &module.manifest.dependencies,
+            "compile",
+            request.dependencies
+        );
+        add_section!(
+            &module.manifest.provided_dependencies,
+            "provided",
+            request.dependencies
+        );
+        add_section!(
+            &module.manifest.runtime_dependencies,
+            "runtime",
+            request.dependencies
+        );
+        add_section!(
+            &module.manifest.test_dependencies,
+            "test",
+            request.dependencies
+        );
+        add_section!(
+            &module.manifest.annotation_processors,
+            "compile",
+            request.processors
+        );
+        if let Some(shared) = &workspace.manifest.workspace {
+            for (name, dependency) in &shared.dependencies {
+                if dependency.path.is_some() {
+                    continue;
+                }
+                let ga: GroupArtifact = name.parse()?;
+                let exclusions = dependency
+                    .exclusions
+                    .iter()
+                    .map(|value| {
+                        let ga: GroupArtifact = value.parse()?;
+                        Ok(ExclusionPattern {
+                            group: ga.group,
+                            artifact: ga.artifact,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, jux_maven::MavenError>>()?;
+                request.management.push(jux_maven::Dependency {
+                    group: ga.group,
+                    artifact: ga.artifact,
+                    version: dependency.version.clone(),
+                    kind: dependency.ext.clone(),
+                    classifier: dependency.classifier.clone(),
+                    exclusions,
+                    ..jux_maven::Dependency::default()
+                });
+            }
+        }
+        for (name, bom) in &module.manifest.boms {
+            let ga: GroupArtifact = name.parse()?;
+            let dep = jux_maven::Dependency {
+                group: ga.group,
+                artifact: ga.artifact,
+                version: bom.version.clone(),
+                ..jux_maven::Dependency::default()
+            };
+            let version = select_version(client, &dep)?;
+            let coord = ArtifactCoord {
+                group: dep.group,
+                artifact: dep.artifact,
+                version,
+            };
+            for managed in poms.resolve(&coord)?.dependency_management {
+                if !request.management.iter().any(|old| {
+                    old.group == managed.group
+                        && old.artifact == managed.artifact
+                        && old.classifier == managed.classifier
+                }) {
+                    request.management.push(managed);
+                }
+            }
+        }
+        for dep in &mut request.dependencies {
+            if let Dependency::External(dep) = dep
+                && dep.version.is_none()
+                && let Some(managed) = request
+                    .management
+                    .iter()
+                    .find(|m| m.group == dep.group && m.artifact == dep.artifact)
+            {
+                dep.version.clone_from(&managed.version);
+            }
+        }
+        requests.insert(module.id.clone(), request);
+    }
+    let mut packages = BTreeMap::<String, LockPackage>::new();
+    let mut modules = Vec::new();
+    let exports: BTreeMap<_, _> = requests
+        .iter()
+        .map(|(id, request)| (id.clone(), request.dependencies.clone()))
+        .collect();
+    for request in requests.values() {
+        let resolution = resolve_module_with_exports(poms, profile, request, &exports)?;
+        for package in resolution.packages {
+            if let Some(existing) = packages.get_mut(&package.id) {
+                for artifact in package.artifacts {
+                    if !existing.artifacts.iter().any(|a| {
+                        a.ext == artifact.ext
+                            && a.classifier == artifact.classifier
+                            && a.os == artifact.os
+                            && a.arch == artifact.arch
+                            && a.sha256 == artifact.sha256
+                    }) {
+                        existing.artifacts.push(artifact);
+                    }
+                }
+            } else {
+                packages.insert(package.id.clone(), package);
+            }
+        }
+        modules.push(resolution.module);
+    }
+    Ok(Lockfile {
+        version: 1,
+        resolver: profile,
+        manifest_hash: format!("sha256:{}", workspace.manifest_hash()),
+        package: packages.into_values().collect(),
+        module: modules,
+        platform: BTreeMap::new(),
+    })
+}
+
+fn merge_targets(mut locks: Vec<Lockfile>) -> Lockfile {
+    let mut baseline = locks.remove(0);
+    let mut packages = BTreeMap::<String, (LockPackage, Vec<(LockArtifact, u8)>)>::new();
+    let package_sets = std::iter::once(std::mem::take(&mut baseline.package)).chain(
+        locks
+            .into_iter()
+            .zip(&TARGETS[1..])
+            .map(|(lock, (os, arch))| {
+                if lock.module != baseline.module {
+                    baseline
+                        .platform
+                        .insert(format!("{os}-{arch}"), lock.module);
+                }
+                lock.package
+            }),
+    );
+    for (index, package_set) in package_sets.enumerate() {
+        for mut package in package_set {
+            let artifacts = std::mem::take(&mut package.artifacts);
+            let dependencies = std::mem::take(&mut package.dependencies);
+            let (record, active) = packages
+                .entry(package.id.clone())
+                .or_insert_with(|| (package, Vec::new()));
+            for dependency in dependencies {
+                if !record.dependencies.contains(&dependency) {
+                    record.dependencies.push(dependency);
+                }
+            }
+            for artifact in artifacts {
+                if let Some((_, targets)) = active.iter_mut().find(|(old, _)| old == &artifact) {
+                    *targets |= 1 << index;
+                } else {
+                    active.push((artifact, 1 << index));
+                }
+            }
+        }
+    }
+    let all = (1 << TARGETS.len()) - 1;
+    for (mut package, active) in packages.into_values() {
+        for (artifact, targets) in active {
+            if targets == all {
+                package.artifacts.push(artifact);
+            } else {
+                for (i, &(os, arch)) in TARGETS.iter().enumerate() {
+                    if targets & (1 << i) != 0 {
+                        package.artifacts.push(LockArtifact {
+                            os: Some(os.into()),
+                            arch: Some(arch.into()),
+                            ..artifact.clone()
+                        });
+                    }
+                }
+            }
+        }
+        baseline.package.push(package);
+    }
+    baseline
+}
+
+/// Ensures all locked artifacts are verified in the content-addressed cache.
+///
+/// Offline mode never constructs a repository client or performs network requests.
+///
+/// # Errors
+/// Returns an error if an artifact is unavailable, corrupt, or differs from the lock.
+pub fn ensure_locked_artifacts(
+    lock: &Lockfile,
+    dirs: &JuxDirs,
+    offline: bool,
+) -> Result<(), ResolveError> {
+    let cas = CasStore::new(dirs.cas_dir());
+    let mut clients = BTreeMap::new();
+    for package in &lock.package {
+        for artifact in &package.artifacts {
+            if artifact
+                .os
+                .as_deref()
+                .is_some_and(|os| os != std::env::consts::OS)
+                || artifact
+                    .arch
+                    .as_deref()
+                    .is_some_and(|arch| arch != std::env::consts::ARCH)
+            {
+                continue;
+            }
+            let digest = artifact
+                .sha256
+                .strip_prefix("sha256:")
+                .unwrap_or(&artifact.sha256)
+                .parse()
+                .map_err(|e| ResolveError::Invalid(format!("invalid locked digest: {e}")))?;
+            if cas.has_verified_jar(digest)? {
+                continue;
+            }
+            if let Some(path) = package.source.strip_prefix("system:") {
+                let file = std::fs::File::open(path)?;
+                cas.put_jar_reader(file, Some(digest))?;
+                continue;
+            }
+            if offline {
+                return Err(ResolveError::Invalid(format!(
+                    "locked artifact {} is not in the verified cache",
+                    package.id
+                )));
+            }
+            let key = (package.source.clone(), package.repository_id.clone());
+            if !clients.contains_key(&key) {
+                let repo = Repository {
+                    id: package
+                        .repository_id
+                        .clone()
+                        .unwrap_or_else(|| "locked".into()),
+                    url: package.source.clone(),
+                    releases: true,
+                    snapshots: true,
+                };
+                clients.insert(
+                    key.clone(),
+                    RepositoryClient::new(vec![repo], dirs.cache_dir().to_path_buf())?,
+                );
+            }
+            let client = clients
+                .get(&key)
+                .ok_or_else(|| ResolveError::Invalid("missing repository client".into()))?;
+            let coord = ArtifactCoord {
+                group: package.group.clone(),
+                artifact: package.artifact.clone(),
+                version: package.version.clone(),
+            };
+            let spec = ArtifactFileSpec {
+                extension: artifact.ext.clone(),
+                classifier: artifact.classifier.clone(),
+            };
+            let result = if let Some(url) = &artifact.url {
+                let target: ArtifactCoord = artifact
+                    .coordinate
+                    .as_deref()
+                    .ok_or_else(|| {
+                        ResolveError::Invalid(format!("missing Gradle target for {}", package.id))
+                    })?
+                    .parse()?;
+                let file = jux_maven::GradleFile {
+                    name: artifact.logical_filename.clone().ok_or_else(|| {
+                        ResolveError::Invalid(format!("missing Gradle filename for {}", package.id))
+                    })?,
+                    url: url.clone(),
+                    sha256: Some(digest.to_string()),
+                    size: Some(artifact.size),
+                };
+                client.gradle_artifact(&target, &file)?
+            } else if let Some(filename) = &artifact.logical_filename {
+                client.artifact_with_locked_filename(&coord, &spec, filename, digest)?
+            } else {
+                client.artifact_with_digest(&coord, &spec, digest)?
+            };
+            if result.sha256 != digest || result.size != artifact.size {
+                return Err(ResolveError::Invalid(format!(
+                    "locked checksum or size mismatch for {}",
+                    package.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}

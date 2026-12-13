@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use jux_cache::JuxDirs;
 use jux_jdk::JdkManager;
 
+const X_ALIAS: &str = "juxx";
+
 const TOOLS: &[&str] = &[
     "java",
     "javac",
@@ -38,14 +40,14 @@ fn tool_name(argv0: &OsStr) -> Option<&'static str> {
     let name = Path::new(argv0).file_name()?.to_str()?;
     #[cfg(windows)]
     let name = if name
-        .get(name.len().saturating_sub(4)..)?
-        .eq_ignore_ascii_case(".exe")
+        .get(name.len().saturating_sub(4)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
     {
         &name[..name.len() - 4]
     } else {
         name
     };
-    TOOLS.iter().copied().find(|tool| {
+    TOOLS.iter().copied().chain([X_ALIAS]).find(|tool| {
         if cfg!(windows) {
             tool.eq_ignore_ascii_case(name)
         } else {
@@ -57,6 +59,9 @@ fn tool_name(argv0: &OsStr) -> Option<&'static str> {
 pub(crate) fn try_dispatch_argv0() -> Option<ExitCode> {
     let mut args = env::args_os();
     let tool = tool_name(&args.next()?)?;
+    if tool == X_ALIAS {
+        return Some(crate::x_cmd::argv0(args));
+    }
     let result = (|| {
         let first = args.next();
         let (spec, first) = match first.as_deref() {
@@ -113,7 +118,7 @@ pub(crate) fn setup_proxy_links() -> Result<PathBuf> {
     let bin = JuxDirs::discover()?.bin_dir();
     fs::create_dir_all(&bin).with_context(|| format!("cannot create {}", bin.display()))?;
     let mut missing = Vec::new();
-    for tool in TOOLS {
+    for tool in TOOLS.iter().copied().chain([X_ALIAS]) {
         let link = bin.join(format!("{tool}{}", env::consts::EXE_SUFFIX));
         match fs::symlink_metadata(&link) {
             Ok(_) if same_file::is_same_file(&executable, &link).unwrap_or(false) => (),

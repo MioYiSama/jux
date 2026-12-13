@@ -8,3 +8,4 @@ pub mod sync;
 
 mod gradle_export;
 mod maven_export;
+mod native;

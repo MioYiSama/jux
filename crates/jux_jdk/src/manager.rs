@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use jux_base::Sha256Digest;
+use jux_base::{ReleaseTarget, Sha256Digest};
 use jux_cache::{FileLockGuard, JuxDirs};
 use serde::{Deserialize, Serialize};
 use toml::Table;
@@ -39,6 +39,25 @@ pub struct InstalledJdk {
     /// Whether the home belongs to the user rather than jux.
     #[serde(default)]
     pub adopted: bool,
+}
+
+impl InstalledJdk {
+    /// Returns the feature number from a modern Java or legacy Java 8 version.
+    ///
+    /// # Errors
+    /// Returns an error if the version has no supported feature release.
+    pub fn feature_release(&self) -> Result<ReleaseTarget> {
+        self.version
+            .strip_prefix("1.")
+            .unwrap_or(&self.version)
+            .split(['.', '_', '-', '+'])
+            .next()
+            .unwrap_or_default()
+            .parse()
+            .map_err(|_| {
+                JdkError::Invalid(format!("invalid Java feature release: {}", self.version))
+            })
+    }
 }
 
 /// Access to the local installation store and configured index.
@@ -344,12 +363,97 @@ impl JdkManager {
     /// Returns configuration, resolution, or installation errors.
     pub fn resolve_or_install(&self, cwd: &Path, explicit: Option<&str>) -> Result<InstalledJdk> {
         let spec = self.selected_spec(cwd, explicit)?;
-        match self.resolve_spec(&spec) {
+        self.resolve_or_install_spec(&spec)
+    }
+
+    fn resolve_or_install_spec(&self, spec: &str) -> Result<InstalledJdk> {
+        match self.resolve_spec(spec) {
             Err(JdkError::NotFound(_)) if self.config()?.auto_install == Some(true) => {
-                self.install(&spec)
+                self.install(spec)
             }
             result => result,
         }
+    }
+
+    /// Resolves a configured JDK, or a host JDK if there is no toolchain configuration.
+    ///
+    /// A missing pin is an error, not permission to use an unrelated host version.
+    /// Explicit filesystem paths resolve directly to an installed JDK home.
+    ///
+    /// # Errors
+    /// Returns invalid configuration, missing toolchain, or installation errors.
+    pub fn resolve_execution_jdk(
+        &self,
+        cwd: &Path,
+        explicit: Option<&str>,
+    ) -> Result<InstalledJdk> {
+        self.execution_jdk(cwd, explicit, Self::resolve_or_install_spec)
+    }
+
+    /// Resolves an execution JDK without downloading or installing it.
+    ///
+    /// # Errors
+    /// Returns invalid configuration or missing toolchain errors.
+    pub fn resolve_execution_jdk_offline(
+        &self,
+        cwd: &Path,
+        explicit: Option<&str>,
+    ) -> Result<InstalledJdk> {
+        self.execution_jdk(cwd, explicit, Self::resolve_spec)
+    }
+
+    fn execution_jdk(
+        &self,
+        cwd: &Path,
+        explicit: Option<&str>,
+        resolve: impl FnOnce(&Self, &str) -> Result<InstalledJdk>,
+    ) -> Result<InstalledJdk> {
+        if let Some(path) = explicit.filter(|s| s.contains(['/', '\\'])) {
+            return inspect_compiler_home(&cwd.join(path));
+        }
+        if let Some(spec) = self.selected_spec_if_configured(cwd, explicit)? {
+            return resolve(self, &spec);
+        }
+        if let Some(jdk) = host_jdks().next() {
+            return Ok(jdk);
+        }
+        self.discover_system()?
+            .into_iter()
+            .filter(|jdk| compiler_path(&jdk.home).is_file())
+            .max_by(compare_installed)
+            .ok_or_else(|| {
+                JdkError::NotFound("set JAVA_HOME, add a JDK to PATH, or pin a toolchain".into())
+            })
+    }
+
+    /// Finds a local Java 17+ compiler host, preferring the target JDK if eligible.
+    ///
+    /// Callers using explicit legacy `-source`/`-target` should use the target's compiler directly.
+    ///
+    /// # Errors
+    /// Returns errors reading local JDK locations or the target release.
+    pub fn resolve_daemon_host_jdk(
+        &self,
+        _cwd: &Path,
+        target_jdk: &InstalledJdk,
+    ) -> Result<Option<InstalledJdk>> {
+        let modern = |jdk: &InstalledJdk| {
+            jdk.feature_release()
+                .is_ok_and(|release| release >= ReleaseTarget::JAVA_17)
+                && compiler_path(&jdk.home).is_file()
+        };
+        if modern(target_jdk) {
+            return Ok(Some(target_jdk.clone()));
+        }
+        if let Some(jdk) = host_jdks().find(modern) {
+            return Ok(Some(jdk));
+        }
+        Ok(self
+            .list()?
+            .into_iter()
+            .chain(self.discover_system()?)
+            .filter(modern)
+            .max_by(compare_installed))
     }
 
     fn selected_spec<'spec>(
@@ -411,6 +515,43 @@ impl JdkManager {
         }
         Ok(path)
     }
+}
+
+fn compiler_path(home: &Path) -> PathBuf {
+    home.join("bin")
+        .join(if cfg!(windows) { "javac.exe" } else { "javac" })
+}
+
+fn inspect_compiler_home(home: &Path) -> Result<InstalledJdk> {
+    let home = normalize_home(home)?.canonicalize()?;
+    if !compiler_path(&home).is_file() {
+        return Err(JdkError::NotFound(
+            compiler_path(&home).display().to_string(),
+        ));
+    }
+    inspect(&home)
+}
+
+fn host_jdks() -> impl Iterator<Item = InstalledJdk> {
+    let java_home = std::env::var_os("JAVA_HOME");
+    let path = std::env::var_os("PATH");
+    let path_homes: Vec<_> = path
+        .as_ref()
+        .map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
+    java_home
+        .into_iter()
+        .filter_map(|home| inspect_compiler_home(Path::new(&home)).ok())
+        .chain(path_homes.into_iter().filter_map(|dir| {
+            let javac = dir
+                .join(if cfg!(windows) { "javac.exe" } else { "javac" })
+                .canonicalize()
+                .ok()?;
+            inspect_compiler_home(javac.parent()?.parent()?).ok()
+        }))
+}
+
+fn compare_installed(a: &InstalledJdk, b: &InstalledJdk) -> std::cmp::Ordering {
+    release_order(&a.vendor, &a.version, &b.vendor, &b.version).then_with(|| b.home.cmp(&a.home))
 }
 
 fn env_setting(name: &str) -> Result<Option<String>> {
@@ -530,7 +671,9 @@ fn project_toolchain(section: &toml::Value) -> Result<Option<String>> {
     let vendor = string("vendor")?;
     Ok(spec.map(|spec| {
         let mut request = String::new();
-        if let Some(vendor) = vendor {
+        if let Some(vendor) = vendor.filter(|vendor| *vendor != "any")
+            && !spec.starts_with(vendor)
+        {
             request.push_str(vendor);
             request.push('-');
         }
@@ -578,4 +721,31 @@ fn project_spec(cwd: &Path) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InstalledJdk, PathBuf};
+
+    #[test]
+    fn feature_release_handles_ga_ea_and_legacy_jdk_versions() {
+        let mut jdk = InstalledJdk {
+            id: "example".into(),
+            vendor: "temurin".into(),
+            version: String::new(),
+            channel: "ga".into(),
+            home: PathBuf::new(),
+            adopted: false,
+        };
+        for (version, release) in [("21.0.5+11", 21), ("1.8.0_392", 8), ("25-ea+12", 25)] {
+            version.clone_into(&mut jdk.version);
+            assert_eq!(
+                jdk.feature_release().expect("valid release").feature(),
+                release,
+                "{version}"
+            );
+        }
+        "invalid".clone_into(&mut jdk.version);
+        assert!(jdk.feature_release().is_err());
+    }
 }

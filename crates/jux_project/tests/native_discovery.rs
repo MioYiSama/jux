@@ -1,0 +1,60 @@
+//! Native manifest discovery and the tool-only compatibility boundary.
+
+use std::fs;
+
+use jux_project::{
+    discover::discover,
+    model::{BuildSystemKind, ModelGapKind, SourceRootKind},
+};
+
+#[test]
+fn tool_configuration_does_not_hide_maven() {
+    let dir = tempfile::tempdir().expect("workspace");
+    fs::write(dir.path().join("jux.toml"), "[fmt]\nindent-width = 4\n").expect("tool config");
+    fs::write(
+        dir.path().join("pom.xml"),
+        "<project><artifactId>example</artifactId></project>",
+    )
+    .expect("pom");
+    let jdk = dir.path().join("jdk");
+    fs::create_dir(&jdk).expect("JDK fixture");
+    fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("JDK release");
+    let model = discover(dir.path(), None, Some(jdk.to_str().expect("UTF-8 path")))
+        .expect("discover Maven project");
+    assert_eq!(model.build_system, BuildSystemKind::Maven);
+}
+
+#[test]
+fn native_manifest_has_priority_and_missing_lock_is_partial() {
+    let dir = tempfile::tempdir().expect("workspace");
+    fs::write(
+        dir.path().join("jux.toml"),
+        "[package]\nname = 'sample'\n[compile]\nrelease = '17'\n[sources]\nmain = ['custom-src']\n",
+    )
+    .expect("manifest");
+    fs::write(
+        dir.path().join("pom.xml"),
+        "<project><artifactId>example</artifactId></project>",
+    )
+    .expect("pom");
+    let jdk = dir.path().join("jdk");
+    fs::create_dir(&jdk).expect("JDK fixture");
+    fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("JDK release");
+    let model = discover(dir.path(), None, Some(jdk.to_str().expect("UTF-8 path")))
+        .expect("discover native project");
+    assert_eq!(model.build_system, BuildSystemKind::Jux);
+    assert_eq!(model.modules[0].name, "sample");
+    assert!(
+        model.modules[0]
+            .source_roots
+            .iter()
+            .any(|root| root.kind == SourceRootKind::Main && root.path.ends_with("custom-src"))
+    );
+    assert!(
+        model
+            .completeness
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == ModelGapKind::ExternalDependencies)
+    );
+}

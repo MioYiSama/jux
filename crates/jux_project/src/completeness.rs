@@ -19,7 +19,7 @@ pub fn audit_static_gaps(model: &mut ProjectModel) -> Result<(), ProjectError> {
         let names: &[&str] = match model.build_system {
             BuildSystemKind::Maven => &["pom.xml"],
             BuildSystemKind::Gradle => &["build.gradle", "build.gradle.kts"],
-            BuildSystemKind::Detached => &[],
+            BuildSystemKind::Jux | BuildSystemKind::Detached => &[],
         };
         let root = model.workspace_root.join(&module.root);
         for name in names {

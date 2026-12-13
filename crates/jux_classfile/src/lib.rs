@@ -8,6 +8,7 @@ pub mod constant_pool;
 pub mod ct_sym;
 pub mod dir;
 pub mod jimage;
+pub mod jpms;
 pub mod mmap;
 pub mod platform;
 pub mod signature;

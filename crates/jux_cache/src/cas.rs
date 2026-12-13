@@ -22,22 +22,71 @@ impl CasStore {
         self.root.join("sha256").join(&hex[..2]).join(hex)
     }
 
+    /// Returns the `.jar`-suffixed CAS path suitable for `javac`.
+    pub fn jar_path(&self, digest: Sha256Digest) -> PathBuf {
+        self.path(digest).with_extension("jar")
+    }
+
     /// Streams bytes into the store, optionally checking their expected digest.
     ///
-    /// Concurrent writers never replace an existing entry. Existing entries are
-    /// verified before reuse, so corruption cannot silently satisfy a request.
+    /// Existing entries are verified and never overwritten.
     ///
     /// # Errors
     /// Returns I/O errors, checksum mismatches, or existing-entry corruption.
     pub fn put_reader(
         &self,
-        mut reader: impl Read,
+        reader: impl Read,
         expected: Option<Sha256Digest>,
+    ) -> io::Result<Sha256Digest> {
+        self.put(reader, expected, Self::path)
+    }
+
+    /// Streams bytes to the archive namespace while verifying the expected digest, if given.
+    ///
+    /// # Errors
+    /// Returns I/O errors, checksum mismatches, or existing-entry corruption.
+    pub fn put_jar_reader(
+        &self,
+        reader: impl Read,
+        expected: Option<Sha256Digest>,
+    ) -> io::Result<Sha256Digest> {
+        self.put(reader, expected, Self::jar_path)
+    }
+
+    /// Publishes an in-memory archive to the archive namespace.
+    ///
+    /// # Errors
+    /// Returns I/O errors, checksum mismatches, or existing-entry corruption.
+    pub fn put_jar_bytes(
+        &self,
+        bytes: &[u8],
+        expected: Option<Sha256Digest>,
+    ) -> io::Result<Sha256Digest> {
+        self.put_jar_reader(bytes, expected)
+    }
+
+    /// Checks whether the archive is present and matches its SHA-256.
+    ///
+    /// # Errors
+    /// Returns read errors other than absence, including checksum mismatches.
+    pub fn has_verified_jar(&self, digest: Sha256Digest) -> io::Result<bool> {
+        match verify_existing(&self.jar_path(digest), digest) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn put(
+        &self,
+        reader: impl Read,
+        expected: Option<Sha256Digest>,
+        target_path: impl FnOnce(&Self, Sha256Digest) -> PathBuf,
     ) -> io::Result<Sha256Digest> {
         let parent = self.root.join("sha256");
         fs::create_dir_all(&parent)?;
         let mut temp = NamedTempFile::new_in(&parent)?;
-        let digest = hash_stream(&mut reader, &mut temp)?;
+        let digest = hash_stream(reader, &mut temp)?;
         if expected.is_some_and(|value| value != digest) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -45,7 +94,7 @@ impl CasStore {
             ));
         }
         temp.as_file().sync_all()?;
-        let target = self.path(digest);
+        let target = target_path(self, digest);
         if let Some(dir) = target.parent() {
             fs::create_dir_all(dir)?;
         }

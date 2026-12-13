@@ -14,6 +14,9 @@ dunce.workspace = true
 jux_base = { workspace = true, features = ["serde"] }
 jux_classfile.workspace = true
 jux_jdk.workspace = true
+jux_cache.workspace = true
+jux_manifest.workspace = true
+jux_resolver.workspace = true
 indexmap.workspace = true
 quick-xml.workspace = true
 serde.workspace = true

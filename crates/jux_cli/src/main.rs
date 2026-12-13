@@ -2,6 +2,7 @@
 //!
 //! Strictly avoids Tokio runtime initialization for local offline commands like `jux fmt`.
 
+mod build_cmd;
 mod explain_cmd;
 mod file_io;
 mod fmt_cmd;
@@ -9,7 +10,12 @@ mod jdk_cmd;
 mod lint_cmd;
 mod metadata_cmd;
 mod migrate_cmd;
+mod pkg_cmd;
 mod proxy;
+mod run_cmd;
+mod task_cmd;
+mod test_cmd;
+mod x_cmd;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -38,6 +44,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Compile the selected workspace targets.
+    Build(build_cmd::BuildArgs),
+    /// Compile and run `JUnit` tests.
+    Test(test_cmd::TestArgs),
+    /// Run a Java project or single-file script.
+    Run(run_cmd::RunArgs),
+    /// Execute an application from a Maven repository.
+    X(x_cmd::XArgs),
+    /// Run a declarative developer task.
+    Task(task_cmd::TaskArgs),
+    /// Generate or verify the workspace dependency lockfile.
+    Lock(pkg_cmd::LockArgs),
+    /// Fetch and verify the locked artifacts.
+    Sync(pkg_cmd::SyncArgs),
+    /// Show the ordered dependency path for each module.
+    Tree(pkg_cmd::TreeArgs),
+    /// Remove managed workspace build outputs.
+    Clean,
     /// Format Java source files (zero-JVM, comment-preserving).
     Fmt(fmt_cmd::FmtArgs),
     /// Check Java source files with syntax and single-file rules.
@@ -58,19 +82,44 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
-    let result = match &cli.command {
+    finish(match &cli.command {
+        Commands::Build(args) => build_cmd::run(args),
+        Commands::Test(args) => test_cmd::run(args),
+        Commands::Run(args) => run_cmd::run(args),
+        Commands::X(args) => x_cmd::run(args),
+        Commands::Task(args) => task_cmd::run(args),
+        Commands::Lock(args) => pkg_cmd::lock(args),
+        Commands::Sync(args) => pkg_cmd::sync(args),
+        Commands::Tree(args) => pkg_cmd::tree(args),
+        Commands::Clean => pkg_cmd::clean(),
         Commands::Fmt(args) => fmt_cmd::run(args),
         Commands::Lint(args) => lint_cmd::run(args),
         Commands::Migrate(args) => migrate_cmd::run(args),
         Commands::Jdk(args) => jdk_cmd::run(args),
         Commands::Metadata(args) => metadata_cmd::run(args),
         Commands::Explain(args) => explain_cmd::run(args),
-    };
+    })
+}
 
+fn finish(result: anyhow::Result<ExitCode>) -> ExitCode {
     match result {
         Ok(code) => code,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "error: {err:#}");
+            let mut stderr = io::stderr().lock();
+            if let Some(jux_build::BuildError::Compile {
+                module,
+                diagnostics,
+                ..
+            }) = err.downcast_ref::<jux_build::BuildError>()
+                && !diagnostics.is_empty()
+            {
+                let _ = writeln!(stderr, "error: compilation failed for {module}");
+                for diagnostic in diagnostics {
+                    let _ = build_cmd::write_compiler_diagnostic(&mut stderr, diagnostic);
+                }
+            } else {
+                let _ = writeln!(stderr, "error: {err:#}");
+            }
             ExitCode::from(2)
         }
     }

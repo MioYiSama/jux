@@ -1,0 +1,385 @@
+//! Integration gate against Maven's dependency plugin and conflicting Gradle metadata.
+use std::{fs, path::Path, process::Command};
+
+use jux_base::Sha256Digest;
+use jux_cache::{CasStore, JuxDirs};
+use jux_manifest::{LoadedWorkspace, Lockfile};
+use jux_maven::{Dependency as MavenDependency, Repository, RepositoryClient};
+use jux_resolver::{Dependency, ModuleRequest, ResolutionProfile, ResolvedEntry, resolve_module};
+
+fn file_url(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    format!("file:///{}", path.trim_start_matches('/'))
+}
+
+fn publish(repo: &Path, group: &str, name: &str, version: &str, dependencies: &str) {
+    let dir = repo.join(group.replace('.', "/")).join(name).join(version);
+    fs::create_dir_all(&dir).expect("create local artifact directory");
+    let prefix = dir.join(format!("{name}-{version}"));
+    let pom = format!(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>{name}</artifactId><version>{version}</version><dependencies>{dependencies}</dependencies></project>"
+    );
+    fs::write(prefix.with_extension("pom"), pom).expect("write POM");
+    let bytes = format!("jar {name} {version}");
+    let jar = prefix.with_extension("jar");
+    fs::write(&jar, &bytes).expect("write artifact");
+    fs::write(
+        format!("{}.sha256", jar.display()),
+        Sha256Digest::hash(bytes.as_bytes()).to_string(),
+    )
+    .expect("write artifact checksum");
+}
+fn edge(group: &str, name: &str, version: &str, extra: &str) -> String {
+    format!(
+        "<dependency><groupId>{group}</groupId><artifactId>{name}</artifactId><version>{version}</version>{extra}</dependency>"
+    )
+}
+fn dep(group: &str, name: &str, version: &str, scope: &str) -> Dependency {
+    Dependency::External(MavenDependency {
+        group: group.into(),
+        artifact: name.into(),
+        version: Some(version.into()),
+        scope: Some(scope.into()),
+        ..MavenDependency::default()
+    })
+}
+fn names(entries: &[ResolvedEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            ResolvedEntry::ExternalJar {
+                logical_filename, ..
+            } => logical_filename.clone(),
+            ResolvedEntry::ModuleOutput { module_id } => panic!("unexpected module {module_id}"),
+        })
+        .collect()
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the gate keeps the shared fixture and both resolver comparisons together"
+)]
+fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    let group = format!(
+        "jux.gate.{}",
+        temp.path()
+            .file_name()
+            .expect("fixture directory name")
+            .to_string_lossy()
+            .trim_start_matches('.')
+    );
+    for (name, version) in [
+        ("common", "1"),
+        ("common", "2"),
+        ("excluded", "1"),
+        ("api-only", "1"),
+        ("runtime-only", "1"),
+        ("managed", "1"),
+        ("managed", "2"),
+    ] {
+        publish(&repo, &group, name, version, "");
+    }
+    let exclusions = format!(
+        "<exclusions><exclusion><groupId>{group}</groupId><artifactId>excluded</artifactId></exclusion></exclusions>"
+    );
+    publish(
+        &repo,
+        &group,
+        "first",
+        "1",
+        &format!(
+            "{}{}{}",
+            edge(&group, "common", "1", ""),
+            edge(&group, "managed", "1", ""),
+            edge(&group, "excluded", "1", "")
+        ),
+    );
+    publish(
+        &repo,
+        &group,
+        "second",
+        "1",
+        &edge(&group, "common", "2", ""),
+    );
+    publish(&repo, &group, "tool", "1", "");
+    let module = r#"{"formatVersion":"1.1","variants":[{"name":"apiElements","attributes":{"org.gradle.usage":"java-api"},"dependencies":[{"group":"gate","module":"api-only","version":{"requires":"1"}}]},{"name":"runtimeElements","attributes":{"org.gradle.usage":"java-runtime"},"dependencies":[{"group":"gate","module":"runtime-only","version":{"requires":"1"}}]}]}"#;
+    let module = module.replace(r#""gate""#, &format!(r#""{group}""#));
+    let module_path = repo
+        .join(group.replace('.', "/"))
+        .join("first/1/first-1.module");
+    fs::write(&module_path, "not valid Gradle metadata").expect("write poisoned Gradle metadata");
+    let bom_dir = repo.join(group.replace('.', "/")).join("bom/1");
+    fs::create_dir_all(&bom_dir).expect("create BOM directory");
+    fs::write(bom_dir.join("bom-1.pom"), format!("<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>bom</artifactId><version>1</version><packaging>pom</packaging><dependencyManagement><dependencies>{}</dependencies></dependencyManagement></project>", edge(&group, "managed", "2", ""))).expect("write BOM");
+    let project = format!(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>root</artifactId><version>1</version><repositories><repository><id>fixture</id><url>{}</url></repository></repositories><dependencyManagement><dependencies>{}</dependencies></dependencyManagement><dependencies>{}{}{}</dependencies></project>",
+        file_url(&repo),
+        edge(&group, "bom", "1", "<type>pom</type><scope>import</scope>"),
+        edge(&group, "first", "1", &exclusions),
+        edge(&group, "second", "1", ""),
+        edge(&group, "tool", "1", "<scope>runtime</scope>")
+    );
+    let pom = temp.path().join("pom.xml");
+    fs::write(&pom, project).expect("write root POM");
+    let client = RepositoryClient::new(
+        vec![Repository {
+            id: "fixture".into(),
+            url: file_url(&repo),
+            releases: true,
+            snapshots: false,
+        }],
+        temp.path().join("cache"),
+    )
+    .expect("create client");
+    let Dependency::External(mut first) = dep(&group, "first", "1", "compile") else {
+        unreachable!("fixture dependency is external")
+    };
+    first.exclusions.push(jux_maven::ExclusionPattern {
+        group: group.clone(),
+        artifact: "excluded".into(),
+    });
+    let bom = jux_maven::ArtifactCoord {
+        group: group.clone(),
+        artifact: "bom".into(),
+        version: "1".into(),
+    };
+    let management = jux_maven::EffectivePomResolver::new(&client)
+        .resolve(&bom)
+        .expect("resolve imported BOM")
+        .dependency_management;
+    let request = ModuleRequest {
+        id: "root".into(),
+        dependencies: vec![
+            Dependency::External(first),
+            dep(&group, "second", "1", "compile"),
+            dep(&group, "tool", "1", "runtime"),
+        ],
+        management,
+        ..ModuleRequest::default()
+    };
+    let maven = resolve_module(&client, ResolutionProfile::MavenCompat, &request)
+        .expect("resolve Maven graph");
+    for (scope, actual) in [
+        ("compile", &maven.graph.compile),
+        ("runtime", &maven.graph.runtime),
+        ("test", &maven.graph.test_runtime),
+    ] {
+        let out = temp.path().join(format!("{scope}.classpath"));
+        let status = Command::new("mvn")
+            .args(["--batch-mode", "-f"])
+            .arg(&pom)
+            .arg(format!("-DincludeScope={scope}"))
+            .arg(format!("-Dmdep.outputFile={}", out.display()))
+            .arg("org.apache.maven.plugins:maven-dependency-plugin:3.6.1:build-classpath")
+            .status()
+            .expect("run Maven dependency plugin");
+        assert!(status.success(), "Maven failed for {scope}");
+        let classpath = fs::read_to_string(out).expect("read Maven classpath");
+        let expected: Vec<_> = std::env::split_paths(classpath.trim())
+            .map(|p| {
+                p.file_name()
+                    .expect("classpath filename")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names(actual), expected, "Maven {scope} path differs");
+    }
+    fs::write(&module_path, module).expect("publish valid Gradle metadata");
+    let pubgrub = resolve_module(&client, ResolutionProfile::PubGrub, &request)
+        .expect("resolve Gradle variants");
+    assert!(names(&pubgrub.graph.compile).contains(&"api-only-1.jar".into()));
+    assert!(!names(&pubgrub.graph.compile).contains(&"runtime-only-1.jar".into()));
+    assert!(names(&pubgrub.graph.runtime).contains(&"runtime-only-1.jar".into()));
+    assert!(!names(&pubgrub.graph.runtime).contains(&"api-only-1.jar".into()));
+}
+
+#[test]
+fn one_lock_restores_all_supported_native_classifier_targets_offline() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    let group = "matrix.fixture";
+    let dependency = edge(
+        group,
+        "native",
+        "1",
+        "<classifier>${os.detected.classifier}</classifier>",
+    );
+    publish(&repo, group, "platform", "1", &dependency);
+    publish(&repo, group, "native", "1", "");
+    let native = repo.join("matrix/fixture/native/1");
+    let targets = [
+        ("linux", "x86_64", "linux-x86_64"),
+        ("linux", "aarch64", "linux-aarch_64"),
+        ("macos", "x86_64", "osx-x86_64"),
+        ("macos", "aarch64", "osx-aarch_64"),
+        ("windows", "x86_64", "windows-x86_64"),
+        ("windows", "aarch64", "windows-aarch_64"),
+    ];
+    for (_, _, classifier) in targets {
+        let filename = format!("native-1-{classifier}.jar");
+        fs::write(native.join(&filename), classifier).expect("write target artifact");
+        fs::write(
+            native.join(format!("{filename}.sha256")),
+            Sha256Digest::hash(classifier.as_bytes()).to_string(),
+        )
+        .expect("write checksum");
+    }
+    publish(&repo, group, "shim", "1", "");
+    fs::write(repo.join("matrix/fixture/platform/1/platform-1.pom"), format!(
+        "<project><groupId>{group}</groupId><artifactId>platform</artifactId><version>1</version><dependencies>{dependency}</dependencies><profiles><profile><id>win-arm</id><activation><os><family>windows</family><arch>arm64</arch></os></activation><dependencies>{}</dependencies></profile></profiles></project>",
+        edge(group, "shim", "1", "")
+    )).expect("write platform POM");
+    let project = temp.path().join("app");
+    fs::create_dir(&project).expect("create project");
+    fs::write(project.join("jux.toml"), format!("[package]\nname='app'\n[dependencies]\n'{group}:platform'='1'\n[[repositories]]\nid='fixture'\nurl='{}'\n", file_url(&repo))).expect("write project manifest");
+    let workspace = LoadedWorkspace::load(&project).expect("load manifest");
+    let dirs = JuxDirs::from_root(temp.path().join("home")).expect("isolated cache");
+    let lock = jux_resolver::resolve_workspace(&workspace, &dirs).expect("resolve target matrix");
+    let text = lock.to_toml().expect("serialize lock");
+    let lock = Lockfile::from_toml(&text).expect("reload lock");
+    fs::remove_dir_all(repo).expect("make original repository unavailable");
+    let cas = CasStore::new(dirs.cas_dir());
+    for (os, arch, classifier) in targets {
+        let graph = jux_resolver::restore_locked_module_for_target(
+            &lock,
+            &workspace.modules[0].id,
+            &cas,
+            os,
+            arch,
+        )
+        .expect("restore without repository");
+        let mut expected = vec![
+            "platform-1.jar".to_owned(),
+            format!("native-1-{classifier}.jar"),
+        ];
+        if (os, arch) == ("windows", "aarch64") {
+            expected.push("shim-1.jar".into());
+        }
+        assert_eq!(names(&graph.runtime), expected);
+    }
+}
+
+#[test]
+fn pubgrub_path_exclusions_leave_other_paths_to_the_same_artifact_intact() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    let group = "exclusion.fixture";
+    publish(&repo, group, "leaf", "1", "");
+    publish(&repo, group, "shared", "1", &edge(group, "leaf", "1", ""));
+    publish(&repo, group, "left", "1", &edge(group, "shared", "1", ""));
+    publish(&repo, group, "right", "1", &edge(group, "shared", "1", ""));
+    let client = RepositoryClient::new(
+        vec![Repository {
+            id: "fixture".into(),
+            url: file_url(&repo),
+            releases: true,
+            snapshots: false,
+        }],
+        temp.path().join("cache"),
+    )
+    .expect("create client");
+    let Dependency::External(mut left) = dep(group, "left", "1", "compile") else {
+        unreachable!("external dependency fixture")
+    };
+    left.exclusions.push(jux_maven::ExclusionPattern {
+        group: group.into(),
+        artifact: "leaf".into(),
+    });
+    let mut request = ModuleRequest {
+        dependencies: vec![Dependency::External(left)],
+        ..ModuleRequest::default()
+    };
+    let resolve = |request: &ModuleRequest| {
+        resolve_module(&client, ResolutionProfile::PubGrub, request)
+            .expect("resolution")
+            .graph
+            .compile
+    };
+    assert_eq!(names(&resolve(&request)), ["left-1.jar", "shared-1.jar"]);
+    request
+        .dependencies
+        .push(dep(group, "right", "1", "compile"));
+    assert_eq!(
+        names(&resolve(&request)),
+        ["left-1.jar", "right-1.jar", "shared-1.jar", "leaf-1.jar"]
+    );
+}
+
+#[test]
+fn gradle_constraints_apply_to_other_branches_without_installing_artifacts() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    let group = "gradle.fixture";
+    for name in ["platform", "alternate", "selected"] {
+        publish(&repo, group, name, "1", "");
+    }
+    publish(
+        &repo,
+        group,
+        "consumer",
+        "1",
+        &edge(group, "selected", "1", ""),
+    );
+    let variant = |name, constraints, capabilities| {
+        let path = repo
+            .join("gradle/fixture")
+            .join(name)
+            .join("1")
+            .join(format!("{name}-1.module"));
+        fs::write(path, format!(r#"{{"formatVersion":"1.1","variants":[{{"name":"apiElements","attributes":{{"org.gradle.usage":"java-api"}},"dependencyConstraints":{constraints},"capabilities":{capabilities}}}]}}"#)).expect("write Gradle variant");
+    };
+    let capability = r#"[{"group":"gradle.fixture","name":"logging","version":"1"}]"#;
+    variant(
+        "platform",
+        r#"[{"group":"gradle.fixture","module":"selected","version":{"strictly":"2"}}]"#,
+        capability,
+    );
+    variant("alternate", "[]", capability);
+    let client = RepositoryClient::new(
+        vec![Repository {
+            id: "fixture".into(),
+            url: file_url(&repo),
+            releases: true,
+            snapshots: false,
+        }],
+        temp.path().join("cache"),
+    )
+    .expect("create client");
+    let mut request = ModuleRequest {
+        id: "root".into(),
+        dependencies: vec![dep(group, "platform", "1", "compile")],
+        ..ModuleRequest::default()
+    };
+    let solve =
+        |request: &ModuleRequest| resolve_module(&client, ResolutionProfile::PubGrub, request);
+    let graph = solve(&request)
+        .expect("a constraint alone does not pull its target")
+        .graph;
+    assert_eq!(names(&graph.compile), ["platform-1.jar"]);
+    request
+        .dependencies
+        .push(dep(group, "consumer", "1", "compile"));
+    let error = solve(&request)
+        .expect_err("conflicting version must fail")
+        .to_string();
+    assert!(
+        error.contains("version constraint for gradle.fixture:selected"),
+        "{error}"
+    );
+    request.dependencies.pop();
+    request
+        .dependencies
+        .push(dep(group, "alternate", "1", "compile"));
+    let error = solve(&request)
+        .expect_err("conflicting capability must fail")
+        .to_string();
+    assert!(
+        error.contains("capability gradle.fixture:logging"),
+        "{error}"
+    );
+}

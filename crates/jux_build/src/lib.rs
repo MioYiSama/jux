@@ -1,0 +1,1572 @@
+//! Incremental Java compilation with clean staging and ordered dependency fingerprints.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use jux_base::SpecChannel;
+use jux_cache::JuxDirs;
+use jux_javacd::{CompileJob, compile};
+use jux_jdk::InstalledJdk;
+use serde::{Deserialize, Serialize};
+
+/// Errors raised while scanning, compiling, or publishing a build.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    /// A filesystem operation failed.
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    /// The supplied build graph or paths are invalid.
+    #[error("{0}")]
+    Invalid(String),
+    /// Java compilation failed.
+    #[error("compilation failed for {module}: {output}")]
+    Compile {
+        /// Module being compiled.
+        module: String,
+        /// Compiler output.
+        output: String,
+        /// Diagnostics, including UTF-8 ranges suitable for rendering.
+        diagnostics: Vec<jux_javacd::CompileDiagnostic>,
+    },
+}
+
+/// Counters for work actually performed during a build.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BuildWorkloadStats {
+    /// Directory entries enumerated.
+    pub enumerated_paths: u64,
+    /// Files whose metadata was checked.
+    pub files_stat_checked: u64,
+    /// Files whose content was hashed.
+    pub files_hashed: u64,
+    /// Bytes read to fingerprint input files.
+    pub bytes_read: u64,
+    /// Compiler invocations.
+    pub javac_modules_invoked: u64,
+    /// Compilation results reused.
+    pub cache_hits: u64,
+    /// Downstream compilation avoided through ABI fingerprints.
+    pub abi_avoided_downstream: u64,
+}
+
+/// Cache safety contract for a compilation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CachePolicy {
+    /// No processors are enabled.
+    #[default]
+    CacheablePure,
+    /// All processor inputs are explicitly declared.
+    CacheableWithDeclaredInputs,
+    /// Unknown processors may observe arbitrary external state.
+    UncacheableByDefault,
+    /// Tests are cacheable only with an explicit purity opt-in.
+    OptInPureOnly,
+}
+
+/// A strictly ordered compiler search-path entry.
+#[derive(Clone, Debug)]
+pub enum PathEntry {
+    /// An external archive, identified by its content digest.
+    Jar {
+        /// Physical archive path.
+        path: PathBuf,
+        /// SHA-256 content digest, in canonical hexadecimal.
+        digest: String,
+        /// Filename used for automatic module naming.
+        logical_filename: String,
+    },
+    /// Output of another module in the same build.
+    Module {
+        /// Build-plan module identifier.
+        id: String,
+    },
+}
+
+/// Inputs for one module and one target (main or test).
+#[derive(Clone, Debug)]
+pub struct ModulePlan {
+    /// Unique identifier within this plan.
+    pub id: String,
+    /// Module root; output is always beneath this directory.
+    pub root: PathBuf,
+    /// Source directories, absolute or relative to the module root.
+    pub sources: Vec<PathBuf>,
+    /// Resource directories, absolute or relative to the module root.
+    pub resources: Vec<PathBuf>,
+    /// Ordered class path.
+    pub classpath: Vec<PathEntry>,
+    /// Ordered module path.
+    pub modulepath: Vec<PathEntry>,
+    /// Ordered processor path.
+    pub processor_path: Vec<PathEntry>,
+    /// Compiler options in their original order.
+    pub options: Vec<String>,
+    /// Cache contract derived from annotation processors.
+    pub cache_policy: CachePolicy,
+    /// Additional files or directories observed by processors.
+    pub declared_inputs: Vec<PathBuf>,
+    /// Whether this is the test target rather than main.
+    pub test: bool,
+}
+
+/// A workspace build in dependency order; entries need not be topologically sorted.
+#[derive(Clone, Debug, Default)]
+pub struct BuildPlan {
+    /// Targets to build.
+    pub modules: Vec<ModulePlan>,
+}
+
+/// Selection and compiler execution controls.
+#[derive(Clone, Debug, Default)]
+pub struct BuildOptions {
+    /// Build only this module and its dependencies, when specified.
+    pub package: Option<String>,
+    /// Additional main modules required by runtime paths.
+    pub additional_packages: Vec<String>,
+    /// Include test targets in the selected build.
+    pub test_targets: bool,
+    /// Disable the resident compiler for this invocation.
+    pub no_daemon: bool,
+}
+
+/// Build outputs and measured work.
+#[derive(Clone, Debug, Default)]
+pub struct BuildResult {
+    /// Compiler work and cache statistics.
+    pub stats: BuildWorkloadStats,
+    /// Output directory for each target identifier.
+    pub outputs: BTreeMap<String, PathBuf>,
+    abis: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Fingerprint {
+    size: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
+    hash: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    files: BTreeMap<PathBuf, Fingerprint>,
+    key: String,
+    #[serde(default)]
+    abi: String,
+    outputs: Vec<PathBuf>,
+    #[serde(default)]
+    output_metadata: Vec<(PathBuf, u64, u64, u32)>,
+    #[serde(default)]
+    generated_metadata: Vec<(PathBuf, u64, u64, u32)>,
+}
+
+fn invalid(message: impl Into<String>) -> BuildError {
+    BuildError::Invalid(message.into())
+}
+fn state_namespace(id: &str, root: &Path) -> jux_cache::rkyv_cache::CacheNamespace {
+    let mut name = root.as_os_str().to_string_lossy().into_owned();
+    name.push('\0');
+    name.push_str(id);
+    jux_cache::rkyv_cache::CacheNamespace::new(
+        *b"BLDSTAT1",
+        jux_base::Digest::hash(name.as_bytes()),
+    )
+}
+fn write_state(
+    path: &Path,
+    namespace: jux_cache::rkyv_cache::CacheNamespace,
+    state: &State,
+) -> Result<(), BuildError> {
+    let json = serde_json::to_vec(state).map_err(|e| invalid(e.to_string()))?;
+    let archive =
+        rkyv::to_bytes::<rkyv::rancor::Error>(&json).map_err(|e| invalid(e.to_string()))?;
+    jux_cache::rkyv_cache::write(path, namespace, &archive)?;
+    Ok(())
+}
+fn ensure_managed_safe(root: &Path) -> Result<(), BuildError> {
+    let managed = root.join("target");
+    for path in [
+        managed.clone(),
+        managed.join("jux"),
+        managed.join("jux/stage"),
+        managed.join("jux/state"),
+        managed.join("jux/locks"),
+        managed.join("jux/generated-sources"),
+        managed.join("jux/generated-sources/apt"),
+    ] {
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(invalid(format!(
+                "symlink in managed output path: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+fn output_dir(module: &ModulePlan) -> PathBuf {
+    module.root.join(if module.test {
+        "target/test-classes"
+    } else {
+        "target/classes"
+    })
+}
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+}
+fn target_id(module: &ModulePlan) -> String {
+    format!(
+        "{}-{}",
+        blake3::hash(module.id.as_bytes()).to_hex(),
+        if module.test { "test" } else { "main" }
+    )
+}
+fn joined(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+fn collect(
+    root: &Path,
+    stats: &mut BuildWorkloadStats,
+    files: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("symlink in build tree: {}", root.display()),
+        ));
+    }
+    if metadata.is_file() {
+        files.push(root.to_path_buf());
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            stats.enumerated_paths += 1;
+            collect(&entry.path(), stats, files)?;
+        }
+    }
+    Ok(())
+}
+fn fingerprint(
+    path: &Path,
+    previous: &BTreeMap<PathBuf, Fingerprint>,
+    next: &mut BTreeMap<PathBuf, Fingerprint>,
+    stats: &mut BuildWorkloadStats,
+) -> io::Result<String> {
+    stats.files_stat_checked += 1;
+    let metadata = fs::metadata(path)?;
+    let time = metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    // Coarse filesystem timestamps can alias writes made within the same tick.
+    let outside_race = std::time::SystemTime::now()
+        .duration_since(metadata.modified()?)
+        .is_ok_and(|age| age >= std::time::Duration::from_secs(1));
+    let existing = previous.get(path).filter(|old| {
+        outside_race
+            && old.size == metadata.len()
+            && old.modified_secs == time.as_secs()
+            && old.modified_nanos == time.subsec_nanos()
+    });
+    let hash = if let Some(old) = existing {
+        old.hash.clone()
+    } else {
+        let bytes = fs::read(path)?;
+        stats.files_hashed += 1;
+        stats.bytes_read += bytes.len() as u64;
+        blake3::hash(&bytes).to_hex().to_string()
+    };
+    next.insert(
+        path.to_path_buf(),
+        Fingerprint {
+            size: metadata.len(),
+            modified_secs: time.as_secs(),
+            modified_nanos: time.subsec_nanos(),
+            hash: hash.clone(),
+        },
+    );
+    Ok(hash)
+}
+fn feed(h: &mut blake3::Hasher, value: &str) {
+    h.update(&(value.len() as u64).to_le_bytes());
+    h.update(value.as_bytes());
+}
+fn fingerprint_toolchain(h: &mut blake3::Hasher, jdk: &InstalledJdk) -> Result<(), BuildError> {
+    feed(h, &jdk.id);
+    feed(h, &jdk.version);
+    feed(h, &jdk.vendor);
+    feed(h, &jdk.channel);
+    feed(h, path_text(&jdk.home)?);
+    for path in [
+        jdk.home.join("release"),
+        jdk.home
+            .join("bin")
+            .join(if cfg!(windows) { "javac.exe" } else { "javac" }),
+        jdk.home.join("lib/modules"),
+    ] {
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                let modified = metadata
+                    .modified()?
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                feed(
+                    h,
+                    &format!(
+                        "{}:{}:{}",
+                        metadata.len(),
+                        modified.as_secs(),
+                        modified.subsec_nanos()
+                    ),
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => feed(h, "absent"),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+fn path_text(path: &Path) -> Result<&str, BuildError> {
+    path.to_str()
+        .ok_or_else(|| invalid(format!("non-UTF-8 path: {}", path.display())))
+}
+fn remove_tree(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+fn copy_tree(from: &Path, to: &Path, stats: &mut BuildWorkloadStats) -> Result<(), BuildError> {
+    let mut files = Vec::new();
+    collect(from, stats, &mut files)?;
+    for file in files {
+        let rel = file
+            .strip_prefix(from)
+            .map_err(|e| invalid(e.to_string()))?;
+        let dest = to.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(file, dest)?;
+    }
+    Ok(())
+}
+fn output_paths(root: &Path, stats: &mut BuildWorkloadStats) -> Result<Vec<PathBuf>, BuildError> {
+    let mut files = Vec::new();
+    collect(root, stats, &mut files)?;
+    files
+        .into_iter()
+        .map(|p| {
+            p.strip_prefix(root)
+                .map(Path::to_path_buf)
+                .map_err(|e| invalid(e.to_string()))
+        })
+        .collect()
+}
+fn tree_metadata(
+    root: &Path,
+    stats: &mut BuildWorkloadStats,
+) -> Result<Vec<(PathBuf, u64, u64, u32)>, BuildError> {
+    let mut files = Vec::new();
+    collect(root, stats, &mut files)?;
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            stats.files_stat_checked += 1;
+            let metadata = fs::metadata(&path)?;
+            let time = metadata
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| invalid(e.to_string()))?
+                .to_path_buf();
+            Ok((rel, metadata.len(), time.as_secs(), time.subsec_nanos()))
+        })
+        .collect()
+}
+fn publish(from: &Path, to: &Path, stats: &mut BuildWorkloadStats) -> Result<(), BuildError> {
+    // Both trees are tool-owned; replacing the entire tree also removes unrecorded stale files.
+    remove_tree(to)?;
+    fs::create_dir_all(to)?;
+    copy_tree(from, to, stats)
+}
+fn entry_paths(
+    entries: &[PathEntry],
+    outputs: &BTreeMap<String, PathBuf>,
+    abis: &BTreeMap<String, String>,
+    dirs: &JuxDirs,
+    module_path: bool,
+    hasher: &mut blake3::Hasher,
+) -> Result<Vec<PathBuf>, BuildError> {
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            PathEntry::Jar {
+                path,
+                digest,
+                logical_filename,
+            } => {
+                feed(hasher, "jar");
+                feed(hasher, digest);
+                feed(hasher, logical_filename);
+                if module_path {
+                    let digest = digest
+                        .parse()
+                        .map_err(|e| invalid(format!("invalid archive digest: {e}")))?;
+                    paths.push(jux_cache::materialize_modulepath_jar(
+                        path,
+                        &dirs.modulepath_cache_dir(),
+                        digest,
+                        logical_filename,
+                    )?);
+                } else {
+                    paths.push(path.clone());
+                }
+            }
+            PathEntry::Module { id } => {
+                let path = outputs
+                    .get(id)
+                    .ok_or_else(|| invalid(format!("missing dependency module {id}")))?;
+                let abi = if let Some(abi) = abis.get(id) {
+                    abi.clone()
+                } else {
+                    jux_classfile::abi::compute_dir_public_abi(path, &SpecChannel::Stable)
+                        .map_err(|e| invalid(e.to_string()))?
+                        .to_string()
+                };
+                feed(hasher, "module");
+                feed(hasher, id);
+                feed(hasher, &abi);
+                paths.push(path.clone());
+            }
+        }
+    }
+    Ok(paths)
+}
+fn path_arg(paths: &[PathBuf]) -> Result<String, BuildError> {
+    std::env::join_paths(paths)
+        .map_err(|e| invalid(e.to_string()))?
+        .into_string()
+        .map_err(|_| invalid("non-UTF-8 search path"))
+}
+
+/// Compiles a workspace plan, always staging recompilations in empty directories.
+///
+/// # Errors
+/// Returns an error for invalid graphs, I/O errors, or compiler failures.
+pub fn build(
+    plan: &BuildPlan,
+    jdk: &InstalledJdk,
+    host_jdk: Option<&InstalledJdk>,
+    dirs: &JuxDirs,
+) -> Result<BuildResult, BuildError> {
+    build_with_options(
+        plan,
+        jdk,
+        host_jdk,
+        dirs,
+        &BuildOptions {
+            test_targets: true,
+            ..BuildOptions::default()
+        },
+    )
+}
+
+/// Compiles selected targets and their transitive workspace dependencies.
+///
+/// # Errors
+/// Returns an error for invalid selections, graphs, I/O errors, or compiler failures.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Graph selection, scheduling, and dependent invalidation share one build lifecycle"
+)]
+pub fn build_with_options(
+    plan: &BuildPlan,
+    jdk: &InstalledJdk,
+    host_jdk: Option<&InstalledJdk>,
+    dirs: &JuxDirs,
+    options: &BuildOptions,
+) -> Result<BuildResult, BuildError> {
+    let mut result = BuildResult::default();
+    let mut all: BTreeMap<&str, &ModulePlan> = BTreeMap::new();
+    let mut owned_outputs = BTreeSet::new();
+    let mut roots = Vec::new();
+    for module in &plan.modules {
+        if !safe_id(&module.id) || all.insert(&module.id, module).is_some() {
+            return Err(invalid(format!(
+                "invalid or duplicate module id: {}",
+                module.id
+            )));
+        }
+        let root = fs::canonicalize(&module.root)?;
+        if !owned_outputs.insert((root.clone(), module.test)) {
+            return Err(invalid(format!("multiple targets own {}", root.display())));
+        }
+        roots.push(root);
+    }
+    for root in &roots {
+        for other in &roots {
+            if root != other && other.starts_with(root.join("target")) {
+                return Err(invalid(format!(
+                    "module {} is inside another module's managed output",
+                    other.display()
+                )));
+            }
+        }
+    }
+    let mut selected = BTreeSet::new();
+    if let Some(package) = &options.package {
+        if !all.contains_key(package.as_str()) {
+            return Err(invalid(format!("unknown package {package}")));
+        }
+        selected.insert(package.as_str());
+        if options.test_targets {
+            let test_id = format!("{package}#test");
+            if let Some((id, _)) = all.get_key_value(test_id.as_str()) {
+                selected.insert(*id);
+            }
+        }
+    } else {
+        selected.extend(
+            all.iter()
+                .filter(|(_, m)| options.test_targets || !m.test)
+                .map(|(id, _)| *id),
+        );
+    }
+    for id in &options.additional_packages {
+        if !all.contains_key(id.as_str()) {
+            return Err(invalid(format!("unknown runtime package {id}")));
+        }
+        selected.insert(id.as_str());
+    }
+    loop {
+        let before = selected.len();
+        for id in selected.clone() {
+            let module = all
+                .get(id)
+                .ok_or_else(|| invalid(format!("unknown dependency {id}")))?;
+            for entry in module
+                .classpath
+                .iter()
+                .chain(&module.modulepath)
+                .chain(&module.processor_path)
+            {
+                if let PathEntry::Module { id } = entry {
+                    selected.insert(id.as_str());
+                }
+            }
+        }
+        if before == selected.len() {
+            break;
+        }
+    }
+    let mut remaining: BTreeMap<&str, &ModulePlan> = selected
+        .into_iter()
+        .map(|id| {
+            all.get(id)
+                .copied()
+                .map(|m| (id, m))
+                .ok_or_else(|| invalid(format!("unknown dependency {id}")))
+        })
+        .collect::<Result<_, _>>()?;
+    while !remaining.is_empty() {
+        let ready: Vec<_> = remaining
+            .iter()
+            .filter(|(_, m)| {
+                m.classpath
+                    .iter()
+                    .chain(&m.modulepath)
+                    .chain(&m.processor_path)
+                    .all(|p| match p {
+                        PathEntry::Module { id } => result.outputs.contains_key(id),
+                        PathEntry::Jar { .. } => true,
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if ready.is_empty() {
+            return Err(invalid("missing or cyclic module dependency"));
+        }
+        let parallelism =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        for chunk in ready.chunks(parallelism) {
+            let jobs: Vec<_> = chunk
+                .iter()
+                .map(|id| {
+                    remaining
+                        .remove(id)
+                        .ok_or_else(|| invalid("module disappeared"))
+                })
+                .collect::<Result<_, _>>()?;
+            let completed = std::thread::scope(|scope| {
+                let shared = &result;
+                let handles: Vec<_> = jobs
+                    .iter()
+                    .map(|module| {
+                        let handle = scope.spawn(move || {
+                            build_module(
+                                module,
+                                jdk,
+                                if options.no_daemon { None } else { host_jdk },
+                                dirs,
+                                shared,
+                            )
+                        });
+                        (module.id.clone(), handle)
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(id, handle)| {
+                        (
+                            id,
+                            handle
+                                .join()
+                                .unwrap_or_else(|_| Err(invalid("build worker panicked"))),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let mut failures = Vec::new();
+            for (id, local) in completed {
+                let mut local = match local {
+                    Ok(local) => local,
+                    Err(error) => {
+                        failures.push((id, error));
+                        continue;
+                    }
+                };
+                result.outputs.insert(
+                    id.clone(),
+                    local
+                        .outputs
+                        .remove(&id)
+                        .ok_or_else(|| invalid("missing module output"))?,
+                );
+                result.abis.insert(
+                    id.clone(),
+                    local
+                        .abis
+                        .remove(&id)
+                        .ok_or_else(|| invalid("missing module ABI"))?,
+                );
+                result.stats.enumerated_paths += local.stats.enumerated_paths;
+                result.stats.files_stat_checked += local.stats.files_stat_checked;
+                result.stats.files_hashed += local.stats.files_hashed;
+                result.stats.bytes_read += local.stats.bytes_read;
+                result.stats.javac_modules_invoked += local.stats.javac_modules_invoked;
+                result.stats.cache_hits += local.stats.cache_hits;
+                result.stats.abi_avoided_downstream += local.stats.abi_avoided_downstream;
+            }
+            if !failures.is_empty() {
+                let mut invalidated: BTreeSet<String> =
+                    failures.iter().map(|(id, _)| id.clone()).collect();
+                loop {
+                    let before = invalidated.len();
+                    for module in remaining.values() {
+                        if module.classpath.iter().chain(&module.modulepath).chain(&module.processor_path).any(|entry| matches!(entry, PathEntry::Module { id } if invalidated.contains(id))) {
+                            invalidated.insert(module.id.clone());
+                        }
+                    }
+                    if before == invalidated.len() {
+                        break;
+                    }
+                }
+                for module in remaining.values().filter(|m| invalidated.contains(&m.id)) {
+                    ensure_managed_safe(&fs::canonicalize(&module.root)?)?;
+                    remove_tree(&output_dir(module))?;
+                    remove_tree(
+                        &module
+                            .root
+                            .join("target/jux/generated-sources/apt")
+                            .join(if module.test { "test" } else { "main" }),
+                    )?;
+                    remove_tree(
+                        &module
+                            .root
+                            .join("target/jux/state")
+                            .join(format!("{}.rkyv", target_id(module))),
+                    )?;
+                }
+                return Err(failures.remove(0).1);
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn finish_state(
+    state_path: &Path,
+    namespace: jux_cache::rkyv_cache::CacheNamespace,
+    state: &mut State,
+    output: &Path,
+    generated: &Path,
+    channel: &SpecChannel,
+    workload: &mut BuildWorkloadStats,
+) -> Result<(), BuildError> {
+    state.outputs = output_paths(output, workload)?;
+    state.outputs.sort();
+    state.output_metadata = tree_metadata(output, workload)?;
+    state.generated_metadata = tree_metadata(generated, workload)?;
+    state.abi = jux_classfile::abi::compute_dir_public_abi(output, channel)
+        .map_err(|e| invalid(e.to_string()))?
+        .to_string();
+    if let Some(parent) = state_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_state(state_path, namespace, state)
+}
+
+fn compile_options(
+    module: &ModulePlan,
+    jdk: &InstalledJdk,
+    host: Option<&InstalledJdk>,
+    classes: &Path,
+    apt: &Path,
+    paths: [&[PathBuf]; 3],
+) -> Result<(Vec<String>, bool), BuildError> {
+    let mut options = module.options.clone();
+    let explicit_source_target = options.iter().any(|s| s == "-source" || s == "-target");
+    let feature = jdk
+        .feature_release()
+        .map_err(|e| invalid(e.to_string()))?
+        .feature();
+    if (host.is_some() || options.iter().any(|s| s == "--enable-preview"))
+        && !explicit_source_target
+        && !options.iter().any(|s| s == "--release")
+    {
+        options.extend(["--release".into(), feature.to_string()]);
+    }
+    if feature == 8
+        && (host.is_none() || explicit_source_target)
+        && let Some(index) = options.iter().position(|s| s == "--release")
+    {
+        if index + 1 >= options.len() {
+            return Err(invalid("--release requires a value"));
+        }
+        let release = options.remove(index + 1);
+        options.remove(index);
+        if release != "8" && release != "1.8" {
+            return Err(invalid(format!(
+                "JDK 8 cannot provide platform APIs for release {release}"
+            )));
+        }
+        options.splice(
+            index..index,
+            ["-source".into(), release.clone(), "-target".into(), release],
+        );
+    }
+    options.extend([
+        "-d".into(),
+        path_text(classes)?.into(),
+        "-s".into(),
+        path_text(apt)?.into(),
+    ]);
+    if module.cache_policy == CachePolicy::CacheablePure {
+        options.push("-proc:none".into());
+    }
+    for (flag, paths) in ["-classpath", "--module-path", "-processorpath"]
+        .into_iter()
+        .zip(paths)
+    {
+        if !paths.is_empty() {
+            options.push(flag.into());
+            options.push(path_arg(paths)?);
+        }
+    }
+    Ok((options, explicit_source_target))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Scanning, cache restoration, compilation, and publication share locked target state"
+)]
+fn build_module(
+    module: &ModulePlan,
+    jdk: &InstalledJdk,
+    host: Option<&InstalledJdk>,
+    dirs: &JuxDirs,
+    dependencies: &BuildResult,
+) -> Result<BuildResult, BuildError> {
+    let mut result = BuildResult::default();
+    let id = target_id(module);
+    let root = fs::canonicalize(&module.root)?;
+    let managed = root.join("target");
+    ensure_managed_safe(&root)?;
+    let _lock = jux_cache::FileLockGuard::acquire(
+        root.join("target/jux/locks").join(format!("{id}.lock")),
+    )?;
+    for path in module
+        .sources
+        .iter()
+        .chain(&module.resources)
+        .chain(&module.declared_inputs)
+    {
+        let input = joined(&root, path);
+        if let Ok(input) = fs::canonicalize(&input)
+            && (input.starts_with(&managed) || managed.starts_with(&input))
+        {
+            return Err(invalid(format!(
+                "input overlaps managed output: {}",
+                input.display()
+            )));
+        }
+    }
+    let state_path = module
+        .root
+        .join("target/jux/state")
+        .join(format!("{id}.rkyv"));
+    let namespace = state_namespace(&id, &root);
+    let state: State = jux_cache::rkyv_cache::read(&state_path, namespace, |bytes| {
+        rkyv::from_bytes::<Vec<u8>, rkyv::rancor::Error>(bytes)
+    })?
+    .and_then(|b| serde_json::from_slice(&b).ok())
+    .unwrap_or_default();
+    let mut next = State::default();
+    let channel = if module.options.iter().any(|arg| arg == "--enable-preview") {
+        let identity = format!("{}:{}:{}", jdk.id, jdk.version, jdk.home.display());
+        SpecChannel::experimental(
+            "preview",
+            blake3::hash(identity.as_bytes()).to_hex().to_string(),
+        )
+        .map_err(|e| invalid(e.to_string()))?
+    } else {
+        SpecChannel::Stable
+    };
+    let mut h = blake3::Hasher::new();
+    feed(&mut h, "jux.action-key.v1");
+    feed(&mut h, &channel.cache_namespace());
+    fingerprint_toolchain(&mut h, jdk)?;
+    if let Some(host) = host {
+        fingerprint_toolchain(&mut h, host)?;
+    }
+    feed(&mut h, &format!("{:?}", module.cache_policy));
+    for option in &module.options {
+        feed(&mut h, option);
+    }
+    let classpath = entry_paths(
+        &module.classpath,
+        &dependencies.outputs,
+        &dependencies.abis,
+        dirs,
+        false,
+        &mut h,
+    )?;
+    feed(&mut h, "modulepath");
+    let modulepath = entry_paths(
+        &module.modulepath,
+        &dependencies.outputs,
+        &dependencies.abis,
+        dirs,
+        true,
+        &mut h,
+    )?;
+    feed(&mut h, "processorpath");
+    let processors = entry_paths(
+        &module.processor_path,
+        &dependencies.outputs,
+        &dependencies.abis,
+        dirs,
+        false,
+        &mut h,
+    )?;
+    let mut java = Vec::new();
+    for (kind, roots) in [
+        ("source", &module.sources),
+        ("resource", &module.resources),
+        ("declared", &module.declared_inputs),
+    ] {
+        feed(&mut h, kind);
+        for root in roots {
+            let root = joined(&module.root, root);
+            feed(&mut h, path_text(&root)?);
+            let mut files = Vec::new();
+            collect(&root, &mut result.stats, &mut files)?;
+            files.sort();
+            for path in files {
+                feed(&mut h, path_text(&path)?);
+                feed(
+                    &mut h,
+                    &fingerprint(&path, &state.files, &mut next.files, &mut result.stats)?,
+                );
+                if kind == "source" && path.extension().is_some_and(|x| x == "java") {
+                    java.push(path);
+                }
+            }
+        }
+    }
+    next.key = h.finalize().to_hex().to_string();
+    let output = output_dir(module);
+    let generated = module
+        .root
+        .join("target/jux/generated-sources/apt")
+        .join(if module.test { "test" } else { "main" });
+    let current = tree_metadata(&output, &mut result.stats)?;
+    let current_generated = tree_metadata(&generated, &mut result.stats)?;
+    if module.cache_policy != CachePolicy::UncacheableByDefault
+        && module.cache_policy != CachePolicy::OptInPureOnly
+        && state.key == next.key
+        && !state.abi.is_empty()
+        && output.is_dir()
+        && generated.is_dir()
+        && current == state.output_metadata
+        && current_generated == state.generated_metadata
+    {
+        result.stats.cache_hits += 1;
+        if module
+            .classpath
+            .iter()
+            .chain(&module.modulepath)
+            .any(|p| matches!(p, PathEntry::Module { .. }))
+        {
+            result.stats.abi_avoided_downstream += 1;
+        }
+        result.abis.insert(module.id.clone(), state.abi.clone());
+        result.outputs.insert(module.id.clone(), output);
+        return Ok(result);
+    }
+    let staging = module.root.join("target/jux/stage").join(&id);
+    remove_tree(&staging)?;
+    let classes = staging.join("classes");
+    let apt = staging.join("apt-src");
+    let cacheable = matches!(
+        module.cache_policy,
+        CachePolicy::CacheablePure | CachePolicy::CacheableWithDeclaredInputs
+    );
+    let key = next
+        .key
+        .parse()
+        .map_err(|e| invalid(format!("invalid action key: {e}")))?;
+    let store = jux_cache::BuildStore::new(dirs.build_cache_dir());
+    if cacheable && store.restore(key, &staging)? {
+        publish(&classes, &output, &mut result.stats)?;
+        publish(&apt, &generated, &mut result.stats)?;
+        finish_state(
+            &state_path,
+            namespace,
+            &mut next,
+            &output,
+            &generated,
+            &channel,
+            &mut result.stats,
+        )?;
+        result.abis.insert(module.id.clone(), next.abi);
+        result.stats.cache_hits += 1;
+        result.outputs.insert(module.id.clone(), output);
+        return Ok(result);
+    }
+    fs::create_dir_all(&classes)?;
+    fs::create_dir_all(&apt)?;
+    let (options, explicit_source_target) = compile_options(
+        module,
+        jdk,
+        host,
+        &classes,
+        &apt,
+        [&classpath, &modulepath, &processors],
+    )?;
+    if !java.is_empty() {
+        result.stats.javac_modules_invoked += 1;
+        let job = CompileJob {
+            javac: jdk
+                .home
+                .join("bin")
+                .join(if cfg!(windows) { "javac.exe" } else { "javac" }),
+            java: host.filter(|_| !explicit_source_target).map(|h| {
+                h.home
+                    .join("bin")
+                    .join(if cfg!(windows) { "java.exe" } else { "java" })
+            }),
+            cache_dir: dirs.cache_dir().to_path_buf(),
+            cwd: Some(module.root.clone()),
+            sources: java,
+            options,
+        };
+        let outcome = match compile(&job) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                remove_tree(&output)?;
+                remove_tree(&generated)?;
+                remove_tree(&state_path)?;
+                return Err(error.into());
+            }
+        };
+        if !outcome.success {
+            // No stale bytecode may survive a failed clean compilation.
+            remove_tree(&output)?;
+            remove_tree(&generated)?;
+            remove_tree(&state_path)?;
+            let mut output = outcome.output;
+            for diagnostic in &outcome.diagnostics {
+                write!(output, "\n{}: {}", diagnostic.code, diagnostic.message)
+                    .expect("writing to a string cannot fail");
+            }
+            return Err(BuildError::Compile {
+                module: module.id.clone(),
+                output,
+                diagnostics: outcome.diagnostics,
+            });
+        }
+    }
+    for root in &module.resources {
+        copy_tree(&joined(&module.root, root), &classes, &mut result.stats)?;
+    }
+    if cacheable {
+        store.save(key, &staging)?;
+    }
+    publish(&classes, &output, &mut result.stats)?;
+    publish(&apt, &generated, &mut result.stats)?;
+    finish_state(
+        &state_path,
+        namespace,
+        &mut next,
+        &output,
+        &generated,
+        &channel,
+        &mut result.stats,
+    )?;
+    result.abis.insert(module.id.clone(), next.abi);
+    result.outputs.insert(module.id.clone(), output);
+    Ok(result)
+}
+
+/// Constructs a build plan from a locked, verified workspace.
+///
+/// # Errors
+/// Returns an error if the lockfile is stale, dependencies are unavailable, or a module is invalid.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Main and test plans derive together from each module's resolved graph"
+)]
+pub fn plan_workspace(
+    workspace: &jux_manifest::LoadedWorkspace,
+    lock: &jux_manifest::Lockfile,
+    dirs: &JuxDirs,
+    include_tests: bool,
+) -> Result<BuildPlan, BuildError> {
+    if lock.manifest_hash != format!("sha256:{}", workspace.manifest_hash()) {
+        return Err(invalid("lockfile does not match workspace manifests"));
+    }
+    let cas = jux_cache::CasStore::new(dirs.cas_dir());
+    let mut plan = BuildPlan::default();
+    for module in &workspace.modules {
+        let manifest = &module.manifest;
+        let graph = jux_resolver::restore_locked_module(lock, &module.id, &cas)
+            .map_err(|e| invalid(e.to_string()))?;
+        let mut options = vec!["-encoding".into(), manifest.compile.encoding.clone()];
+        for (flag, value) in [
+            ("--release", &manifest.compile.release),
+            ("-source", &manifest.compile.source),
+            ("-target", &manifest.compile.target),
+        ] {
+            if let Some(value) = value {
+                options.push(flag.into());
+                options.push(value.clone());
+            }
+        }
+        if manifest.compile.parameters {
+            options.push("-parameters".into());
+        }
+        if manifest
+            .toolchain
+            .as_ref()
+            .is_some_and(|toolchain| toolchain.preview)
+        {
+            options.push("--enable-preview".into());
+        }
+        options.extend(manifest.compile.args.iter().cloned());
+        let mut inputs = Vec::new();
+        let policy = if manifest.annotation_processors.is_empty() {
+            CachePolicy::CacheablePure
+        } else if manifest.annotation_processors.iter().all(|(name, p)| {
+            name == "org.projectlombok:lombok"
+                || (p.cache.as_deref() == Some("unsafe-allow") && !p.extra_inputs.is_empty())
+        }) {
+            for (name, p) in &manifest.annotation_processors {
+                inputs.extend(p.extra_inputs.iter().map(PathBuf::from));
+                if name == "org.projectlombok:lombok" {
+                    let mut dir = Some(module.root.as_path());
+                    while let Some(current) = dir {
+                        let config = current.join("lombok.config");
+                        if config.is_file() {
+                            inputs.push(config.clone());
+                            let text = fs::read_to_string(config)?;
+                            if text.lines().any(|line| {
+                                line.split('#').next().is_some_and(|s| {
+                                    s.split_once('=').is_some_and(|(k, v)| {
+                                        k.trim() == "config.stopBubbling"
+                                            && v.trim().eq_ignore_ascii_case("true")
+                                    })
+                                })
+                            }) {
+                                break;
+                            }
+                        }
+                        dir = current.parent();
+                    }
+                }
+            }
+            CachePolicy::CacheableWithDeclaredInputs
+        } else {
+            CachePolicy::UncacheableByDefault
+        };
+        let map = |entries: &[jux_resolver::ResolvedEntry]| {
+            entries
+                .iter()
+                .map(|entry| match entry {
+                    jux_resolver::ResolvedEntry::ModuleOutput { module_id } => PathEntry::Module {
+                        id: module_id.clone(),
+                    },
+                    jux_resolver::ResolvedEntry::ExternalJar {
+                        path,
+                        digest,
+                        logical_filename,
+                    } => PathEntry::Jar {
+                        path: path.clone(),
+                        digest: digest.to_string(),
+                        logical_filename: logical_filename.clone(),
+                    },
+                })
+                .collect::<Vec<_>>()
+        };
+        let modular = manifest
+            .sources
+            .main
+            .iter()
+            .any(|root| module.root.join(root).join("module-info.java").is_file());
+        let dependencies = map(&graph.compile);
+        let (classpath, modulepath) = if modular {
+            (Vec::new(), dependencies)
+        } else {
+            (dependencies, Vec::new())
+        };
+        let main = ModulePlan {
+            id: module.id.clone(),
+            root: module.root.clone(),
+            sources: manifest.sources.main.iter().map(PathBuf::from).collect(),
+            resources: manifest
+                .sources
+                .resources
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            classpath,
+            modulepath,
+            processor_path: map(&graph.processor),
+            options: options.clone(),
+            cache_policy: policy.clone(),
+            declared_inputs: inputs.clone(),
+            test: false,
+        };
+        plan.modules.push(main);
+        if include_tests {
+            let mut classpath = vec![PathEntry::Module {
+                id: module.id.clone(),
+            }];
+            classpath.extend(map(&graph.test_compile));
+            plan.modules.push(ModulePlan {
+                id: format!("{}#test", module.id),
+                root: module.root.clone(),
+                sources: manifest.sources.test.iter().map(PathBuf::from).collect(),
+                resources: manifest
+                    .sources
+                    .test_resources
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                classpath,
+                modulepath: Vec::new(),
+                processor_path: map(&graph.processor),
+                options,
+                cache_policy: policy,
+                declared_inputs: inputs,
+                test: true,
+            });
+        }
+    }
+    Ok(plan)
+}
+
+/// Constructs ordered physical paths for launching a module, preserving duplicates.
+///
+/// # Errors
+/// Returns an error for unresolved modules or invalid archive names.
+pub fn runtime_paths(
+    entries: &[PathEntry],
+    outputs: &BTreeMap<String, PathBuf>,
+    dirs: &JuxDirs,
+    module_path: bool,
+) -> Result<Vec<PathBuf>, BuildError> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            PathEntry::Module { id } => outputs
+                .get(id)
+                .cloned()
+                .ok_or_else(|| invalid(format!("missing dependency module {id}"))),
+            PathEntry::Jar {
+                path,
+                digest,
+                logical_filename,
+            } if module_path => {
+                let digest = digest
+                    .parse()
+                    .map_err(|e| invalid(format!("invalid archive digest: {e}")))?;
+                Ok(jux_cache::materialize_modulepath_jar(
+                    path,
+                    &dirs.modulepath_cache_dir(),
+                    digest,
+                    logical_filename,
+                )?)
+            }
+            PathEntry::Jar { path, .. } => Ok(path.clone()),
+        })
+        .collect()
+}
+
+/// Aggregate result produced by the embedded test launcher.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TestSuiteReport {
+    /// Discovered test descriptors, including dynamic registrations.
+    pub discovered_tests: u64,
+    /// Executed test invocations.
+    pub executed_invocations: u64,
+    /// Successful invocations.
+    pub passed: u64,
+    /// Failed invocations.
+    pub failed: u64,
+    /// Skipped tests.
+    pub skipped: u64,
+    /// Aborted invocations.
+    pub aborted: u64,
+    /// Failure messages.
+    pub failures: Vec<String>,
+}
+
+/// Controls the test JVM's arguments, filtering, working directory, and environment.
+#[derive(Clone, Debug)]
+pub struct TestRunOptions<'a> {
+    /// Arguments passed to the test JVM.
+    pub jvm_args: &'a [String],
+    /// Optional test name filter.
+    pub filter: Option<&'a str>,
+    /// Working directory for the test JVM.
+    pub cwd: &'a Path,
+    /// Environment variables retained by the test JVM, or all variables if absent.
+    pub env_allowlist: Option<&'a [String]>,
+}
+
+/// Executes tests from a compiled output directory using its ordered runtime classpath.
+///
+/// # Errors
+/// Returns an error if the launcher cannot be compiled, launched, or decoded.
+pub fn run_tests(
+    classes: &Path,
+    classpath: &[PathBuf],
+    jdk: &InstalledJdk,
+    host: &InstalledJdk,
+    dirs: &JuxDirs,
+    options: &TestRunOptions<'_>,
+) -> Result<TestSuiteReport, BuildError> {
+    static NEXT_ARGFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut files = Vec::new();
+    collect(classes, &mut BuildWorkloadStats::default(), &mut files)?;
+    if !files
+        .iter()
+        .any(|path| path.extension().is_some_and(|ext| ext == "class"))
+    {
+        return Ok(TestSuiteReport::default());
+    }
+    let executable = |home: &Path, name: &str| {
+        home.join("bin").join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        })
+    };
+    let runtime = jux_javacd::compile_embedded_runtime_release(
+        &executable(&host.home, "javac"),
+        dirs.cache_dir(),
+        "testrunner",
+        &[(
+            "dev/jux/testrunner/TestRunner.java",
+            include_str!("../../../runtime/testrunner/TestRunner.java"),
+        )],
+        8,
+    )?;
+    let mut paths = vec![runtime, classes.to_path_buf()];
+    paths.extend_from_slice(classpath);
+    let mut args = options.jvm_args.to_vec();
+    args.extend([
+        "-classpath".into(),
+        path_arg(&paths)?,
+        "dev.jux.testrunner.TestRunner".into(),
+        path_text(classes)?.into(),
+        options.filter.unwrap_or("").into(),
+    ]);
+    let sequence = NEXT_ARGFILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let argfile = dirs
+        .runtime_dir()
+        .join(format!("testrunner-{}-{sequence}.args", std::process::id()));
+    let argfile_supported = jdk
+        .feature_release()
+        .map_err(|e| invalid(e.to_string()))?
+        .feature()
+        >= 9;
+    let mut command = std::process::Command::new(executable(&jdk.home, "java"));
+    command.current_dir(options.cwd);
+    if argfile_supported {
+        if let Some(parent) = argfile.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        jux_cache::write_argfile(&argfile, &args)?;
+        command.arg(format!("@{}", path_text(&argfile)?));
+    } else {
+        command.args(&args);
+    }
+    if let Some(allowlist) = options.env_allowlist {
+        command.env_clear();
+        for name in allowlist {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        if cfg!(windows) {
+            for name in ["SystemRoot", "WINDIR"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
+    }
+    let output = command.output()?;
+    let _ = fs::remove_file(argfile);
+    let text = String::from_utf8_lossy(&output.stdout);
+    let start = text.rfind("{\"discovered_tests\":").ok_or_else(|| {
+        invalid(format!(
+            "test launcher failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    })?;
+    let line = text[start..]
+        .lines()
+        .next()
+        .ok_or_else(|| invalid("missing test report"))?;
+    let report: TestSuiteReport =
+        serde_json::from_str(line).map_err(|e| invalid(format!("invalid test report: {e}")))?;
+    if !output.status.success() && report.failed == 0 {
+        return Err(invalid(format!(
+            "test launcher exited with {}",
+            output.status
+        )));
+    }
+    Ok(report)
+}
+
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+    if pattern[0] == b'*' {
+        let double = pattern.get(1) == Some(&b'*');
+        let rest = &pattern[if double { 2 } else { 1 }..];
+        if double && rest.first() == Some(&b'/') && glob_match(&rest[1..], text) {
+            return true;
+        }
+        return glob_match(rest, text)
+            || (!text.is_empty()
+                && (double || text[0] != b'/')
+                && glob_match(pattern, &text[1..]));
+    }
+    !text.is_empty()
+        && (pattern[0] == text[0] || (pattern[0] == b'?' && text[0] != b'/'))
+        && glob_match(&pattern[1..], &text[1..])
+}
+fn task_digest(
+    root: &Path,
+    patterns: &[String],
+    hasher: &mut blake3::Hasher,
+) -> Result<bool, BuildError> {
+    let mut found = false;
+    for pattern in patterns {
+        if Path::new(pattern).is_absolute()
+            || Path::new(pattern)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(invalid(format!("task glob escapes module: {pattern}")));
+        }
+        feed(hasher, pattern);
+        let exact_dir = !pattern.contains(['*', '?']) && root.join(pattern).is_dir();
+        if exact_dir {
+            found = true;
+        }
+        let prefix = pattern.split(['*', '?']).next().unwrap_or("");
+        let base = if exact_dir || prefix.ends_with('/') {
+            root.join(prefix)
+        } else {
+            root.join(prefix).parent().unwrap_or(root).to_path_buf()
+        };
+        let mut files = Vec::new();
+        collect(&base, &mut BuildWorkloadStats::default(), &mut files)?;
+        files.sort();
+        for file in files {
+            let rel = file
+                .strip_prefix(root)
+                .map_err(|e| invalid(e.to_string()))?;
+            let rel = path_text(rel)?.replace('\\', "/");
+            if glob_match(pattern.as_bytes(), rel.as_bytes())
+                || (exact_dir
+                    && rel
+                        .strip_prefix(pattern)
+                        .is_some_and(|suffix| suffix.starts_with('/')))
+            {
+                found = true;
+                feed(hasher, &rel);
+                hasher.update(blake3::hash(&fs::read(file)?).as_bytes());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn task_visit(
+    module: &jux_manifest::WorkspaceModule,
+    name: &str,
+    no_cache: bool,
+    active: &mut BTreeSet<String>,
+    done: &mut BTreeSet<String>,
+) -> Result<(), BuildError> {
+    if done.contains(name) {
+        return Ok(());
+    }
+    if !active.insert(name.to_owned()) {
+        return Err(invalid(format!("task dependency cycle at {name}")));
+    }
+    let task = module
+        .manifest
+        .tasks
+        .get(name)
+        .ok_or_else(|| invalid(format!("unknown task {name}")))?;
+    for dep in &task.depends {
+        task_visit(module, dep, no_cache, active, done)?;
+    }
+    let mut input = blake3::Hasher::new();
+    feed(&mut input, "jux.task.v1");
+    feed(&mut input, task.run.as_deref().unwrap_or(""));
+    feed(&mut input, task.cwd.as_deref().unwrap_or(""));
+    for (key, value) in &task.env {
+        feed(&mut input, key);
+        feed(&mut input, value);
+    }
+    task_digest(&module.root, &task.inputs, &mut input)?;
+    let mut output = blake3::Hasher::new();
+    let outputs_exist = task_digest(&module.root, &task.outputs, &mut output)?;
+    let cache_path = module.root.join("target/jux/state").join(format!(
+        "task-{}.txt",
+        blake3::hash(name.as_bytes()).to_hex()
+    ));
+    let key = format!(
+        "{}:{}",
+        input.finalize().to_hex(),
+        output.finalize().to_hex()
+    );
+    let cacheable =
+        !no_cache && !task.inputs.is_empty() && !task.outputs.is_empty() && outputs_exist;
+    if !cacheable || fs::read_to_string(&cache_path).ok().as_deref() != Some(key.as_str()) {
+        if let Some(command) = &task.run {
+            let mut process = if cfg!(windows) {
+                let mut p = std::process::Command::new("cmd");
+                p.args(["/C", command]);
+                p
+            } else {
+                let mut p = std::process::Command::new("sh");
+                p.args(["-c", command]);
+                p
+            };
+            process
+                .current_dir(
+                    task.cwd
+                        .as_ref()
+                        .map_or_else(|| module.root.clone(), |cwd| module.root.join(cwd)),
+                )
+                .envs(&task.env);
+            let status = process.status()?;
+            if !status.success() {
+                return Err(invalid(format!("task {name} failed with {status}")));
+            }
+        }
+        if !no_cache && !task.inputs.is_empty() && !task.outputs.is_empty() {
+            let mut output = blake3::Hasher::new();
+            if task_digest(&module.root, &task.outputs, &mut output)? {
+                if let Some(parent) = cache_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(
+                    cache_path,
+                    format!(
+                        "{}:{}",
+                        input.finalize().to_hex(),
+                        output.finalize().to_hex()
+                    ),
+                )?;
+            }
+        }
+    }
+    active.remove(name);
+    done.insert(name.to_owned());
+    Ok(())
+}
+
+/// Executes a named task and its prerequisites, caching only declared input/output tasks.
+///
+/// # Errors
+/// Returns an error for invalid dependencies, unsafe patterns, I/O, or a failed command.
+pub fn task(
+    workspace: &jux_manifest::LoadedWorkspace,
+    module_id: &str,
+    name: &str,
+    no_cache: bool,
+) -> Result<(), BuildError> {
+    let root_module;
+    let module = if module_id.is_empty() {
+        root_module = jux_manifest::WorkspaceModule {
+            id: String::new(),
+            root: workspace.root.clone(),
+            manifest: workspace.manifest.clone(),
+        };
+        &root_module
+    } else {
+        workspace
+            .modules
+            .iter()
+            .find(|m| m.id == module_id)
+            .ok_or_else(|| invalid(format!("unknown module {module_id}")))?
+    };
+    task_visit(
+        module,
+        name,
+        no_cache,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    )
+}

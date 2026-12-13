@@ -200,19 +200,21 @@ flowchart LR
 - `jux_manifest`、`jux_maven`、`jux_resolver`、`jux_javacd`、`jux_build`（及 `runtime/javacd/` 内嵌无依赖 Java 源码）
 
 #### 任务拆解
-- [ ] **2B.1 声明式清单、锁文件、单文件脚本与通用 `jux x`**
+- [x] **2B.1 声明式清单、锁文件、单文件脚本与通用 `jux x`**
   - `jux_manifest`：完整解析 `jux.toml`（单项目 + Workspace + BOM + 隔离 `[annotation-processors]` + `[tasks]`）与跨平台 `jux.lock`（包目录词典序排序 + Classifier + SHA-256）。
   - JEP 512 紧凑源文件 `/// jux` 内联依赖头（`jux run Script.java`）。
   - 基于完整传递依赖求解器落地通用 **`jux x <coord>`（`juxx`）**，支持 thin JAR 及其完整传递依赖的隔离执行。
-- [ ] **2B.2 并发仓库协议、双模式求解器与自动模块名保真**
+- [x] **2B.2 并发仓库协议、双模式求解器与自动模块名保真**
   - `jux_maven`：完整 Effective POM（`<parent>`、BOM `import`、属性插值、`<relocation>`、`<exclusions>`、OS/Arch Profile）、Gradle `.module`（仅 `PubGrub` 模式读取）、`reqwest(rustls)` HTTP/2 并发连接池、归一化元数据 `rkyv`（`bytecheck` 校验）本地缓存、凭证与 `~/.m2/settings.xml` 只读回退。
   - `jux_resolver`：`ResolutionProfile::PubGrub` 与 **`ResolutionProfile::MavenCompat`**（全链路兼容：纯 POM 忽略 `.module` + Maven scope/排除 + BFS 最近优先声明序）。
   - `jux_cache`：全局 CAS 零拷贝 `@argfile` + `--module-path` 无显式模块名 JAR 的零拷贝硬链接/符号链接/`reflink-copy` CoW `logical_filename` 映射（放进 CAS 前后自动模块名 100% 不变）。
-- [ ] **2B.3 `jux-javacd` 常驻编译服务、产物清理与保守缓存构建**
+- [x] **2B.3 `jux-javacd` 常驻编译服务、产物清理与保守缓存构建**
   - `runtime/javacd/` + `jux_javacd`：按 JDK 隔离的守护进程、手写大端长度前缀二进制帧 IPC（零 Java 外部依赖）、`ForwardingJavaFileManager` 元数据缓存、**`javax.tools.Diagnostic` UTF-16 → UTF-8 显式边界转换**、空闲退出与直连 `javac` 回退。
   - `jux_build`：Workspace DAG 并发调度、Stat-First（`mtime + size`）+ BLAKE3 增量扫描（显式包含受管生成源码根而不被 `.gitignore` 误过滤）、严格保序 `ActionKey`、Public ABI Compile Avoidance（含 `ConstantValue`）、四级保守 `CachePolicy`（未知 APT 默认不缓存且严禁上传共享缓存）、**精确陈旧产物清理（Stale Output Pruning）**。
   - `jux test`：内嵌 JUnit Platform 启动器并发跑测（默认真实执行不假绿，仅显式标记纯单元测试 + `--cache` 允许复用），输出结构化测试发现与执行清单。
   - `jux task` 与 `jux migrate --from maven`。
+
+真实 Maven 对照固定在 Apache Commons Geometry 与 Commons Numbers 的发布提交。迁移器报告不能直接转换的 Maven 插件和带过滤或路径重映射的资源配置。
 
 #### 显式 Non-Goals
 - ❌ 不重写 Java 字节码发射器

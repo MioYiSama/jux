@@ -1,0 +1,26 @@
+[package]
+name = "jux_build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jux_base.workspace = true
+jux_cache.workspace = true
+jux_classfile.workspace = true
+jux_javacd.workspace = true
+jux_jdk.workspace = true
+jux_manifest.workspace = true
+jux_resolver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rkyv.workspace = true
+blake3.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

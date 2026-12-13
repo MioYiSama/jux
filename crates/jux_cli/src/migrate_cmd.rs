@@ -1,4 +1,4 @@
-//! Checkstyle configuration migration command.
+//! Migration of Checkstyle configuration and Maven Reactors.
 
 use std::fs;
 use std::io::{self, Write};
@@ -13,6 +13,7 @@ use crate::file_io;
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Source {
     Checkstyle,
+    Maven,
 }
 
 #[derive(Debug, Args)]
@@ -21,9 +22,9 @@ pub(crate) struct MigrateArgs {
     #[arg(long)]
     from: Source,
 
-    /// Checkstyle configuration file.
-    #[arg(value_name = "PATH", default_value = "checkstyle.xml")]
-    path: PathBuf,
+    /// Configuration file (defaults to checkstyle.xml or pom.xml).
+    #[arg(value_name = "PATH")]
+    path: Option<PathBuf>,
 
     /// `EditorConfig` file (defaults to `.editorconfig` next to the XML file).
     #[arg(long, value_name = "PATH")]
@@ -39,13 +40,23 @@ pub(crate) struct MigrateArgs {
 }
 
 pub(crate) fn run(args: &MigrateArgs) -> Result<ExitCode> {
-    let Source::Checkstyle = args.from;
-    let xml = read(&args.path)?;
+    match args.from {
+        Source::Checkstyle => migrate_checkstyle(args),
+        Source::Maven => migrate_maven(args),
+    }
+}
+
+fn migrate_checkstyle(args: &MigrateArgs) -> Result<ExitCode> {
+    let input = args
+        .path
+        .as_deref()
+        .unwrap_or_else(|| Path::new("checkstyle.xml"));
+    let xml = read(input)?;
     let editorconfig = match &args.editorconfig {
         Some(path) => Some(read(path)?),
-        None => read_optional(&args.path.with_file_name(".editorconfig"))?,
+        None => read_optional(&input.with_file_name(".editorconfig"))?,
     };
-    let default_output = args.path.with_file_name("jux.toml");
+    let default_output = input.with_file_name("jux.toml");
     let path = args.output.as_deref().unwrap_or(&default_output);
     let _guard = if args.dry_run {
         None
@@ -72,6 +83,60 @@ pub(crate) fn run(args: &MigrateArgs) -> Result<ExitCode> {
     }
     for module in report.unmapped_modules {
         writeln!(stderr, "not migrated: {module}")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn migrate_maven(args: &MigrateArgs) -> Result<ExitCode> {
+    anyhow::ensure!(
+        args.editorconfig.is_none() && args.output.is_none(),
+        "--editorconfig and --output are only supported for Checkstyle migration"
+    );
+    let pom = args.path.as_deref().unwrap_or_else(|| Path::new("pom.xml"));
+    let mut plan = jux_migrate::migrate_maven_workspace(pom)?;
+    let mut stdout = io::stdout().lock();
+    if args.dry_run {
+        for file in &plan.files {
+            if plan.files.len() > 1 {
+                writeln!(stdout, "# {}", file.path.display())?;
+            }
+            writeln!(stdout, "{}", file.content.trim_end())?;
+        }
+    } else {
+        plan.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let _guards = plan
+            .files
+            .iter()
+            .map(|file| jux_cache::FileLockGuard::acquire_project_config(&file.path))
+            .collect::<io::Result<Vec<_>>>()?;
+        for file in &plan.files {
+            anyhow::ensure!(
+                read_optional(&file.path)? == file.original,
+                "{} changed during migration; retry",
+                file.path.display()
+            );
+            if let Ok(metadata) = fs::symlink_metadata(&file.path) {
+                anyhow::ensure!(
+                    metadata.is_file() && !metadata.permissions().readonly(),
+                    "cannot overwrite {}",
+                    file.path.display()
+                );
+            }
+        }
+        for file in plan.files {
+            if file.original.as_deref() != Some(&file.content) {
+                if file.original.is_some() {
+                    file_io::replace_file_safely(&file.path, file.content.as_bytes())?;
+                } else {
+                    file_io::create_file_safely(&file.path, file.content.as_bytes())?;
+                }
+            }
+            writeln!(stdout, "{}", file.path.display())?;
+        }
+    }
+    let mut stderr = io::stderr().lock();
+    for plugin in plan.unmapped_plugins {
+        writeln!(stderr, "not migrated: {plugin}")?;
     }
     Ok(ExitCode::SUCCESS)
 }
