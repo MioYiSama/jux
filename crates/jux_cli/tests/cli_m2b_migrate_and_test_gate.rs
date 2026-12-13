@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -59,19 +60,31 @@ fn fixture(root: &Path, junit: &str, source: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn maven_counts(root: &Path) -> io::Result<(usize, usize)> {
+fn maven_counts(root: &Path, exit: i32) -> io::Result<(usize, usize)> {
+    // Independent Maven processes can race while populating the same cold local repository.
+    static MAVEN: Mutex<()> = Mutex::new(());
+    let mut command = Command::new(if cfg!(windows) { "mvn.cmd" } else { "mvn" });
+    command.current_dir(root).args(["-B", "-ntp", "test"]);
+    let result = {
+        let _guard = MAVEN.lock().expect("lock Maven repository");
+        output(&mut command, exit)
+    };
     let path = root.join("app/target/surefire-reports/TEST-gate.InvocationTest.xml");
-    let text = fs::read_to_string(path)?;
+    let text = fs::read_to_string(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot read {}: {error}\n{}\n{}",
+                path.display(),
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            ),
+        )
+    })?;
     Ok((
         text.matches("<testcase ").count(),
         text.matches("<failure ").count(),
     ))
-}
-
-fn maven(root: &Path) -> Command {
-    let mut command = Command::new(if cfg!(windows) { "mvn.cmd" } else { "mvn" });
-    command.current_dir(root).args(["-B", "-ntp", "test"]);
-    command
 }
 
 fn jux(root: &Path) -> Command {
@@ -350,8 +363,7 @@ public class InvocationTest {
 }
 "#,
     )?;
-    output(&mut maven(root), 1);
-    let (tests, failures) = maven_counts(root)?;
+    let (tests, failures) = maven_counts(root, 1)?;
     assert_eq!((tests, failures), (23, 1));
     output(
         jux(root).args(["migrate", "--from", "maven", "--dry-run"]),
@@ -394,8 +406,7 @@ public class InvocationTest {
     let pom_path = root.join("app/pom.xml");
     let pom = fs::read_to_string(&pom_path)?;
     fs::write(&pom_path, pom.replace("</dependencies>", "<dependency><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId><version>3.17.0</version><scope>runtime</scope></dependency><dependency><groupId>commons-codec</groupId><artifactId>commons-codec</artifactId><version>1.17.1</version><scope>provided</scope></dependency></dependencies>"))?;
-    output(&mut maven(root), 0);
-    let (tests, failures) = maven_counts(root)?;
+    let (tests, failures) = maven_counts(root, 0)?;
     assert_eq!((tests, failures), (1, 0));
     output(jux(root).args(["migrate", "--from", "maven"]), 0);
     let first = report(root, &[], 0);
@@ -446,8 +457,7 @@ public class InvocationTest {
 }
 ",
     )?;
-    output(&mut maven(root), 1);
-    let (tests, failures) = maven_counts(root)?;
+    let (tests, failures) = maven_counts(root, 1)?;
     assert_eq!((tests, failures), (3, 2));
     output(jux(root).args(["migrate", "--from", "maven"]), 0);
     let junit = report(root, &[], 1);
