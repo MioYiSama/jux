@@ -38,6 +38,7 @@ pub struct CtSymArchive {
     map: ImmutableMmap,
     zip: ZipIndex,
     entries: HashMap<Box<str>, Vec<Entry>, RandomState>,
+    ancestor_packages: HashMap<Box<str>, u64, RandomState>,
     system_modules: Vec<(u64, usize)>,
     versions: u64,
 }
@@ -58,6 +59,7 @@ impl CtSymArchive {
     pub fn from_backing(map: ImmutableMmap) -> Result<Self, CtSymError> {
         let zip = ZipIndex::parse(map.as_bytes())?;
         let mut entries: HashMap<Box<str>, Vec<Entry>, RandomState> = HashMap::default();
+        let mut ancestor_packages: HashMap<Box<str>, u64, RandomState> = HashMap::default();
         let mut system_modules = Vec::new();
         let mut versions = 0;
         for (index, name) in zip.entries() {
@@ -85,6 +87,17 @@ impl CtSymArchive {
                 continue;
             };
             versions |= bits;
+            if let Some((package, _)) = class.rsplit_once('/') {
+                let mut ancestor = package;
+                while let Some((parent, _)) = ancestor.rsplit_once('/') {
+                    if let Some(mask) = ancestor_packages.get_mut(parent) {
+                        *mask |= bits;
+                    } else {
+                        ancestor_packages.insert(parent.into(), bits);
+                    }
+                    ancestor = parent;
+                }
+            }
             entries.entry(class.into()).or_default().push(Entry {
                 versions: bits,
                 module: module.into(),
@@ -95,6 +108,7 @@ impl CtSymArchive {
             map,
             zip,
             entries,
+            ancestor_packages,
             system_modules,
             versions,
         })
@@ -103,6 +117,13 @@ impl CtSymArchive {
     /// Whether the archive contains signatures for a release.
     pub fn supports_release(&self, release: u16) -> bool {
         release < 64 && self.versions & (1_u64 << release) != 0
+    }
+
+    /// Whether a historical release contains a class in a descendant package.
+    pub fn has_descendant_package(&self, release: u16, internal_package: &str) -> bool {
+        self.ancestor_packages
+            .get(internal_package)
+            .is_some_and(|mask| mask & 1_u64.checked_shl(u32::from(release)).unwrap_or(0) != 0)
     }
 
     /// Reads the legacy `system-modules` list used by JDK 17–23 for the host release.
@@ -123,6 +144,23 @@ impl CtSymArchive {
                 .map(Into::into)
                 .collect(),
         ))
+    }
+
+    /// Enumerates module owners and internal class names without decompressing entries.
+    pub fn classes_in_package(&self, release: u16, internal_package: &str) -> Vec<(&str, &str)> {
+        let bit = 1_u64.checked_shl(u32::from(release)).unwrap_or(0);
+        let mut result = Vec::new();
+        for (name, entries) in &self.entries {
+            let (package, _) = name.rsplit_once('/').unwrap_or(("", name));
+            if package == internal_package {
+                for entry in entries.iter().filter(|entry| entry.versions & bit != 0) {
+                    result.push((entry.module.as_ref(), name.as_ref()));
+                }
+            }
+        }
+        result.sort_unstable();
+        result.dedup();
+        result
     }
 
     /// Returns all module owners of a historical class and their signatures.
@@ -170,7 +208,9 @@ impl CtSymArchive {
 
 fn release_bit(ch: u8) -> u64 {
     let release = match ch {
-        b'8'..=b'9' => ch - b'0',
+        // JDK 17 stores some Java 7+ signatures under shared masks such as
+        // 879A. The mask must decode in full even when targeting release 10.
+        b'7'..=b'9' => ch - b'0',
         b'A'..=b'Z' => ch - b'A' + 10,
         _ => return 0,
     };

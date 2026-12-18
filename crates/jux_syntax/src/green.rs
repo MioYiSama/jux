@@ -277,6 +277,7 @@ struct GreenNodeData {
     leading_trivia_len: u32,
     trailing_trivia_len: u32,
     has_non_trivia_text: bool,
+    has_lazy_block: bool,
     children: Box<[GreenChild]>,
 }
 
@@ -321,6 +322,10 @@ impl GreenNode {
             leading_trivia_len,
             trailing_trivia_len,
             has_non_trivia_text,
+            has_lazy_block: kind == SyntaxKind::LazyBlock
+                || children
+                    .iter()
+                    .any(|child| matches!(child, GreenChild::Node(node) if node.has_lazy_block())),
             children: children.into_boxed_slice(),
         }))
     }
@@ -355,6 +360,10 @@ impl GreenNode {
     #[inline]
     pub fn has_non_trivia_text(&self) -> bool {
         self.0.has_non_trivia_text
+    }
+
+    pub(crate) fn has_lazy_block(&self) -> bool {
+        self.0.has_lazy_block
     }
 
     /// Returns the slice of direct children.

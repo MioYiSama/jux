@@ -81,6 +81,59 @@ impl Parse {
         crate::ast::AstNode::cast(self.syntax())
     }
 
+    /// Expands deferred blocks, preserving unaffected green nodes and rebasing block diagnostics.
+    ///
+    /// # Panics
+    /// Panics if the callback returns diagnostics outside the UTF-8 coordinate space.
+    #[must_use]
+    pub fn expand_blocks(&self, mut expand: impl FnMut(&SyntaxNode) -> Parse) -> Parse {
+        fn expand_node(
+            node: &SyntaxNode,
+            expand: &mut impl FnMut(&SyntaxNode) -> Parse,
+            errors: &mut Vec<SyntaxError>,
+        ) -> GreenNode {
+            // Flat infix chains may have arbitrarily deep green spines. Never
+            // descend through unaffected expressions just to copy their children.
+            if !node.green().has_lazy_block() {
+                return node.green().clone();
+            }
+            if node.kind() == SyntaxKind::LazyBlock {
+                let parsed = expand(node);
+                let base = node.full_range().start();
+                for error in rebase_errors(parsed.errors, base)
+                    .expect("block diagnostics must fit within the source coordinate space")
+                {
+                    if !errors.contains(&error) {
+                        errors.push(error);
+                    }
+                }
+                return parsed.green;
+            }
+            let mut changed = false;
+            let children = node
+                .children_with_tokens()
+                .map(|element| match element {
+                    crate::red::SyntaxElement::Node(child) => {
+                        let green = expand_node(&child, expand, errors);
+                        changed |= !green.ptr_eq(child.green());
+                        crate::green::GreenChild::Node(green)
+                    }
+                    crate::red::SyntaxElement::Token(token) => {
+                        crate::green::GreenChild::Token(token.green().clone())
+                    }
+                })
+                .collect();
+            if changed {
+                GreenNode::new(node.kind(), children)
+            } else {
+                node.green().clone()
+            }
+        }
+        let mut errors = self.errors.clone();
+        let green = expand_node(&self.syntax(), &mut expand, &mut errors);
+        Parse { green, errors }
+    }
+
     /// Incrementally reparses a single method, constructor, or initializer block in `O(depth)` time.
     ///
     /// Returns `Some(Parse)` with file-relative [`SyntaxError`] coordinates when:
@@ -254,6 +307,25 @@ pub(super) struct NonTriviaToken {
     pub(super) has_unicode_escape: bool,
 }
 
+fn text_block_escape_error(text: &str, base: u32) -> Option<Utf8Range> {
+    let mut chars = text.char_indices();
+    while let Some((_, ch)) = chars.next() {
+        if ch != '\\' {
+            continue;
+        }
+        let (index, escaped) = chars.next()?;
+        if !matches!(
+            escaped,
+            'b' | 't' | 'n' | 'f' | 'r' | 's' | '"' | '\'' | '\\' | '0'..='7' | '\r' | '\n'
+        ) {
+            let start = base.saturating_add(u32::try_from(index).ok()?);
+            let end = start.saturating_add(u32::try_from(escaped.len_utf8()).ok()?);
+            return Some(Utf8Range::new(Utf8Offset::new(start), Utf8Offset::new(end)));
+        }
+    }
+    None
+}
+
 /// Tokenizes `src` via [`tokenize_for_parser`] (so `>>`, `>>>`, `>=`, `>>=`, and `>>>=`
 /// are decomposed into atomic `>` / `=` tokens with exact original-source byte spans even
 /// under JLS §3.3 Unicode escapes), builds aligned `raw_tokens` and `non_trivia` streams,
@@ -287,6 +359,11 @@ fn prepare_tokens(src: &str) -> (Vec<Token>, Vec<NonTriviaToken>, Vec<SyntaxErro
             && !tok.is_unterminated()
             && !tok.has_malformed_unicode_escape()
         {
+            let range = if tok.kind == TokenKind::TextBlockLiteral && !tok.has_unicode_escape() {
+                text_block_escape_error(&src[start as usize..end as usize], start).unwrap_or(range)
+            } else {
+                range
+            };
             errors.push(SyntaxError::new("malformed literal", range));
         }
         if tok.kind == TokenKind::Error {
@@ -353,6 +430,13 @@ pub(super) struct CompletedMarker {
 }
 
 impl CompletedMarker {
+    fn kind(self, p: &Parser<'_>) -> SyntaxKind {
+        match p.events[self.pos] {
+            Event::StartNode { kind, .. } => kind,
+            _ => unreachable!("completed marker starts a node"),
+        }
+    }
+
     /// Opens a new parent node that retroactively starts before `self`.
     pub(super) fn precede(self, p: &mut Parser<'_>) -> Marker {
         let new_pos = p.events.len();
@@ -584,7 +668,18 @@ impl<'src> Parser<'src> {
         if self.eat(kind) {
             return true;
         }
-        self.error(format!("expected {kind:?}"));
+        if kind == SyntaxKind::RBrace
+            && self.is_eof()
+            && self
+                .pos
+                .checked_sub(1)
+                .and_then(|i| self.tokens.get(i))
+                .is_some_and(|t| t.kind == SyntaxKind::LBrace)
+        {
+            self.error_after_previous("expected RBrace");
+        } else {
+            self.error(format!("expected {kind:?}"));
+        }
         false
     }
 
@@ -603,6 +698,19 @@ impl<'src> Parser<'src> {
     pub(super) fn error(&mut self, message: impl Into<String>) {
         self.events.push(Event::Error {
             message: message.into(),
+        });
+    }
+
+    /// Records a missing-token error immediately after the preceding token.
+    pub(super) fn error_after_previous(&mut self, message: impl Into<String>) {
+        let offset = self
+            .pos
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .map_or(0, |token| token.start.saturating_add(token.len));
+        self.events.push(Event::ErrorAt {
+            message: message.into(),
+            offset,
         });
     }
 

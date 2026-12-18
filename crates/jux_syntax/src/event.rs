@@ -43,6 +43,13 @@ pub enum Event {
         /// Human-readable error message.
         message: String,
     },
+    /// Records an error at an explicit byte offset in the parsed source.
+    ErrorAt {
+        /// Human-readable error message.
+        message: String,
+        /// Byte offset in the source text.
+        offset: u32,
+    },
     /// Placeholder event ignored during replay (used when resolving `forward_parent`
     /// chains or abandoning speculative markers).
     Tombstone,
@@ -64,6 +71,11 @@ pub trait TreeSink {
 
     /// Records a syntax error at the sink's current position.
     fn error(&mut self, message: String);
+
+    /// Records an error at a byte offset, if supported by the sink.
+    fn error_at(&mut self, message: String, _offset: u32) {
+        self.error(message);
+    }
 }
 
 /// Replays a parser [`Event`] buffer into `sink`, resolving `forward_parent` chains.
@@ -108,6 +120,7 @@ pub fn process_events(mut events: Vec<Event>, sink: &mut dyn TreeSink) {
             Event::LazyBlockContent { n_raw_tokens } => sink.lazy_block_content(n_raw_tokens),
             Event::FinishNode => sink.finish_node(),
             Event::Error { message } => sink.error(message),
+            Event::ErrorAt { message, offset } => sink.error_at(message, offset),
             Event::Tombstone => {}
         }
     }

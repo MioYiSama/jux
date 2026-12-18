@@ -1,0 +1,98 @@
+//! Declaration parity, validated storage and corruption recovery.
+
+use jux_base::{Digest, SpecChannel};
+use jux_stub::{StubStore, extract};
+use jux_syntax::{ParseMode, parse};
+
+#[test]
+fn declarations_and_anchors_match_across_parse_modes() {
+    let source = "package p; import java.util.List; record R(String s) { int a = 2; void m() { int x = 1; } class N {} }";
+    let full = extract(&parse(source, ParseMode::Full).syntax(), source);
+    let lazy = extract(&parse(source, ParseMode::Chameleon).syntax(), source);
+    assert_eq!(full.0, lazy.0);
+    assert_eq!(full.1, lazy.1);
+    assert_eq!(lazy.0.types[0].components[0].name, "s");
+    assert_eq!(lazy.0.types[1].parent, Some(0));
+    assert_eq!(lazy.1.body_anchors.len(), lazy.2.len());
+    for (anchor, green) in lazy.1.body_anchors.iter().zip(&lazy.2) {
+        let start = anchor.base.as_usize();
+        assert_eq!(
+            &source[start..start + green.full_len() as usize],
+            green.to_full_string()
+        );
+    }
+}
+
+#[test]
+fn corrupt_cache_is_discarded_and_can_be_rebuilt() {
+    let dir = tempfile::tempdir().expect("create cache directory");
+    let store = StubStore::new(dir.path().to_path_buf());
+    let source = "class A {}";
+    let shape = extract(&parse(source, ParseMode::Chameleon).syntax(), source).0;
+    let digest = Digest::hash(source.as_bytes());
+    let channel = SpecChannel::default();
+    store.save(digest, &channel, &shape).expect("save shape");
+    assert_eq!(store.load(digest, &channel), Some(shape.clone()));
+    let entry = dir
+        .path()
+        .join(Digest::hash(channel.cache_namespace().as_bytes()).to_hex())
+        .join(digest.to_hex());
+    std::fs::write(&entry, b"corrupt").expect("corrupt cache");
+    assert_eq!(store.load(digest, &channel), None);
+    store.save(digest, &channel, &shape).expect("rebuild shape");
+    assert_eq!(store.load(digest, &channel), Some(shape));
+}
+
+#[test]
+fn module_pack_round_trips_and_recovers_corruption() {
+    let dir = tempfile::tempdir().expect("create cache directory");
+    let store = StubStore::new(dir.path().to_path_buf());
+    let channel = SpecChannel::default();
+    let first = "class A {}";
+    let second = "record B(int x) {}";
+    let entries: Vec<_> = [first, second]
+        .into_iter()
+        .map(|source| {
+            (
+                Digest::hash(source.as_bytes()),
+                extract(&parse(source, ParseMode::Chameleon).syntax(), source).0,
+            )
+        })
+        .collect();
+    let borrowed: Vec<_> = entries
+        .iter()
+        .map(|(digest, shape)| (*digest, shape))
+        .collect();
+    assert_eq!(
+        store
+            .save_pack_if_large(&channel, &borrowed)
+            .expect("small pack check"),
+        None
+    );
+    let key = store
+        .save_pack(&channel, &borrowed)
+        .expect("save module pack");
+    let pack = store.load_pack(key, &channel).expect("load module pack");
+    for (digest, shape) in &entries {
+        assert_eq!(pack.get(*digest).as_ref(), Some(shape));
+    }
+    drop(pack);
+    let path = dir
+        .path()
+        .join(Digest::hash(channel.cache_namespace().as_bytes()).to_hex())
+        .join(key.to_hex())
+        .with_extension("pack");
+    std::fs::write(&path, b"damaged").expect("damage pack");
+    assert!(store.load_pack(key, &channel).is_none());
+    assert!(!path.exists());
+}
+
+#[test]
+fn declaration_shape_ignores_signature_trivia() {
+    let a = "class A { java.util.List<String> f(java.util.List<String> x) { return x; } }";
+    let b = "class A { java . /* comment */ util . List < String > f(java.util.List < String > x) { return x; } }";
+    assert_eq!(
+        extract(&parse(a, ParseMode::Chameleon).syntax(), a).0,
+        extract(&parse(b, ParseMode::Chameleon).syntax(), b).0
+    );
+}

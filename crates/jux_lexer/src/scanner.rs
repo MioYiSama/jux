@@ -1051,6 +1051,7 @@ fn valid_literal(kind: TokenKind, text: &str) -> bool {
     match kind {
         TokenKind::IntLiteral | TokenKind::FloatLiteral => valid_number(kind, text.as_bytes()),
         TokenKind::StringLiteral | TokenKind::CharLiteral => valid_quoted(kind, text),
+        TokenKind::TextBlockLiteral => valid_text_block(text),
         _ => true,
     }
 }
@@ -1130,8 +1131,22 @@ fn valid_number(kind: TokenKind, bytes: &[u8]) -> bool {
     true
 }
 
+fn valid_text_block(text: &str) -> bool {
+    let content = &text[3..text.len() - 3];
+    let content = content.trim_start_matches([' ', '\t', '\x0c']);
+    if !matches!(content.as_bytes().first(), Some(b'\r' | b'\n')) {
+        return false;
+    }
+    valid_escapes(content, true).is_some()
+}
+
 fn valid_quoted(kind: TokenKind, text: &str) -> bool {
-    let mut chars = text[1..text.len() - 1].chars().peekable();
+    valid_escapes(&text[1..text.len() - 1], false)
+        .is_some_and(|units| kind != TokenKind::CharLiteral || units == 1)
+}
+
+fn valid_escapes(text: &str, text_block: bool) -> Option<usize> {
+    let mut chars = text.chars().peekable();
     let mut units = 0;
     while let Some(ch) = chars.next() {
         if ch != '\\' {
@@ -1150,11 +1165,18 @@ fn valid_quoted(kind: TokenKind, text: &str) -> bool {
                     }
                 }
             }
-            _ => return false,
+            Some('\n') if text_block => continue,
+            Some('\r') if text_block => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                continue;
+            }
+            _ => return None,
         }
         units += 1;
     }
-    kind != TokenKind::CharLiteral || units == 1
+    Some(units)
 }
 
 #[inline]

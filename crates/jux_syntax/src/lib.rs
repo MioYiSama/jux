@@ -22,6 +22,7 @@ mod event;
 mod green;
 mod kind;
 mod parser;
+mod ptr;
 mod red;
 mod sink;
 
@@ -32,6 +33,7 @@ pub use parser::{
     Parse, ParseMode, inflate_lazy_block, inflate_lazy_block_with_cache, parse,
     parse_block_text_with_cache, parse_into_sink, parse_with_cache,
 };
+pub use ptr::{AstPtr, SyntaxNodePtr};
 pub use red::{
     DescendantsWithTokens, SyntaxElement, SyntaxElementChildren, SyntaxNode, SyntaxToken,
     SyntaxTrivia,

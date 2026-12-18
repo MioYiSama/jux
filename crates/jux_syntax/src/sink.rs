@@ -173,15 +173,11 @@ impl<'src, 'cache> RedGreenSink<'src, 'cache> {
         }
     }
 
-    /// Returns the source range of the next non-trivia token (or empty EOF range).
+    /// Reports the next token, or the point where the input ended.
     fn current_error_range(&self) -> Utf8Range {
         let start = Utf8Offset::new(u32::try_from(self.byte_pos).unwrap_or(u32::MAX));
-        if let Some(&tok) = self.raw_tokens.get(self.raw_pos) {
-            let end = Utf8Offset::new(start.as_u32().saturating_add(tok.len));
-            Utf8Range::new(start, end)
-        } else {
-            Utf8Range::empty(start)
-        }
+        let len = self.raw_tokens.get(self.raw_pos).map_or(0, |t| t.len);
+        Utf8Range::new(start, Utf8Offset::new(start.as_u32().saturating_add(len)))
     }
 }
 
@@ -251,5 +247,12 @@ impl TreeSink for RedGreenSink<'_, '_> {
     fn error(&mut self, message: String) {
         let range = self.current_error_range();
         self.errors.push(SyntaxError::new(message, range));
+    }
+
+    fn error_at(&mut self, message: String, offset: u32) {
+        self.errors.push(SyntaxError::new(
+            message,
+            Utf8Range::empty(Utf8Offset::new(offset)),
+        ));
     }
 }

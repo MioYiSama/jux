@@ -53,6 +53,85 @@ fn assert_clean_parse(name: &str, src: &str) -> jux_syntax::Parse {
     full
 }
 
+#[test]
+fn yield_disambiguates_lambda_parameters_from_call_arguments() {
+    let parsed = assert_clean_parse(
+        "yield lambdas and calls",
+        "class C { void f() { yield(); yield((Map<String, String>) null, 2); } \
+         Object g(int i) { return switch (i) { \
+         case 0 -> { yield () -> i; } \
+         case 1 -> { yield (a, b) -> a; } \
+         default -> { yield (int a, int b) -> b; } }; } }",
+    );
+    let nodes = parsed.syntax();
+    assert_eq!(
+        nodes
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::YieldStmt)
+            .count(),
+        3
+    );
+    assert_eq!(
+        nodes
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::LambdaExpr)
+            .count(),
+        3
+    );
+    assert_eq!(
+        nodes
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::CallExpr)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn string_template_processors_parse_as_template_expressions() {
+    let parsed = assert_clean_parse(
+        "string template processors",
+        "class C { void f() { list.get(0).\"\"; Object s = STR.\"hello\"; \
+         Object t = STR.\"\"\"\nhello\n\"\"\"; } }",
+    );
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::TemplateExpr)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn annotated_method_reference_types_parse() {
+    assert_clean_parse(
+        "annotated method references",
+        "class C { Object f() { return @A Outer.Inner<@B String>::<@C Integer>new; } \
+         Object g() { return @A @B Ext::<@C Integer>method; } }",
+    );
+}
+
+#[test]
+fn statement_expressions_and_assignment_targets() {
+    assert_clean_parse(
+        "valid statement expressions",
+        "class C { void f() { int x = 0; (x) = 1; ++x; x++; call(); new C(); \
+         for (x = 0; x < 3; x++, call()) {} } }",
+    );
+    for src in [
+        "class C { void f() { int x = 0; (x = 1); } }",
+        "class C { void f() { int x = 0; for (; ; (x++)) {} } }",
+        "class C { void f() { int a, b, c, d; a = true ? b = c : c = d; } }",
+        "class C { void[] f(void[][] x) { return null; } }",
+    ] {
+        let parsed = parse(src, ParseMode::Full);
+        assert!(!parsed.ok(), "expected an error for {src}");
+        assert_eq!(parsed.syntax().to_full_string(), src);
+    }
+}
+
 const JAVA_8_SHOWCASE_SRC: &str = r#"
 @Deprecated
 package com.example.java8;

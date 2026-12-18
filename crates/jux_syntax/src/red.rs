@@ -136,7 +136,7 @@ impl SyntaxNode {
     }
 
     /// Iterates over all direct composite child nodes (skipping tokens).
-    pub fn children(&self) -> impl Iterator<Item = Self> {
+    pub fn children(&self) -> impl Iterator<Item = Self> + use<> {
         self.children_with_tokens()
             .filter_map(SyntaxElement::into_node)
     }

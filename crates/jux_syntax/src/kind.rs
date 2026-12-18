@@ -568,6 +568,8 @@ pub enum SyntaxKind {
     ClassLiteralExpr,
     /// Method or constructor reference (`Type::method`, `Type::new`, `expr::method`).
     MethodRefExpr,
+    /// Preview string template expression (`processor."text"`).
+    TemplateExpr,
     /// Lambda expression (`x -> x + 1`, `(a, b) -> { ... }`).
     LambdaExpr,
     /// `(params)` on a lambda expression.

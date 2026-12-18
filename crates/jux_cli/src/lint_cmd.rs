@@ -21,7 +21,7 @@ use jux_lint::{FixPolicy, LintConfig, LintEngine, LintPreset, LintSession};
 use crate::file_io;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Format {
+pub(crate) enum Format {
     Tty,
     Json,
     Sarif,
@@ -40,14 +40,14 @@ impl From<Format> for OutputFormat {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Color {
+pub(crate) enum Color {
     Auto,
     Always,
     Never,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Preset {
+pub(crate) enum Preset {
     Minimal,
     Recommended,
     Strict,
@@ -71,52 +71,53 @@ impl From<Preset> for LintPreset {
 pub(crate) struct LintArgs {
     /// Files or directories to check (defaults to the current directory).
     #[arg(value_name = "PATH")]
-    paths: Vec<PathBuf>,
+    pub(crate) paths: Vec<PathBuf>,
     /// Apply safe fixes, then report remaining diagnostics.
     #[arg(long)]
-    fix: bool,
+    pub(crate) fix: bool,
     /// Also apply fixes that may change program behavior.
     #[arg(long, requires = "fix")]
-    unsafe_fixes: bool,
+    pub(crate) unsafe_fixes: bool,
     /// Diagnostic output format.
     #[arg(long, value_enum, default_value = "tty")]
-    format: Format,
+    pub(crate) format: Format,
     /// Override the active lint preset.
     #[arg(long, value_enum)]
-    preset: Option<Preset>,
+    pub(crate) preset: Option<Preset>,
     /// Enable a comma-separated set of rules or categories.
     #[arg(long, value_delimiter = ',')]
-    select: Vec<String>,
+    pub(crate) select: Vec<String>,
     /// Disable a comma-separated set of rules or categories.
     #[arg(long, value_delimiter = ',')]
-    ignore: Vec<String>,
+    pub(crate) ignore: Vec<String>,
     /// Exit with status 1 if any warnings remain.
     #[arg(long)]
-    deny_warnings: bool,
+    pub(crate) deny_warnings: bool,
     /// Load lint configuration from this file instead of looking for jux.toml.
     #[arg(long, value_name = "PATH")]
-    config: Option<PathBuf>,
+    pub(crate) config: Option<PathBuf>,
     /// Check stdin as this file; with --fix, write corrected source to stdout.
     #[arg(long, value_name = "PATH", conflicts_with = "paths")]
-    stdin_filename: Option<PathBuf>,
+    pub(crate) stdin_filename: Option<PathBuf>,
     /// Color mode for TTY diagnostics.
     #[arg(long, value_enum, default_value = "auto")]
-    color: Color,
+    pub(crate) color: Color,
     /// Number of workers (0 = automatic).
     #[arg(long, default_value_t = 0)]
-    threads: usize,
+    pub(crate) threads: usize,
     /// List the available rules and exit.
     #[arg(long)]
-    list_rules: bool,
+    pub(crate) list_rules: bool,
 }
 
 const LOCAL_FILE: FileId = FileId::new(0);
 
 #[derive(Debug)]
-struct CheckedFile {
-    path: PathBuf,
-    source: String,
-    diagnostics: Vec<Diagnostic>,
+pub(crate) struct CheckedFile {
+    pub(crate) original_id: Option<FileId>,
+    pub(crate) path: PathBuf,
+    pub(crate) source: String,
+    pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
 #[derive(Debug, Default)]
@@ -131,7 +132,7 @@ fn is_java(path: &Path) -> bool {
 }
 
 impl LintArgs {
-    fn engine(&self, mut config: LintConfig) -> Result<LintEngine> {
+    pub(crate) fn configuration(&self, mut config: LintConfig) -> Result<LintConfig> {
         if let Some(preset) = self.preset {
             config.preset = preset.into();
         }
@@ -150,10 +151,14 @@ impl LintArgs {
             });
         }
         config.validate()?;
-        Ok(LintEngine::new(&config))
+        Ok(config)
     }
 
-    fn fix_policy(&self) -> Option<FixPolicy> {
+    fn engine(&self, config: LintConfig) -> Result<LintEngine> {
+        Ok(LintEngine::new(&self.configuration(config)?))
+    }
+
+    pub(crate) fn fix_policy(&self) -> Option<FixPolicy> {
         self.fix.then_some(if self.unsafe_fixes {
             FixPolicy::IncludeUnsafe
         } else {
@@ -198,6 +203,7 @@ impl<'a> Worker<'a> {
             source
         };
         Ok((!diagnostics.is_empty()).then(|| CheckedFile {
+            original_id: None,
             path: path.to_path_buf(),
             source,
             diagnostics,
@@ -263,7 +269,7 @@ fn resolve_engine(
     Ok(engine)
 }
 
-fn parse_ancestor_config(text: &str) -> Result<Option<LintConfig>> {
+pub(crate) fn parse_ancestor_config(text: &str) -> Result<Option<LintConfig>> {
     let mut doc: toml::Table = toml::from_str(text)?;
     let lint = doc
         .remove("lint")
@@ -302,6 +308,7 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
             .context("failed to read Java source from stdin")?;
         let (fixed, diagnostics) = worker.analyze(path, &source)?;
         let file = CheckedFile {
+            original_id: None,
             path: path.clone(),
             source: fixed.unwrap_or(source),
             diagnostics,
@@ -375,7 +382,7 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
     Ok(code)
 }
 
-fn targets(paths: &[PathBuf], fix: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+pub(crate) fn targets(paths: &[PathBuf], fix: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     for path in paths {
@@ -446,7 +453,7 @@ impl SourceLookup for Sources {
     }
 }
 
-fn report(
+pub(crate) fn report(
     args: &LintArgs,
     mut checked: Vec<CheckedFile>,
     checked_count: usize,
@@ -455,23 +462,33 @@ fn report(
     checked.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut diagnostics = Vec::new();
     let mut sources = Sources::default();
-    for file in checked
-        .into_iter()
-        .filter(|file| !file.diagnostics.is_empty())
-    {
+    let mut ids = HashMap::new();
+    for (index, file) in checked.iter().enumerate() {
+        if let Some(original) = file.original_id {
+            ids.insert(original, FileId::new(u32::try_from(index)?));
+        }
+    }
+    for file in checked {
         let id = FileId::new(u32::try_from(sources.0.len())?);
         let index = LineIndex::try_new(&file.source)?;
         sources
             .0
             .push((file.path.to_string_lossy().into_owned(), file.source, index));
+        let remap = |original| {
+            if file.original_id.is_none() {
+                id
+            } else {
+                ids.get(&original).copied().unwrap_or(FileId::new(u32::MAX))
+            }
+        };
         for mut diagnostic in file.diagnostics {
-            diagnostic.primary_span.file_id = id;
+            diagnostic.primary_span.file_id = remap(diagnostic.primary_span.file_id);
             for related in &mut diagnostic.related {
-                related.span.file_id = id;
+                related.span.file_id = remap(related.span.file_id);
             }
             for fix in &mut diagnostic.fixes {
                 for edit in &mut fix.edits {
-                    edit.file_id = id;
+                    edit.file_id = remap(edit.file_id);
                 }
             }
             diagnostics.push(diagnostic);

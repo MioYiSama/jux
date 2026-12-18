@@ -30,6 +30,7 @@ impl LintSession {
 pub struct LintEngine {
     active: FxHashMap<&'static str, ActiveRule>,
     dispatch: Box<[bool]>,
+    pub(crate) config: LintConfig,
 }
 impl LintEngine {
     /// Compiles an engine from the supplied configuration.
@@ -72,7 +73,11 @@ impl LintEngine {
                 .iter()
                 .any(|code| active.contains_key(code));
         }
-        Self { active, dispatch }
+        Self {
+            active,
+            dispatch,
+            config: config.clone(),
+        }
     }
     /// Parses and checks one source file.
     pub fn lint(
@@ -86,6 +91,25 @@ impl LintEngine {
         }
         let parsed = parse_with_cache(source, ParseMode::Full, &mut session.cache);
         self.lint_parsed(file_id, source, &parsed)
+    }
+
+    /// Runs syntax rules on the semantic report's existing parse, refining rules requiring proof.
+    pub fn lint_with_semantic(
+        &self,
+        report: &jux_sema::FileSemanticReport,
+        source: &str,
+        file_id: FileId,
+    ) -> Vec<Diagnostic> {
+        let mut diagnostics = self.lint_parsed(file_id, source, &report.parse);
+        diagnostics.retain(|diagnostic| {
+            !matches!(
+                diagnostic.code.as_str(),
+                "suspicious/equals-without-hashcode"
+                    | "style/java-lang-import"
+                    | "style/same-package-import"
+            )
+        });
+        diagnostics
     }
 
     pub(crate) fn lint_parsed(

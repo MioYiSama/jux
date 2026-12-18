@@ -250,6 +250,9 @@ fn idx_is_send_sync_copy_regardless_of_marker_type() {
 #[test]
 fn release_target_spec_channel_and_platform_api_mode_enforce_contracts() {
     // ReleaseTarget parsing & major versions
+    assert_eq!("7".parse::<ReleaseTarget>(), Ok(ReleaseTarget::JAVA_7));
+    assert_eq!("1.7".parse::<ReleaseTarget>(), Ok(ReleaseTarget::JAVA_7));
+    assert_eq!(ReleaseTarget::JAVA_7.classfile_major_version(), 51);
     assert_eq!("8".parse::<ReleaseTarget>(), Ok(ReleaseTarget::JAVA_8));
     assert_eq!("1.8".parse::<ReleaseTarget>(), Ok(ReleaseTarget::JAVA_8));
     assert_eq!("17".parse::<ReleaseTarget>(), Ok(ReleaseTarget::JAVA_17));
@@ -267,8 +270,8 @@ fn release_target_spec_channel_and_platform_api_mode_enforce_contracts() {
     assert!(!jdk29.is_stable());
 
     assert_eq!(
-        ReleaseTarget::try_new(7),
-        Err(InvalidReleaseTargetError::TooOld { feature: 7 })
+        ReleaseTarget::try_new(6),
+        Err(InvalidReleaseTargetError::TooOld { feature: 6 })
     );
     assert!(matches!(
         "1.17".parse::<ReleaseTarget>(),

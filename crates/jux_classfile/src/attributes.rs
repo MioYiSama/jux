@@ -268,7 +268,24 @@ fn value<'a>(
     let tag = r.u8()?;
     Ok(match tag {
         b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b's' => {
-            ElementValue::Constant(tag, cp.annotation_constant(r.u16()?)?)
+            let constant = cp.annotation_constant(r.u16()?)?;
+            let valid = matches!(
+                (tag, &constant),
+                (b'B' | b'C' | b'I' | b'S' | b'Z', ConstantValue::Integer(_))
+                    | (b'D', ConstantValue::DoubleBits(_))
+                    | (b'F', ConstantValue::FloatBits(_))
+                    | (b'J', ConstantValue::Long(_))
+                    | (
+                        b's',
+                        ConstantValue::String(_) | ConstantValue::StringUtf16(_)
+                    )
+            );
+            if !valid {
+                return Err(ClassfileError::Malformed(
+                    "invalid annotation constant type",
+                ));
+            }
+            ElementValue::Constant(tag, constant)
         }
         b'e' => ElementValue::Enum(cp.utf8(r.u16()?)?, cp.utf8(r.u16()?)?),
         b'c' => ElementValue::Class(cp.utf8(r.u16()?)?),

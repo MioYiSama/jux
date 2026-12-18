@@ -3,7 +3,7 @@
 
 use crate::kind::SyntaxKind;
 use crate::parser::decl::BodyContext;
-use crate::parser::{ParseMode, Parser};
+use crate::parser::{CompletedMarker, ParseMode, Parser};
 
 impl Parser<'_> {
     /// Parses a method, constructor, or initializer body: a Chameleon
@@ -137,6 +137,10 @@ impl Parser<'_> {
         if !self.at_contextual_kw("yield") {
             return false;
         }
+        // Empty or comma-separated argument lists cannot be parenthesized yield values.
+        if self.nth(1) == SyntaxKind::LParen && self.yield_invocation_only() {
+            return false;
+        }
         // `yield` followed by assignment, postfix, member access, colon, or `;` is NOT a yield stmt.
         let next = self.nth(1);
         if matches!(
@@ -174,6 +178,37 @@ impl Parser<'_> {
             return false;
         }
         true
+    }
+
+    fn yield_invocation_only(&self) -> bool {
+        let mut index = self.pos() + 2;
+        let empty = self.kind_at(index) == SyntaxKind::RParen;
+        let mut comma = false;
+        let mut depth = 0usize;
+        loop {
+            match self.kind_at(index) {
+                SyntaxKind::Eof => return false,
+                SyntaxKind::Comma if depth == 0 => comma = true,
+                SyntaxKind::RParen if depth == 0 => {
+                    return self.kind_at(index + 1) != SyntaxKind::Arrow && (empty || comma);
+                }
+                SyntaxKind::Lt if depth == 0 => {
+                    if let Some(end) = self.scan_type_arg_list(index, 0) {
+                        index = end;
+                        continue;
+                    }
+                }
+                SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace => depth += 1,
+                SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
     }
 
     fn at_local_var_decl(&self) -> bool {
@@ -219,10 +254,14 @@ impl Parser<'_> {
 
         // Skip optional C-style array brackets after declarator name (`int a[] = ...`).
         let mut after_name = after_ty + 1;
-        while self.kind_at(after_name) == SyntaxKind::LBracket
-            && self.kind_at(after_name + 1) == SyntaxKind::RBracket
-        {
-            after_name += 2;
+        loop {
+            let dim = self.skip_annotations_from(after_name);
+            if self.kind_at(dim) != SyntaxKind::LBracket
+                || self.kind_at(dim + 1) != SyntaxKind::RBracket
+            {
+                break;
+            }
+            after_name = dim + 2;
         }
 
         match term {
@@ -335,9 +374,9 @@ impl Parser<'_> {
                     self.parse_var_declarator();
                 }
             } else {
-                self.parse_expr();
+                self.parse_statement_expr();
                 while self.eat(SyntaxKind::Comma) {
-                    self.parse_expr();
+                    self.parse_statement_expr();
                 }
             }
             init_m.complete(self, SyntaxKind::ForInit);
@@ -351,9 +390,9 @@ impl Parser<'_> {
 
         if !self.at(SyntaxKind::RParen) {
             let upd_m = self.start();
-            self.parse_expr();
+            self.parse_statement_expr();
             while self.eat(SyntaxKind::Comma) {
-                self.parse_expr();
+                self.parse_statement_expr();
             }
             upd_m.complete(self, SyntaxKind::ForUpdate);
         }
@@ -480,6 +519,19 @@ impl Parser<'_> {
         false
     }
 
+    // JEP 406/420 allowed case (Type binding && guard). Do not mistake
+    // parenthesized constants for patterns on newer source levels.
+    pub(super) fn at_parenthesized_pattern(&self) -> bool {
+        if !self.at(SyntaxKind::LParen) {
+            return false;
+        }
+        let mut i = self.pos() + 1;
+        while self.kind_at(i) == SyntaxKind::LParen {
+            i += 1;
+        }
+        self.scan_type(i, 0)
+            .is_some_and(|j| self.kind_at(j) == SyntaxKind::Ident)
+    }
     fn parse_switch_label(&mut self) {
         let m = self.start();
         if self.eat(SyntaxKind::DefaultKw) {
@@ -493,8 +545,27 @@ impl Parser<'_> {
             if self.at(SyntaxKind::DefaultKw) {
                 // Java 21+: `case null, default -> ...`
                 self.bump();
-            } else if self.at_pattern_start() {
+            } else if self.at_pattern_start() || self.at_parenthesized_pattern() {
+                let mut parens = 0;
+                while self.eat(SyntaxKind::LParen) {
+                    parens += 1;
+                }
                 self.parse_pattern();
+                loop {
+                    if self.at(SyntaxKind::AmpAmp) {
+                        let guard = self.start();
+                        self.bump();
+                        if self.parse_case_expr().is_none() {
+                            self.error("expected guard expression after &&");
+                        }
+                        guard.complete(self, SyntaxKind::Guard);
+                    }
+                    if parens == 0 {
+                        break;
+                    }
+                    self.expect(SyntaxKind::RParen);
+                    parens -= 1;
+                }
             } else if self.parse_case_expr().is_none() {
                 self.error("expected case label expression or pattern");
             }
@@ -551,6 +622,10 @@ impl Parser<'_> {
         self.expect(SyntaxKind::LParen);
         while !self.is_eof() && !self.at(SyntaxKind::RParen) {
             let start = self.pos();
+            if self.at(SyntaxKind::Semi) {
+                self.error_and_bump("expected resource in try-with-resources");
+                continue;
+            }
             let rm = self.start();
             if self.at_var_decl_at(self.pos(), VarDeclTerminator::Resource) {
                 self.parse_modifiers();
@@ -671,9 +746,27 @@ impl Parser<'_> {
         m.complete(self, SyntaxKind::LabeledStmt);
     }
 
+    fn parse_statement_expr(&mut self) -> Option<CompletedMarker> {
+        let first = self.current();
+        let expr = self.parse_expr()?;
+        let valid = matches!(
+            expr.kind(self),
+            SyntaxKind::AssignExpr
+                | SyntaxKind::PostfixExpr
+                | SyntaxKind::CallExpr
+                | SyntaxKind::TemplateExpr
+                | SyntaxKind::NewExpr
+        ) || (expr.kind(self) == SyntaxKind::PrefixExpr
+            && matches!(first, SyntaxKind::PlusPlus | SyntaxKind::MinusMinus));
+        if !valid {
+            self.error("expected statement expression");
+        }
+        Some(expr)
+    }
+
     fn parse_expr_stmt(&mut self) {
         let m = self.start();
-        if self.parse_expr().is_none() {
+        if self.parse_statement_expr().is_none() {
             self.error("expected statement");
             if !self.at_stmt_recovery() {
                 self.bump();
@@ -682,7 +775,7 @@ impl Parser<'_> {
             return;
         }
         if !self.eat(SyntaxKind::Semi) {
-            self.error("expected `;` after expression");
+            self.error_after_previous("expected `;` after expression");
         }
         m.complete(self, SyntaxKind::ExprStmt);
     }

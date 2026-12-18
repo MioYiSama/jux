@@ -32,6 +32,17 @@ pub struct PlatformClass<'a> {
     pub backend: PlatformBackend,
 }
 
+/// A visible class directory entry in a platform package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformPackageEntry {
+    /// Owning module.
+    pub module: String,
+    /// JVM internal class name, without the extension.
+    pub internal_name: String,
+    /// Source archive.
+    pub backend: PlatformBackend,
+}
+
 /// Why a platform class is not visible in the requested view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvisibilityReason {
@@ -246,6 +257,172 @@ impl<'a> PlatformCatalog<'a> {
         }
     }
 
+    /// Lists visible package classes without decompressing their classfiles.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid mode or malformed directory or module descriptor.
+    pub fn list_package_classes(
+        &self,
+        mode: PlatformApiMode,
+        dotted_package: &str,
+        extra_add_modules: &[&str],
+    ) -> Result<Vec<PlatformPackageEntry>, PlatformError> {
+        let package = dotted_package.replace('.', "/");
+        let mut result = Vec::new();
+        match mode {
+            PlatformApiMode::HistoricalRelease(release)
+                if release.feature() < self.host_release =>
+            {
+                let number = release.feature();
+                let archive = self.signatures()?;
+                if !archive.supports_release(number) {
+                    return Err(PlatformError::UnsupportedRelease(number));
+                }
+                let mut visibility = std::collections::HashMap::new();
+                for (module, name) in archive.classes_in_package(number, &package) {
+                    let visible = if number < 9 {
+                        true
+                    } else if let Some(&visible) = visibility.get(module) {
+                        visible
+                    } else {
+                        let visible = match archive.module_info(number, module)? {
+                            Some(info) => module_visibility(
+                                &info,
+                                module,
+                                &package,
+                                extra_add_modules,
+                                HostPolicy::RuntimeModules,
+                            )?
+                            .is_none(),
+                            None => false,
+                        };
+                        visibility.insert(module, visible);
+                        visible
+                    };
+                    if visible {
+                        result.push(PlatformPackageEntry {
+                            module: module.to_owned(),
+                            internal_name: name.to_owned(),
+                            backend: PlatformBackend::CtSym,
+                        });
+                    }
+                }
+            }
+            PlatformApiMode::CurrentRelease(release) if release.feature() == self.host_release => {
+                let policy = if self.host_release >= 24 {
+                    HostPolicy::ReleaseSignatures
+                } else {
+                    HostPolicy::LegacyRelease
+                };
+                self.host_package(&package, extra_add_modules, policy, &mut result)?;
+            }
+            PlatformApiMode::SourceTargetOnly { source, target }
+                if source <= target && target.feature() <= self.host_release =>
+            {
+                let policy = if source.feature() >= 9 {
+                    HostPolicy::RuntimeModules
+                } else {
+                    HostPolicy::Unrestricted
+                };
+                self.host_package(&package, extra_add_modules, policy, &mut result)?;
+            }
+            _ => return Err(PlatformError::InvalidMode),
+        }
+        result.sort_unstable_by(|a, b| {
+            (&a.module, &a.internal_name).cmp(&(&b.module, &b.internal_name))
+        });
+        Ok(result)
+    }
+
+    fn host_package(
+        &self,
+        package: &str,
+        extra: &[&str],
+        policy: HostPolicy,
+        result: &mut Vec<PlatformPackageEntry>,
+    ) -> Result<(), PlatformError> {
+        let legacy_modules = if matches!(policy, HostPolicy::LegacyRelease) {
+            match self.signatures() {
+                Ok(archive) => archive.system_modules(self.host_release)?,
+                Err(PlatformError::CtSym(CtSymError::Io(error)))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let mut visibility = std::collections::HashMap::new();
+        for (module, internal_name) in self.image.classes_in_package(package)? {
+            let visible = if let Some(&visible) = visibility.get(&module) {
+                visible
+            } else {
+                let present = !legacy_modules
+                    .as_ref()
+                    .is_some_and(|names| names.iter().all(|name| name.as_ref() != module));
+                let visible = if !present {
+                    false
+                } else if matches!(policy, HostPolicy::Unrestricted) {
+                    true
+                } else {
+                    let info = self
+                        .image
+                        .read_class(&module, "module-info")?
+                        .ok_or(ClassfileError::Malformed("missing module descriptor"))?;
+                    module_visibility(&info, &module, package, extra, policy)?.is_none()
+                };
+                visibility.insert(module.clone(), visible);
+                visible
+            };
+            if visible {
+                result.push(PlatformPackageEntry {
+                    module,
+                    internal_name,
+                    backend: PlatformBackend::Jimage,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a module descriptor for the selected platform view.
+    ///
+    /// # Errors
+    /// Returns an error if the view or descriptor is invalid.
+    pub fn read_module_descriptor(
+        &self,
+        mode: PlatformApiMode,
+        module_name: &str,
+    ) -> Result<Option<crate::attributes::Module<'static>>, PlatformError> {
+        let bytes = match mode {
+            PlatformApiMode::HistoricalRelease(release)
+                if release.feature() < self.host_release =>
+            {
+                let archive = self.signatures()?;
+                if !archive.supports_release(release.feature()) {
+                    return Err(PlatformError::UnsupportedRelease(release.feature()));
+                }
+                archive.module_info(release.feature(), module_name)?
+            }
+            PlatformApiMode::CurrentRelease(release) if release.feature() == self.host_release => {
+                self.image.read_class(module_name, "module-info")?
+            }
+            PlatformApiMode::SourceTargetOnly { source, target }
+                if source <= target && target.feature() <= self.host_release =>
+            {
+                self.image.read_class(module_name, "module-info")?
+            }
+            _ => return Err(PlatformError::InvalidMode),
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let class = decode_class(&bytes, &SpecChannel::Stable)?;
+        Ok(class.attributes.module.map(owned_module))
+    }
+
     fn host_lookup(
         &self,
         internal_name: &str,
@@ -287,6 +464,57 @@ impl<'a> PlatformCatalog<'a> {
             }
         }
         Ok(PlatformLookup::Found(class))
+    }
+}
+
+fn owned_module(module: crate::attributes::Module<'_>) -> crate::attributes::Module<'static> {
+    use crate::attributes::{Module, ModuleExport, ModuleProvide, ModuleRequire};
+    fn exports(items: Vec<ModuleExport<'_>>) -> Vec<ModuleExport<'static>> {
+        items
+            .into_iter()
+            .map(|item| ModuleExport {
+                package: Cow::Owned(item.package.into_owned()),
+                flags: item.flags,
+                targets: item
+                    .targets
+                    .into_iter()
+                    .map(|s| Cow::Owned(s.into_owned()))
+                    .collect(),
+            })
+            .collect()
+    }
+    Module {
+        name: Cow::Owned(module.name.into_owned()),
+        flags: module.flags,
+        version: module.version.map(|s| Cow::Owned(s.into_owned())),
+        requires: module
+            .requires
+            .into_iter()
+            .map(|item| ModuleRequire {
+                name: Cow::Owned(item.name.into_owned()),
+                flags: item.flags,
+                version: item.version.map(|s| Cow::Owned(s.into_owned())),
+            })
+            .collect(),
+        exports: exports(module.exports),
+        opens: exports(module.opens),
+        uses: module
+            .uses
+            .into_iter()
+            .map(|s| Cow::Owned(s.into_owned()))
+            .collect(),
+        provides: module
+            .provides
+            .into_iter()
+            .map(|item| ModuleProvide {
+                service: Cow::Owned(item.service.into_owned()),
+                implementations: item
+                    .implementations
+                    .into_iter()
+                    .map(|s| Cow::Owned(s.into_owned()))
+                    .collect(),
+            })
+            .collect(),
     }
 }
 

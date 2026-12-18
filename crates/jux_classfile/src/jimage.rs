@@ -1,10 +1,12 @@
 //! Read-only access to JDK jimage resources.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use flate2::read::ZlibDecoder;
 use thiserror::Error;
@@ -112,6 +114,7 @@ pub struct JimageArchive {
     locations: usize,
     strings: usize,
     resources: usize,
+    ancestor_packages: OnceLock<HashSet<Box<str>>>,
 }
 
 #[derive(Default)]
@@ -237,6 +240,7 @@ impl JimageArchive {
             locations,
             strings,
             resources,
+            ancestor_packages: OnceLock::new(),
         })
     }
 
@@ -346,6 +350,42 @@ impl JimageArchive {
         self.read_resource(&format!("/{module}/{internal_name}.class"))
     }
 
+    /// Whether the image contains a class in a descendant of an internal package.
+    ///
+    /// # Errors
+    /// Returns an error if the image directory is malformed.
+    pub fn has_descendant_package(&self, package: &str) -> Result<bool, JimageError> {
+        if let Some(packages) = self.ancestor_packages.get() {
+            return Ok(packages.contains(package));
+        }
+        let mut packages = HashSet::new();
+        for slot in 0..self.table_len {
+            let offset = u32_at(
+                self.backing.directory(),
+                self.offsets + slot * 4,
+                self.endian,
+            )? as usize;
+            if offset == 0 {
+                continue;
+            }
+            let location = self.location(offset)?;
+            if self.string(location.extension)? != b"class" {
+                continue;
+            }
+            let mut parent = std::str::from_utf8(self.string(location.parent)?)
+                .map_err(|_| JimageError::Invalid("invalid package name"))?;
+            while let Some((ancestor, _)) = parent.rsplit_once('/') {
+                if !packages.contains(ancestor) {
+                    packages.insert(Box::<str>::from(ancestor));
+                }
+                parent = ancestor;
+            }
+        }
+        let found = packages.contains(package);
+        let _ = self.ancestor_packages.set(packages);
+        Ok(found)
+    }
+
     /// Lists modules owning a dotted package name.
     ///
     /// # Errors
@@ -369,6 +409,117 @@ impl JimageArchive {
             }
         }
         Ok(modules)
+    }
+
+    /// Lists class names in an internal package without reading class resources.
+    ///
+    /// # Errors
+    /// Returns an error if the image directory is malformed.
+    pub fn package_classes(
+        &self,
+        module: &str,
+        internal_package: &str,
+    ) -> Result<Vec<String>, JimageError> {
+        let mut result = Vec::new();
+        for slot in 0..self.table_len {
+            let offset = u32_at(
+                self.backing.directory(),
+                self.offsets + slot * 4,
+                self.endian,
+            )? as usize;
+            if offset == 0 {
+                continue;
+            }
+            let location = self.location(offset)?;
+            if self.string(location.module)? == module.as_bytes()
+                && self.string(location.parent)? == internal_package.as_bytes()
+                && self.string(location.extension)? == b"class"
+            {
+                let base = std::str::from_utf8(self.string(location.base)?)
+                    .map_err(|_| JimageError::Invalid("invalid class name"))?;
+                result.push(if internal_package.is_empty() {
+                    base.to_owned()
+                } else {
+                    format!("{internal_package}/{base}")
+                });
+            }
+        }
+        result.sort_unstable();
+        result.dedup();
+        Ok(result)
+    }
+
+    /// Lists module and internal class names for a package without reading resources.
+    ///
+    /// # Errors
+    /// Returns an error if the image directory is malformed.
+    pub fn classes_in_package(
+        &self,
+        internal_package: &str,
+    ) -> Result<Vec<(String, String)>, JimageError> {
+        let mut result = Vec::new();
+        for slot in 0..self.table_len {
+            let offset = u32_at(
+                self.backing.directory(),
+                self.offsets + slot * 4,
+                self.endian,
+            )? as usize;
+            if offset == 0 {
+                continue;
+            }
+            let location = self.location(offset)?;
+            if self.string(location.parent)? != internal_package.as_bytes()
+                || self.string(location.extension)? != b"class"
+            {
+                continue;
+            }
+            let module = std::str::from_utf8(self.string(location.module)?)
+                .map_err(|_| JimageError::Invalid("invalid module name"))?;
+            let base = std::str::from_utf8(self.string(location.base)?)
+                .map_err(|_| JimageError::Invalid("invalid class name"))?;
+            if module.is_empty() {
+                continue;
+            }
+            let name = if internal_package.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{internal_package}/{base}")
+            };
+            result.push((module.to_owned(), name));
+        }
+        result.sort_unstable();
+        result.dedup();
+        Ok(result)
+    }
+
+    /// Lists modules from the image directory without reading resources.
+    ///
+    /// # Errors
+    /// Returns an error if the image directory is malformed.
+    pub fn all_module_names(&self) -> Result<Vec<String>, JimageError> {
+        let mut names = Vec::new();
+        for slot in 0..self.table_len {
+            let offset = u32_at(
+                self.backing.directory(),
+                self.offsets + slot * 4,
+                self.endian,
+            )? as usize;
+            if offset == 0 {
+                continue;
+            }
+            let location = self.location(offset)?;
+            let module = self.string(location.module)?;
+            if !module.is_empty() && module != b"packages" && module != b"modules" {
+                names.push(
+                    std::str::from_utf8(module)
+                        .map_err(|_| JimageError::Invalid("invalid module name"))?
+                        .to_owned(),
+                );
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
     }
 
     fn string(&self, offset: usize) -> Result<&[u8], JimageError> {
@@ -668,6 +819,15 @@ mod tests {
         let path = temp.path().join("modules");
         std::fs::write(&path, image).expect("write image fixture");
         let archive = JimageArchive::open(&path).expect("open image fixture");
+        assert_eq!(archive.all_module_names().expect("module directory"), ["m"]);
+        assert_eq!(
+            archive.package_classes("m", "").expect("package directory"),
+            ["X"]
+        );
+        assert_eq!(
+            archive.classes_in_package("").expect("all package entries"),
+            [("m".to_owned(), "X".to_owned())]
+        );
         let result = archive
             .read_class("m", "X")
             .expect("decompress image")

@@ -19,8 +19,13 @@ cargo build --locked --release -p jux_cli --bin jux
 ```sh
 jux fmt --check A.java
 jux lint --format json A.java
+jux check --fmt A.java
 jux metadata --format-version 0
 ```
+
+`jux check` 在语法检查和单文件 lint 之外，还会根据项目的源码和类路径检查类型、空值与资源使用。省略路径时检查项目源码根；`--fmt` 同时检查格式，`--fix` 写入安全修复，`--fmt --fix` 在修复后排版。`--unsafe-fixes` 允许可能改变行为的修改。检查错误、格式不符或 `--deny-warnings` 下的警告返回 1，配置和工具错误返回 2。
+
+默认不运行构建工具。外部依赖不完整时，部分符号无法验证；可用 `--classpath` 指定搜索路径，或在信任项目构建脚本时运行 `jux check --sync`。`--release` 选择目标版本的标准库，`--source` 和 `--target` 则保留本机 JDK 的 API 视图。
 
 `fmt --check` 只检查格式，不修改文件；需要调整时返回非零状态。`lint` 默认只报告诊断，`--fix` 会写入修复。`metadata` 输出实验性的 `jux-project.json` v0 编译视图，当前只接受格式版本 0，不是已冻结的稳定接口。对 Maven 或 Gradle 项目，显式指定 `--sync` 会执行相应构建工具以导出编译视图；对原生项目，`--sync` 解析 `jux.toml` 并填充依赖缓存。不指定时，原生项目仅读取本地锁文件和缓存。
 

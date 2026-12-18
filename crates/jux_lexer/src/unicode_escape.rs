@@ -57,11 +57,13 @@ impl DecodedSource {
 
         let mut i = 0usize;
         let mut consecutive_backslashes = 0usize;
+        let mut last_backslash_from_escape = false;
 
         while i < len {
             if bytes[i] == b'\\' {
-                let is_even_prefix = consecutive_backslashes.is_multiple_of(2);
-                if is_even_prefix && bytes.get(i + 1) == Some(&b'u') {
+                let eligible =
+                    last_backslash_from_escape || consecutive_backslashes.is_multiple_of(2);
+                if eligible && bytes.get(i + 1) == Some(&b'u') {
                     // JLS §3.3: eligible Unicode escape sequence: `\` + one or more `u` + 4 hex digits.
                     if let Some((unit, end_pos)) = parse_unicode_escape_unit(bytes, i) {
                         // Check for UTF-16 surrogate pair (`\uD800..\uDBFF` followed by `\uDC00..\uDFFF`).
@@ -76,6 +78,7 @@ impl DecodedSource {
                                 push_mapped_char(&mut text, &mut orig_offset, ch, i);
                                 i = pair_end;
                                 consecutive_backslashes = 0;
+                                last_backslash_from_escape = false;
                                 continue;
                             }
                         }
@@ -83,9 +86,13 @@ impl DecodedSource {
                         if let Some(ch) = char::from_u32(u32::from(unit)) {
                             push_mapped_char(&mut text, &mut orig_offset, ch, i);
                             i = end_pos;
-                            // Per JLS §3.3, a translated `\u005c` (`\`) does NOT participate
-                            // as a backslash introducing another Unicode escape!
-                            consecutive_backslashes = 0;
+                            if ch == '\\' {
+                                consecutive_backslashes += 1;
+                                last_backslash_from_escape = true;
+                            } else {
+                                consecutive_backslashes = 0;
+                                last_backslash_from_escape = false;
+                            }
                             continue;
                         }
 
@@ -96,6 +103,7 @@ impl DecodedSource {
                         push_mapped_char(&mut text, &mut orig_offset, '\u{FFFD}', i);
                         i = end_pos;
                         consecutive_backslashes = 0;
+                        last_backslash_from_escape = false;
                         continue;
                     }
 
@@ -104,17 +112,20 @@ impl DecodedSource {
                     malformed_decoded_positions.push(text.len());
                     push_mapped_byte(&mut text, &mut orig_offset, b'\\', i);
                     i += 1;
-                    consecutive_backslashes = 0;
+                    consecutive_backslashes += 1;
+                    last_backslash_from_escape = false;
                     continue;
                 }
 
                 push_mapped_byte(&mut text, &mut orig_offset, b'\\', i);
                 i += 1;
                 consecutive_backslashes += 1;
+                last_backslash_from_escape = false;
                 continue;
             }
 
             consecutive_backslashes = 0;
+            last_backslash_from_escape = false;
             // Fast copy for ASCII byte; full UTF-8 char otherwise.
             if bytes[i] < 0x80 {
                 push_mapped_byte(&mut text, &mut orig_offset, bytes[i], i);

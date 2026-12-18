@@ -46,7 +46,141 @@ fn candidate(
     let parsed = parse_with_cache(&result, ParseMode::Full, &mut session.cache);
     (parsed.errors().len() <= baseline).then_some((result, parsed))
 }
+fn error_counts(diagnostics: &[Diagnostic]) -> (usize, usize) {
+    let mut syntax = 0;
+    let mut semantic = 0;
+    for diagnostic in diagnostics
+        .iter()
+        .filter(|d| d.severity == jux_diagnostics::Severity::Error)
+    {
+        if diagnostic.code.as_str().starts_with("syntax/") {
+            syntax += 1;
+        } else {
+            semantic += 1;
+        }
+    }
+    (syntax, semantic)
+}
+
+fn semantic_diagnostics(
+    engine: &LintEngine,
+    host: &jux_sema::AnalysisHost,
+    file: FileId,
+) -> (String, Vec<Diagnostic>) {
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    let source = session.text(file).to_owned();
+    let report = session.check_file(file);
+    let mut diagnostics: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            !crate::rule::rules().iter().any(|meta| {
+                meta.tier == crate::rule::RuleTier::Semantic
+                    && meta.code == diagnostic.code.as_str()
+            })
+        })
+        .cloned()
+        .collect();
+    diagnostics.extend(engine.lint_with_semantic(&report, &source, file));
+    diagnostics.extend(crate::tier2::lint_semantic(
+        &report,
+        &source,
+        &engine.config,
+    ));
+    diagnostics
+        .sort_by(|a, b| (a.primary_span.range, &a.code).cmp(&(b.primary_span.range, &b.code)));
+    (source, diagnostics)
+}
+
 impl LintEngine {
+    /// Applies semantic and syntax fixes, retaining only revisions without additional errors.
+    ///
+    /// The host is updated to the final accepted revision, with at most ten rounds.
+    pub fn fix_with_sema(
+        &self,
+        host: &mut jux_sema::AnalysisHost,
+        file_id: FileId,
+        policy: FixPolicy,
+    ) -> FixResult {
+        let (mut source, mut diagnostics) = semantic_diagnostics(self, host, file_id);
+        for _ in 0..10 {
+            let baseline = error_counts(&diagnostics);
+            let mut candidates: Vec<_> = diagnostics
+                .iter()
+                .flat_map(|d| {
+                    d.fixes
+                        .iter()
+                        .filter(move |f| eligible(f, policy, file_id))
+                        .map(move |f| (d.code.as_str(), f))
+                })
+                .collect();
+            candidates
+                .sort_by_key(|(code, fix)| (fix.edits.iter().map(|e| e.edit.range).min(), *code));
+            let mut selected: Vec<Vec<TextEdit>> = Vec::new();
+            let mut all = Vec::new();
+            for (_, fix) in candidates {
+                let edits: Vec<_> = fix.edits.iter().map(|e| e.edit.clone()).collect();
+                if edits.iter().enumerate().any(|(i, edit)| {
+                    all.iter()
+                        .chain(edits[..i].iter())
+                        .any(|other| conflicts(edit, other))
+                }) {
+                    continue;
+                }
+                all.extend(edits.iter().cloned());
+                selected.push(edits);
+            }
+            if all.is_empty() {
+                break;
+            }
+            let mut accepted = Vec::new();
+            let mut best = None;
+            for edits in std::iter::once(all).chain(selected) {
+                let old_len = accepted.len();
+                if old_len != 0
+                    && edits
+                        .iter()
+                        .any(|edit| accepted.iter().any(|other| conflicts(edit, other)))
+                {
+                    continue;
+                }
+                accepted.extend(edits);
+                let Ok(next) = apply_text_edits(&source, &accepted) else {
+                    accepted.truncate(old_len);
+                    continue;
+                };
+                if next == source {
+                    accepted.truncate(old_len);
+                    continue;
+                }
+                host.update_file(file_id, std::sync::Arc::from(next.as_str()));
+                let result = semantic_diagnostics(self, host, file_id);
+                let counts = error_counts(&result.1);
+                if counts.0 <= baseline.0 && counts.1 <= baseline.1 {
+                    best = Some(result);
+                    if old_len == 0 && accepted.len() > 1 {
+                        break;
+                    }
+                } else {
+                    accepted.truncate(old_len);
+                }
+            }
+            if let Some((next, remaining)) = best {
+                host.update_file(file_id, std::sync::Arc::from(next.as_str()));
+                source = next;
+                diagnostics = remaining;
+            } else {
+                host.update_file(file_id, std::sync::Arc::from(source.as_str()));
+                break;
+            }
+        }
+        FixResult {
+            source,
+            diagnostics,
+        }
+    }
+
     /// Applies compatible fixes for at most ten rounds and reports remaining diagnostics.
     pub fn fix(
         &self,

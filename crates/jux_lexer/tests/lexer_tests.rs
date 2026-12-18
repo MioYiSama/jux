@@ -213,6 +213,17 @@ fn malformed_literals_are_flagged_losslessly() {
         ("'ab'", TokenKind::CharLiteral, true),
         ("'\\q'", TokenKind::CharLiteral, true),
         ("\"\\q\"", TokenKind::StringLiteral, true),
+        ("\"\"\"\n\\!\n\"\"\"", TokenKind::TextBlockLiteral, true),
+        (
+            "\"\"\"not a text block\"\"\"",
+            TokenKind::TextBlockLiteral,
+            true,
+        ),
+        (
+            "\"\"\"\n\\s\\141\\\ncontinued\n\"\"\"",
+            TokenKind::TextBlockLiteral,
+            false,
+        ),
         (".1e+", TokenKind::FloatLiteral, true),
         ("0_7", TokenKind::IntLiteral, false),
         ("1__2", TokenKind::IntLiteral, false),

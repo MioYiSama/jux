@@ -16,6 +16,19 @@ pub enum RuleCategory {
     Complexity,
     /// Opt-in restrictions.
     Restriction,
+    /// Null-safety findings.
+    Nullness,
+    /// Value-class identity findings.
+    Valhalla,
+}
+
+/// Analysis needed to evaluate a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuleTier {
+    /// Syntax-only rule.
+    Syntax,
+    /// Rule requiring semantic analysis.
+    Semantic,
 }
 
 /// Built-in rule selection.
@@ -49,6 +62,8 @@ pub enum RuleLevel {
 /// Public metadata for a lint rule.
 #[derive(Debug, Clone, Copy)]
 pub struct RuleMeta {
+    /// Analysis tier required by the rule.
+    pub tier: RuleTier,
     /// Stable rule identifier.
     pub code: &'static str,
     /// Rule category.
@@ -67,11 +82,109 @@ pub struct RuleMeta {
 
 macro_rules! rule {
     ($code:literal, $category:ident, $level:ident, $preset:expr, $summary:literal, [$($check:literal),*], [$($javac:literal),*]) => {
-        RuleMeta { code: $code, category: RuleCategory::$category, default_level: RuleLevel::$level, min_preset: $preset, summary: $summary, checkstyle_aliases: &[$($check),*], javac_lint_aliases: &[$($javac),*] }
+        RuleMeta { tier: RuleTier::Syntax, code: $code, category: RuleCategory::$category, default_level: RuleLevel::$level, min_preset: $preset, summary: $summary, checkstyle_aliases: &[$($check),*], javac_lint_aliases: &[$($javac),*] }
+    };
+}
+macro_rules! semantic_rule {
+    ($code:literal, $category:ident, $level:ident, $preset:expr, $summary:literal) => {
+        RuleMeta {
+            tier: RuleTier::Semantic,
+            code: $code,
+            category: RuleCategory::$category,
+            default_level: RuleLevel::$level,
+            min_preset: $preset,
+            summary: $summary,
+            checkstyle_aliases: &[],
+            javac_lint_aliases: &[],
+        }
     };
 }
 use LintPreset::{Minimal, Recommended, Strict};
 static RULES: &[RuleMeta] = &[
+    semantic_rule!(
+        "style/unused-import",
+        Style,
+        Warn,
+        Some(Recommended),
+        "Unused import"
+    ),
+    semantic_rule!(
+        "nullness/nullable-dereference",
+        Nullness,
+        Error,
+        Some(Recommended),
+        "Nullable dereference"
+    ),
+    semantic_rule!(
+        "nullness/nullable-assignment",
+        Nullness,
+        Error,
+        Some(Recommended),
+        "Nullable assignment"
+    ),
+    semantic_rule!(
+        "nullness/redundant-null-check",
+        Nullness,
+        Warn,
+        Some(Strict),
+        "Redundant null check"
+    ),
+    semantic_rule!(
+        "correctness/unclosed-resource",
+        Correctness,
+        Warn,
+        Some(Recommended),
+        "Unclosed resource"
+    ),
+    semantic_rule!(
+        "correctness/incompatible-collection-arg",
+        Correctness,
+        Warn,
+        Some(Recommended),
+        "Incompatible collection argument"
+    ),
+    semantic_rule!(
+        "correctness/optional-get-without-is-present",
+        Correctness,
+        Warn,
+        Some(Recommended),
+        "Optional access without presence check"
+    ),
+    semantic_rule!(
+        "correctness/ignored-return-value",
+        Correctness,
+        Warn,
+        Some(Recommended),
+        "Ignored return value"
+    ),
+    semantic_rule!(
+        "correctness/equals-hashcode-mismatch",
+        Correctness,
+        Warn,
+        Some(Recommended),
+        "Equals and hashCode mismatch"
+    ),
+    semantic_rule!(
+        "suspicious/reference-equality",
+        Suspicious,
+        Warn,
+        Some(Recommended),
+        "Reference equality on value types"
+    ),
+    semantic_rule!(
+        "valhalla/identity-lock-on-value-class",
+        Valhalla,
+        Error,
+        Some(Recommended),
+        "Identity lock on value class"
+    ),
+    semantic_rule!(
+        "valhalla/identity-sensitive-value-class",
+        Valhalla,
+        Error,
+        Some(Recommended),
+        "Identity-sensitive operation on value class"
+    ),
     rule!(
         "correctness/self-assignment",
         Correctness,

@@ -21,6 +21,7 @@ fn malformed_literals_report_original_ranges() {
         "'ab'",
         "'\\q'",
         "\"\\q\"",
+        "\"\"\"\n\\!\n\"\"\"",
         ".1e+",
         "1\\u0065+",
     ] {
@@ -36,7 +37,11 @@ fn malformed_literals_report_original_ranges() {
             );
             assert_eq!(
                 parsed.errors()[0].range.slice(&src),
-                Some(literal),
+                Some(if literal.starts_with("\"\"\"") {
+                    "!"
+                } else {
+                    literal
+                }),
                 "{literal:?} {mode:?}"
             );
             let Some(SourceFile::CompilationUnit(cu)) = parsed.tree() else {
@@ -80,6 +85,57 @@ fn malformed_literals_report_original_ranges() {
             assert_eq!(parsed.syntax().to_full_string(), src);
         }
     }
+}
+
+#[test]
+fn missing_delimiters_are_reported_after_previous_token() {
+    for (src, previous) in [
+        ("void main() {\n  call()\n}", "call()"),
+        ("enum E {\n A {}\n B, C;\n}", "A {}"),
+        ("class C {\n int field\n}", "field"),
+    ] {
+        let parsed = parse(src, ParseMode::Full);
+        assert_eq!(parsed.errors().len(), 1, "{src}: {:?}", parsed.errors());
+        let expected = src.find(previous).expect("previous token") + previous.len();
+        assert_eq!(parsed.errors()[0].range.start().as_u32() as usize, expected);
+        assert_eq!(parsed.syntax().to_full_string(), src);
+    }
+}
+
+#[test]
+fn invalid_qualified_creation_and_explicit_field_type_arguments() {
+    for src in [
+        "class C { Object x = obj.new Outer.Inner(); }",
+        "class C { Object x = obj.<String>field.toString(); }",
+    ] {
+        let parsed = parse(src, ParseMode::Full);
+        assert!(!parsed.ok(), "{src}");
+        assert_eq!(parsed.syntax().to_full_string(), src);
+    }
+    for src in [
+        "class C { Object x = obj.new Inner<String>(); }",
+        "class C { Object x = obj.<String>method(); }",
+    ] {
+        let parsed = parse(src, ParseMode::Full);
+        assert!(parsed.ok(), "{src}: {:?}", parsed.errors());
+    }
+}
+
+#[test]
+fn yield_invocations_without_a_possible_yield_operand_parse_as_calls() {
+    let src = "class C { void f() { yield(); yield(1, 2).toString(); \
+        int x = switch (n) { default -> { yield (1 + 2); } }; } }";
+    let parsed = parse(src, ParseMode::Full);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_eq!(parsed.syntax().to_full_string(), src);
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::YieldStmt)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -320,6 +376,28 @@ fn extract_class_and_members(
         })
         .collect();
     (parsed, cls, member_names)
+}
+
+#[test]
+fn empty_lists_allow_a_single_trailing_comma_but_not_a_missing_first_element() {
+    for src in [
+        "@A({,}) class C { int[] x = {,}; int[] y = new int[] {,}; }",
+        "enum E {,} enum F {,; int x;}",
+    ] {
+        for mode in [ParseMode::Full, ParseMode::Chameleon] {
+            let parsed = parse(src, mode);
+            assert!(parsed.ok(), "{src}: {:?}", parsed.errors());
+            assert_eq!(parsed.syntax().to_full_string(), src);
+        }
+    }
+    for src in [
+        "enum E {,A}",
+        "enum E {,,}",
+        "class C { int[] a={,1}; }",
+        "@A({,,}) class C {}",
+    ] {
+        assert!(!parse(src, ParseMode::Full).ok(), "{src}");
+    }
 }
 
 #[test]

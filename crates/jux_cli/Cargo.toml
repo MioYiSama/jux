@@ -32,6 +32,7 @@ jux_maven.workspace = true
 jux_migrate.workspace = true
 jux_project.workspace = true
 jux_resolver.workspace = true
+jux_sema.workspace = true
 same-file.workspace = true
 serde_json.workspace = true
 similar.workspace = true

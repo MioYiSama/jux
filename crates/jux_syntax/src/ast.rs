@@ -775,6 +775,119 @@ pub enum BlockOrLazy {
     Lazy(LazyBlock),
 }
 
+// Each variant preserves its concrete wrapper while sharing the AstNode interface.
+macro_rules! ast_family {
+    ($(#[$meta:meta])* $family:ident { $($variant:ident),+ $(,)? } $(existing { $($existing:ident),+ $(,)? })?) => {
+        $(ast_node!(#[doc = concat!("Typed view of ", stringify!($variant), ".")] $variant, $variant);)+
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum $family { $(#[doc = concat!("A ", stringify!($variant), " node.")] $variant($variant),)+ $($(#[doc = concat!("A ", stringify!($existing), " node.")] $existing($existing),)+)? }
+        impl AstNode for $family {
+            fn can_cast(kind: SyntaxKind) -> bool { matches!(kind, $(SyntaxKind::$variant)|+ $( $(| SyntaxKind::$existing)+ )?) }
+            fn cast(syntax: SyntaxNode) -> Option<Self> {
+                match syntax.kind() { $(SyntaxKind::$variant => Some(Self::$variant($variant { syntax })),)+ $($(SyntaxKind::$existing => Some(Self::$existing($existing { syntax })),)+)? _ => None }
+            }
+            fn syntax(&self) -> &SyntaxNode { match self { $(Self::$variant(node) => node.syntax(),)+ $($(Self::$existing(node) => node.syntax(),)+)? } }
+        }
+    };
+}
+
+ast_family!(
+    /// A Java type syntax node.
+    Type {
+        PrimitiveType,
+        ClassType,
+        ArrayType,
+        WildcardType,
+        IntersectionType,
+        UnionType,
+        VarType
+    }
+);
+ast_family!(
+    /// A Java expression.
+    Expr {
+        AssignExpr,
+        TernaryExpr,
+        BinaryExpr,
+        InstanceofExpr,
+        PrefixExpr,
+        PostfixExpr,
+        CastExpr,
+        ParenExpr,
+        LiteralExpr,
+        NameExpr,
+        ThisExpr,
+        SuperExpr,
+        FieldAccessExpr,
+        CallExpr,
+        ArrayAccessExpr,
+        NewExpr,
+        NewArrayExpr,
+        ArrayInit,
+        ClassLiteralExpr,
+        MethodRefExpr,
+        TemplateExpr,
+        LambdaExpr,
+        SwitchExpr
+    }
+);
+ast_family!(/// A Java statement.
+    Stmt { LocalVarDeclStmt, LocalTypeDeclStmt, IfStmt, ForStmt, EnhancedForStmt, WhileStmt, DoWhileStmt, SwitchStmt, TryStmt, SynchronizedStmt, ReturnStmt, ThrowStmt, BreakStmt, ContinueStmt, YieldStmt, AssertStmt, LabeledStmt, ExprStmt, EmptyStmt, ExplicitCtorInvocation } existing { Block, LazyBlock });
+ast_family!(
+    /// A Java pattern or guard.
+    Pat {
+        TypePattern,
+        RecordPattern,
+        UnnamedPattern,
+        Guard
+    }
+);
+
+macro_rules! extra_nodes {
+    ($($name:ident),+ $(,)?) => { $(ast_node!(#[doc = concat!("Typed view of ", stringify!($name), ".")] $name, $name);)+ };
+}
+extra_nodes!(
+    ClassTypeSegment,
+    TypeArgList,
+    TypeBound,
+    ArrayDim,
+    ExtendsClause,
+    ImplementsClause,
+    PermitsClause,
+    ThrowsClause,
+    EnumBody,
+    EnumConstant,
+    AnnotationBody,
+    AnnotationElemDecl,
+    AnnotationArgList,
+    AnnotationElemPair,
+    AnnotationArrayInit,
+    DefaultValue,
+    ReceiverParam,
+    RequiresDirective,
+    ExportsDirective,
+    OpensDirective,
+    UsesDirective,
+    ProvidesDirective,
+    ArgList,
+    ForInit,
+    ForUpdate,
+    SwitchBlock,
+    SwitchGroup,
+    SwitchRule,
+    SwitchLabel,
+    CaseLabelElem,
+    ResourceSpec,
+    Resource,
+    CatchClause,
+    CatchParam,
+    FinallyClause,
+    RecordPatternList,
+    LambdaParamList,
+    LambdaParam
+);
+
 impl AstNode for BlockOrLazy {
     fn can_cast(kind: SyntaxKind) -> bool {
         matches!(kind, SyntaxKind::Block | SyntaxKind::LazyBlock)

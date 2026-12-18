@@ -22,6 +22,7 @@ impl Parser<'_> {
 
     fn parse_type_inner(&mut self, opts: TypeOptions) -> Option<CompletedMarker> {
         self.with_depth(None, |p| {
+            let is_void = p.kind_at(p.skip_annotations_from(p.pos())) == SyntaxKind::VoidKw;
             let base = if p.current().is_primitive_type() || p.at(SyntaxKind::VoidKw) {
                 let m = p.start();
                 p.bump();
@@ -38,6 +39,9 @@ impl Parser<'_> {
 
             // Trailing array dimensions: `T[][]` or `T @Ann [] @Ann2 []`.
             if p.at_array_dim() {
+                if is_void {
+                    p.error("void cannot be an array element type");
+                }
                 let m = base.precede(p);
                 while p.at_array_dim() {
                     p.parse_array_dim();
@@ -98,7 +102,7 @@ impl Parser<'_> {
         Some(m.complete(self, SyntaxKind::ClassType))
     }
 
-    fn parse_class_type_segment(&mut self) {
+    pub(super) fn parse_class_type_segment(&mut self) {
         let m = self.start();
         while self.at(SyntaxKind::At) && self.nth(1) != SyntaxKind::InterfaceKw {
             self.parse_annotation();

@@ -1,0 +1,302 @@
+//! End-to-end checks of semantic command output and fix behavior.
+
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const JUX: &str = env!("CARGO_BIN_EXE_jux");
+
+#[test]
+fn check_output_is_deterministic_across_worker_counts() {
+    let temp = TempDir::new().expect("temporary directory");
+    fs::write(temp.path().join("B.java"), "class B { long n = 12l; }\n").expect("write source B");
+    fs::write(
+        temp.path().join("A.java"),
+        "class A { String text = \"中文🚀\"; long n = 7l; }\n",
+    )
+    .expect("write source A");
+    let run = |threads: &str| {
+        Command::new(JUX)
+            .current_dir(temp.path())
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--preset",
+                "minimal",
+                "--select",
+                "suspicious/lowercase-long-suffix",
+                "--threads",
+                threads,
+                ".",
+            ])
+            .output()
+            .expect("run check")
+    };
+    let one = run("1");
+    let many = run("4");
+    assert_eq!(
+        one.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&one.stderr)
+    );
+    assert_eq!(
+        one.stdout, many.stdout,
+        "output must not depend on scheduling"
+    );
+    let report: Value = serde_json::from_slice(&one.stdout).expect("JSON output");
+    assert_eq!(report["summary"]["checked_files"], 2);
+    assert_eq!(report["summary"]["total"], 2);
+}
+
+#[test]
+fn formatting_check_and_fix_report_correct_exit_status() {
+    let temp = TempDir::new().expect("temporary directory");
+    let file = temp.path().join("Example.java");
+    fs::write(&file, "class Example{int x;}\n").expect("write source");
+    let invoke = |extra: &[&str]| {
+        Command::new(JUX)
+            .current_dir(temp.path())
+            .args(["check", "--preset", "minimal", "--fmt"])
+            .args(extra)
+            .arg("Example.java")
+            .output()
+            .expect("run check")
+    };
+    let result = invoke(&["--format", "json"]);
+    assert_eq!(result.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&result.stdout).expect("format report");
+    assert_eq!(json["diagnostics"][0]["code"], "format/not-formatted");
+    assert_eq!(
+        json["diagnostics"][0]["primary_span"]["utf8_range"]["start"],
+        13
+    );
+    assert_eq!(invoke(&["--fix"]).status.code(), Some(0));
+    assert_eq!(invoke(&[]).status.code(), Some(0));
+}
+
+#[test]
+fn stdin_fix_writes_source_to_stdout_and_json_to_stderr() {
+    let temp = TempDir::new().expect("temporary directory");
+    let mut child = Command::new(JUX)
+        .current_dir(temp.path())
+        .args([
+            "check",
+            "--stdin-filename",
+            "Example.java",
+            "--fix",
+            "--preset",
+            "minimal",
+            "--select",
+            "suspicious/lowercase-long-suffix",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start check");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"class Example { long x = 7l; }\n")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for check");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("7L"));
+    let report: Value = serde_json::from_slice(&output.stderr).expect("diagnostics JSON");
+    assert_eq!(report["summary"]["checked_files"], 1);
+}
+
+#[test]
+fn project_module_selection_and_invalid_platform_options_are_reported() {
+    use jux_project::model::{
+        BuildSystemKind, JdkDescriptor, ModelCompleteness, ModuleModel, ProjectModel,
+        SCHEMA_VERSION_V0, SourceRoot, SourceRootKind,
+    };
+    let temp = TempDir::new().expect("temporary directory");
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    fs::create_dir_all(&a).expect("module a");
+    fs::create_dir_all(&b).expect("module b");
+    fs::write(a.join("A.java"), "class A { long n = 1l; }\n").expect("source A");
+    fs::write(b.join("B.java"), "class B { long n = 1l; }\n").expect("source B");
+    let module = |id: &str, root: &std::path::Path| ModuleModel {
+        id: id.into(),
+        name: id.into(),
+        root: root.into(),
+        jdk: "default".into(),
+        source_roots: vec![SourceRoot {
+            path: root.into(),
+            kind: SourceRootKind::Main,
+        }],
+        ..ModuleModel::default()
+    };
+    let model = ProjectModel {
+        schema_version: SCHEMA_VERSION_V0,
+        workspace_root: temp.path().into(),
+        build_system: BuildSystemKind::Jux,
+        completeness: ModelCompleteness::default(),
+        jdks: [("default".into(), JdkDescriptor::default())]
+            .into_iter()
+            .collect(),
+        modules: vec![module("a", &a), module("b", &b)],
+    };
+    let project = temp.path().join("model.json");
+    fs::write(&project, serde_json::to_vec(&model).expect("project JSON")).expect("write model");
+    let run = |args: &[&str]| {
+        Command::new(JUX)
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .expect("run check")
+    };
+    let output = run(&[
+        "check",
+        "--project",
+        "model.json",
+        "--module",
+        "a",
+        "--format",
+        "json",
+        "--preset",
+        "minimal",
+        "--select",
+        "suspicious/lowercase-long-suffix",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("diagnostics JSON");
+    assert_eq!(report["summary"]["checked_files"], 1);
+    assert_eq!(report["summary"]["total"], 1);
+    assert_eq!(
+        run(&["check", "--project", "model.json", "--module", "missing"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&["check", "--source", "21", "--target", "17"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&["check", "--experimental-channel", "invalid", "a/A.java"])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn malformed_script_metadata_is_a_tool_error() {
+    let temp = TempDir::new().expect("temporary directory");
+    fs::write(
+        temp.path().join("Script.java"),
+        "/// jux\n/// release = [\n///\nclass Script {}\n",
+    )
+    .expect("write script");
+    let output = Command::new(JUX)
+        .current_dir(temp.path())
+        .args(["check", "Script.java"])
+        .output()
+        .expect("run check");
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn output_formats_warning_policy_and_cli_classpath() {
+    let temp = TempDir::new().expect("temporary directory");
+    fs::write(temp.path().join("A.java"), "class A { long n = 1l; }\n").expect("source");
+    let run = |format: &str, extra: &[&str]| {
+        Command::new(JUX)
+            .current_dir(temp.path())
+            .args([
+                "check",
+                "--preset",
+                "minimal",
+                "--select",
+                "suspicious/lowercase-long-suffix",
+                "--format",
+                format,
+                "--classpath",
+                ".",
+            ])
+            .args(extra)
+            .arg("A.java")
+            .output()
+            .expect("run check")
+    };
+    for (format, marker) in [
+        ("tty", "suspicious/lowercase-long-suffix"),
+        ("json", "\"diagnostics\""),
+        ("sarif", "\"runs\""),
+        ("checkstyle", "<checkstyle"),
+    ] {
+        let output = run(format, &["--deny-warnings"]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "format {format}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(marker),
+            "format {format}"
+        );
+    }
+}
+
+#[test]
+fn semantic_import_fix_preserves_unicode_and_compiler_errors_fail_check() {
+    let temp = TempDir::new().expect("temporary directory");
+    let file = temp.path().join("A.java");
+    fs::write(&file, "// 中文🚀\nimport java.util.List;\nimport java.util.Set;\n/** 文档 {@link List} */\nclass A {}\n").expect("source");
+    let run = |args: &[&str]| {
+        Command::new(JUX)
+            .current_dir(temp.path())
+            .args([
+                "check",
+                "--preset",
+                "minimal",
+                "--select",
+                "style/unused-import",
+            ])
+            .args(args)
+            .arg("A.java")
+            .output()
+            .expect("run check")
+    };
+    let fixed = run(&["--fix"]);
+    assert_eq!(
+        fixed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&file).expect("fixed source"),
+        "// 中文🚀\nimport java.util.List;\n/** 文档 {@link List} */\nclass A {}\n"
+    );
+    fs::write(&file, "class A { void f( }\n").expect("invalid source");
+    let invalid = run(&["--format", "json"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&invalid.stdout).expect("diagnostics JSON");
+    assert!(report["summary"]["error"].as_u64().expect("error count") > 0);
+}

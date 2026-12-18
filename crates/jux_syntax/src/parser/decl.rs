@@ -355,6 +355,10 @@ impl Parser<'_> {
             if !self.eat(SyntaxKind::Comma) {
                 break;
             }
+            if self.at(SyntaxKind::RParen) {
+                self.error("expected annotation argument after comma");
+                break;
+            }
             if self.pos() == start {
                 break;
             }
@@ -381,6 +385,7 @@ impl Parser<'_> {
             |p| {
                 let m = p.start();
                 p.expect(SyntaxKind::LBrace);
+                p.eat_empty_list_comma();
                 while !p.is_eof() && !p.at(SyntaxKind::RBrace) {
                     let start = p.pos();
                     p.parse_annotation_elem_value();
@@ -619,15 +624,22 @@ impl Parser<'_> {
             let m = p.start();
             p.expect(SyntaxKind::LBrace);
 
-            // Enum constants precede optional `;`.
+            // Enum constants and their trailing comma are independently optional.
+            if p.at(SyntaxKind::Comma) && matches!(p.nth(1), SyntaxKind::Semi | SyntaxKind::RBrace)
+            {
+                p.bump();
+            }
             while !p.is_eof() && !p.at(SyntaxKind::RBrace) && !p.at(SyntaxKind::Semi) {
                 let start = p.pos();
                 p.parse_enum_constant();
-                if !p.eat(SyntaxKind::Comma) {
+                if p.eat(SyntaxKind::Comma) {
+                    continue;
+                }
+                if p.pos() == start || p.at(SyntaxKind::RBrace) || p.at(SyntaxKind::Semi) {
                     break;
                 }
-                if p.pos() == start {
-                    p.error_and_bump("expected enum constant");
+                p.error_after_previous("expected `,`, `;`, or `}` after enum constant");
+                if !p.at_ident() && !p.at(SyntaxKind::At) {
                     break;
                 }
             }
@@ -781,6 +793,7 @@ impl Parser<'_> {
         }
 
         // 6. Field or Method declaration: starts with `Type`.
+        let is_void = self.kind_at(self.skip_annotations_from(self.pos())) == SyntaxKind::VoidKw;
         if self.parse_type().is_none() {
             if has_modifiers || has_type_params {
                 self.error("expected member declaration");
@@ -808,6 +821,9 @@ impl Parser<'_> {
             self.bump(); // method name
             self.parse_param_list();
             // Legacy trailing array dimensions on return type: `int foo()[]`.
+            if is_void && self.at_array_dim() {
+                self.error("void cannot be an array element type");
+            }
             while self.at_array_dim() {
                 self.parse_array_dim();
             }
@@ -821,12 +837,15 @@ impl Parser<'_> {
             }
             m.complete(self, SyntaxKind::MethodDecl);
         } else {
+            if is_void {
+                self.error("field type cannot be void");
+            }
             self.parse_var_declarator();
             while self.eat(SyntaxKind::Comma) {
                 self.parse_var_declarator();
             }
             if !self.eat(SyntaxKind::Semi) {
-                self.error("expected `;` after field declaration");
+                self.error_after_previous("expected `;` after field declaration");
             }
             m.complete(self, SyntaxKind::FieldDecl);
         }

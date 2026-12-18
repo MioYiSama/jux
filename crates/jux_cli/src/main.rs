@@ -3,6 +3,7 @@
 //! Strictly avoids Tokio runtime initialization for local offline commands like `jux fmt`.
 
 mod build_cmd;
+mod check_cmd;
 mod explain_cmd;
 mod file_io;
 mod fmt_cmd;
@@ -64,6 +65,8 @@ enum Commands {
     Clean,
     /// Format Java source files (zero-JVM, comment-preserving).
     Fmt(fmt_cmd::FmtArgs),
+    /// Check Java source files with syntax, semantic, and lint rules.
+    Check(check_cmd::CheckArgs),
     /// Check Java source files with syntax and single-file rules.
     Lint(lint_cmd::LintArgs),
     /// Convert existing Java tooling configuration.
@@ -93,6 +96,7 @@ fn main() -> ExitCode {
         Commands::Tree(args) => pkg_cmd::tree(args),
         Commands::Clean => pkg_cmd::clean(),
         Commands::Fmt(args) => fmt_cmd::run(args),
+        Commands::Check(args) => check_cmd::run(args),
         Commands::Lint(args) => lint_cmd::run(args),
         Commands::Migrate(args) => migrate_cmd::run(args),
         Commands::Jdk(args) => jdk_cmd::run(args),

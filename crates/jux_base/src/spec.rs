@@ -15,7 +15,7 @@ const CLASSFILE_MAJOR_OFFSET: u16 = 44;
 /// Error returned when constructing an invalid [`ReleaseTarget`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InvalidReleaseTargetError {
-    /// The feature release number is below Java 8 (the minimum supported target).
+    /// The feature release number is below Java 7 (the minimum supported target).
     #[error("unsupported Java release target {feature}: minimum supported is Java {}", ReleaseTarget::MIN_SUPPORTED.feature())]
     TooOld {
         /// The requested Java feature release number.
@@ -69,19 +69,21 @@ pub enum PlatformApiError {
 
 /// A Java feature release target (for example Java 8, 17, 21, or 25).
 ///
-/// `jux` supports Java 8 through Java 25 LTS in the stable specification
-/// channel and allows higher feature numbers for experimental tracks.
+/// Java 7 is accepted for legacy source compatibility. The stable channel
+/// covers Java 8 through Java 25 LTS, with newer experimental targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(transparent)]
 pub struct ReleaseTarget(u16);
 
 impl ReleaseTarget {
-    /// Minimum supported Java release target (Java 8).
-    pub const MIN_SUPPORTED: Self = Self(8);
+    /// Minimum supported Java release target (Java 7).
+    pub const MIN_SUPPORTED: Self = Self::JAVA_7;
     /// Highest Java release covered by the current stable specification channel (Java 25 LTS).
     pub const MAX_STABLE: Self = Self(25);
 
+    /// Java 7 (classfile version 51).
+    pub const JAVA_7: Self = Self(7);
     /// Java 8 LTS.
     pub const JAVA_8: Self = Self(8);
     /// Java 11 LTS.
@@ -93,11 +95,11 @@ impl ReleaseTarget {
     /// Java 25 LTS.
     pub const JAVA_25: Self = Self(25);
 
-    /// Creates a `ReleaseTarget` for a Java feature release number (`>= 8`).
+    /// Creates a `ReleaseTarget` for a Java feature release number (`>= 7`).
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidReleaseTargetError::TooOld`] if `feature < 8`.
+    /// Returns [`InvalidReleaseTargetError::TooOld`] if `feature < 7`.
     #[inline]
     pub const fn try_new(feature: u16) -> Result<Self, InvalidReleaseTargetError> {
         if feature < Self::MIN_SUPPORTED.0 {
@@ -123,7 +125,7 @@ impl ReleaseTarget {
     /// (`Java 8..=25`).
     #[inline]
     pub const fn is_stable(self) -> bool {
-        self.0 >= Self::MIN_SUPPORTED.0 && self.0 <= Self::MAX_STABLE.0
+        self.0 >= Self::JAVA_8.0 && self.0 <= Self::MAX_STABLE.0
     }
 
     /// Returns `true` if this release is a Long-Term Support (LTS) release.
@@ -144,7 +146,7 @@ impl FromStr for ReleaseTarget {
             .map_err(|_| InvalidReleaseTargetError::Parse {
                 input: s.to_owned(),
             })?;
-        // Reject non-legacy "1.17" style strings; only "1.8" (and older rejected below) used the 1.x scheme.
+        // Reject non-legacy "1.17" style strings; only "1.7" and "1.8" use the 1.x scheme.
         if trimmed.starts_with("1.") && feature > 8 {
             return Err(InvalidReleaseTargetError::Parse {
                 input: s.to_owned(),

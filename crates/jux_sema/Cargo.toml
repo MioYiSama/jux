@@ -1,0 +1,28 @@
+[package]
+name = "jux_sema"
+description = "Snapshot-oriented Java semantic analysis and navigation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jux_augment.workspace = true
+jux_base.workspace = true
+jux_db.workspace = true
+jux_diagnostics.workspace = true
+jux_hir.workspace = true
+jux_stub.workspace = true
+jux_syntax.workspace = true
+jux_types.workspace = true
+jux_vfs.workspace = true
+rustc-hash.workspace = true
+salsa.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+tempfile.workspace = true
+toml.workspace = true

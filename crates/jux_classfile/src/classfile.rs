@@ -135,6 +135,11 @@ pub fn decode_class<'a>(
     let name = cp.named(r.u16()?, 7)?;
     let s = r.u16()?;
     let super_name = if s == 0 { None } else { Some(cp.named(s, 7)?) };
+    if access_flags & 0x8000 != 0 && super_name.is_some() {
+        return Err(ClassfileError::Malformed(
+            "module descriptor has a superclass",
+        ));
+    }
     let interfaces = read_vec(&mut r, |r| cp.named(r.u16()?, 7))?;
     let fields = read_vec(&mut r, |r| member(r, &cp, SignatureContext::Field))?;
     let methods = read_vec(&mut r, |r| member(r, &cp, SignatureContext::Method))?;
@@ -174,6 +179,22 @@ fn member<'a>(
     context: SignatureContext,
 ) -> Result<Member<'a>, ClassfileError> {
     let access_flags = r.u16()?;
+    if (access_flags & 0x0007).count_ones() > 1 {
+        return Err(ClassfileError::Malformed("conflicting member access flags"));
+    }
+    match context {
+        SignatureContext::Field if access_flags & 0x0050 == 0x0050 => {
+            return Err(ClassfileError::Malformed(
+                "field is both final and volatile",
+            ));
+        }
+        SignatureContext::Method if access_flags & 0x0400 != 0 && access_flags & 0x013a != 0 => {
+            return Err(ClassfileError::Malformed(
+                "invalid abstract method access flags",
+            ));
+        }
+        _ => {}
+    }
     let name = cp.utf8(r.u16()?)?;
     let descriptor = cp.utf8(r.u16()?)?;
     let attributes = attributes::read(r, cp, 0, context)?;

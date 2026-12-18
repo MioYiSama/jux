@@ -1,0 +1,20 @@
+[package]
+name = "jux_hir"
+description = "Java symbol resolution and body-relative high-level intermediate representation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jux_base.workspace = true
+jux_classfile.workspace = true
+jux_db.workspace = true
+jux_diagnostics.workspace = true
+jux_stub.workspace = true
+jux_syntax.workspace = true
+rustc-hash.workspace = true
+salsa.workspace = true

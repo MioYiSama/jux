@@ -162,6 +162,9 @@ impl<'a> LazyConstantPool<'a> {
         if matches!(self.entry(i)?, Entry::Utf8(_)) {
             return self.string_constant(i);
         }
+        if matches!(self.entry(i)?, Entry::Ref(8, _)) {
+            return Err(ClassfileError::Malformed("invalid annotation constant"));
+        }
         self.constant(i)
     }
 }

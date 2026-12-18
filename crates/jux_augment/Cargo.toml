@@ -1,0 +1,16 @@
+[package]
+name = "jux_augment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jux_base.workspace = true
+jux_stub.workspace = true
+jux_db.workspace = true
+jux_hir.workspace = true
+salsa.workspace = true
+
+[lints]
+workspace = true

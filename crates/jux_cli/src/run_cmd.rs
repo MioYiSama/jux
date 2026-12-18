@@ -226,7 +226,7 @@ fn script_options(
     Ok(options)
 }
 
-fn script_dependencies(
+pub(crate) fn script_dependencies(
     root: &Path,
     dirs: &JuxDirs,
     options: &pkg_cmd::LockOptions,

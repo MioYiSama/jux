@@ -1,13 +1,16 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/jux_augment",
     "crates/jux_base",
     "crates/jux_build",
     "crates/jux_cache",
     "crates/jux_classfile",
     "crates/jux_cli",
+    "crates/jux_db",
     "crates/jux_diagnostics",
     "crates/jux_fmt",
+    "crates/jux_hir",
     "crates/jux_javacd",
     "crates/jux_jdk",
     "crates/jux_lexer",
@@ -17,25 +20,32 @@ members = [
     "crates/jux_migrate",
     "crates/jux_project",
     "crates/jux_resolver",
+    "crates/jux_sema",
     "crates/jux_spikes",
+    "crates/jux_stub",
     "crates/jux_syntax",
+    "crates/jux_types",
+    "crates/jux_vfs",
 ]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
 # Internal crates
+jux_augment = { path = "crates/jux_augment" }
 jux_base = { path = "crates/jux_base" }
 jux_build = { path = "crates/jux_build" }
 jux_cache = { path = "crates/jux_cache" }
 jux_classfile = { path = "crates/jux_classfile" }
+jux_db = { path = "crates/jux_db" }
 jux_diagnostics = { path = "crates/jux_diagnostics" }
 jux_fmt = { path = "crates/jux_fmt" }
+jux_hir = { path = "crates/jux_hir" }
 jux_javacd = { path = "crates/jux_javacd" }
 jux_jdk = { path = "crates/jux_jdk" }
 jux_lexer = { path = "crates/jux_lexer" }
@@ -45,7 +55,11 @@ jux_maven = { path = "crates/jux_maven" }
 jux_migrate = { path = "crates/jux_migrate" }
 jux_project = { path = "crates/jux_project" }
 jux_resolver = { path = "crates/jux_resolver" }
+jux_sema = { path = "crates/jux_sema" }
+jux_stub = { path = "crates/jux_stub" }
 jux_syntax = { path = "crates/jux_syntax" }
+jux_types = { path = "crates/jux_types" }
+jux_vfs = { path = "crates/jux_vfs" }
 
 # External dependencies
 anyhow = "1.0"

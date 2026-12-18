@@ -73,6 +73,54 @@ fn invalid_source_target_modes_are_rejected() {
     }
 }
 
+fn assert_directory(
+    catalog: &PlatformCatalog<'_>,
+    mode: PlatformApiMode,
+    name: &str,
+    visible: bool,
+) {
+    let package = name
+        .rsplit_once('/')
+        .expect("qualified probe")
+        .0
+        .replace('/', ".");
+    let entries = catalog
+        .list_package_classes(mode, &package, &[])
+        .expect("enumerate platform package");
+    assert_eq!(
+        entries.iter().any(|e| e.internal_name == name),
+        visible,
+        "directory visibility for {name} in {mode:?}"
+    );
+}
+
+const PROBES: &[(&str, Option<&str>, &str)] = &[
+    (
+        "javax/annotation/processing/ProcessingEnvironment",
+        None,
+        "class Probe { javax.annotation.processing.ProcessingEnvironment env; }",
+    ),
+    (
+        "java/util/List",
+        Some("of"),
+        "class Probe { Object x = java.util.List.of(); }",
+    ),
+    (
+        "java/util/SequencedCollection",
+        None,
+        "class Probe { java.util.SequencedCollection<?> x; }",
+    ),
+    (
+        "jdk/internal/misc/Unsafe",
+        None,
+        "class Probe { jdk.internal.misc.Unsafe x; }",
+    ),
+    (
+        "jdk/incubator/vector/IntVector",
+        None,
+        "class Probe { jdk.incubator.vector.IntVector x; }",
+    ),
+];
 #[test]
 fn release_views_match_javac() {
     let Some(home) = java_home() else {
@@ -83,7 +131,7 @@ fn release_views_match_javac() {
     let version = release_file
         .lines()
         .find_map(|line| line.strip_prefix("JAVA_VERSION=\""))
-        .and_then(|line| line.split('.').next())
+        .and_then(|line| line.split(['.', '"']).next())
         .expect("JDK version")
         .parse::<u16>()
         .expect("numeric JDK feature version");
@@ -95,6 +143,34 @@ fn release_views_match_javac() {
     let catalog = PlatformCatalog::new(&home, version, &cache).expect("open host platform");
     let target = ReleaseTarget::try_new(version).expect("valid host release");
     assert_current_image_without_signatures(&home, temp.path(), target);
+    // JDK 17 is the last LTS javac that supports --release 7. Compare
+    // a Java 7 API and a Java 8 addition in the same historical view.
+    if version == 17 {
+        let mode = PlatformApiMode::HistoricalRelease(ReleaseTarget::JAVA_7);
+        let args = ["--release".to_owned(), "7".to_owned()];
+        for (name, visible) in [
+            ("java/nio/file/Path", true),
+            ("java/util/stream/Stream", false),
+        ] {
+            let source = format!("class Probe {{ {} field; }}", name.replace('/', "."));
+            assert_eq!(
+                javac(&home, temp.path(), &args, &source),
+                visible,
+                "javac --release 7: {name}"
+            );
+            assert_directory(&catalog, mode, name, visible);
+            assert_eq!(
+                matches!(
+                    catalog
+                        .lookup_class(mode, name, &[])
+                        .expect("Java 7 platform class"),
+                    PlatformLookup::Found(_)
+                ),
+                visible,
+                "--release 7: {name}"
+            );
+        }
+    }
     let modes = [
         (
             PlatformApiMode::HistoricalRelease(ReleaseTarget::JAVA_8),
@@ -112,35 +188,23 @@ fn release_views_match_javac() {
             vec!["-source".into(), "8".into(), "-target".into(), "8".into()],
         ),
     ];
-    let probes = [
-        (
-            "java/util/List",
-            Some("of"),
-            "class Probe { Object x = java.util.List.of(); }",
-        ),
-        (
-            "java/util/SequencedCollection",
-            None,
-            "class Probe { java.util.SequencedCollection<?> x; }",
-        ),
-        (
-            "jdk/internal/misc/Unsafe",
-            None,
-            "class Probe { jdk.internal.misc.Unsafe x; }",
-        ),
-        (
-            "jdk/incubator/vector/IntVector",
-            None,
-            "class Probe { jdk.incubator.vector.IntVector x; }",
-        ),
-    ];
+
     for (mode, args) in modes {
         assert!(
             javac(&home, temp.path(), &args, "class Probe {}"),
             "compiler must accept the control for {mode}"
         );
-        for (name, member, source) in probes {
+
+        if !matches!(mode, PlatformApiMode::HistoricalRelease(_)) {
+            let descriptor = catalog
+                .read_module_descriptor(mode, "java.base")
+                .expect("module query")
+                .expect("java.base");
+            assert_eq!(descriptor.name, "java.base");
+        }
+        for &(name, member, source) in PROBES {
             let compiler = javac(&home, temp.path(), &args, source);
+            assert_directory(&catalog, mode, name, member.is_some() || compiler);
             let visible = match catalog
                 .lookup_class(mode, name, &[])
                 .expect("lookup platform class")

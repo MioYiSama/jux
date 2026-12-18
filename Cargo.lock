@@ -966,8 +966,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jux_augment"
+version = "0.5.0"
+dependencies = [
+ "jux_base",
+ "jux_db",
+ "jux_hir",
+ "jux_stub",
+ "salsa",
+]
+
+[[package]]
 name = "jux_base"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -979,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "jux_build"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "dunce",
@@ -999,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "jux_cache"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fs4",
  "jux_base",
@@ -1013,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "jux_classfile"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "divan",
  "flate2",
@@ -1028,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "jux_cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1048,6 +1059,7 @@ dependencies = [
  "jux_migrate",
  "jux_project",
  "jux_resolver",
+ "jux_sema",
  "mimalloc",
  "same-file",
  "serde_json",
@@ -1060,8 +1072,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jux_db"
+version = "0.5.0"
+dependencies = [
+ "jux_base",
+ "jux_classfile",
+ "jux_stub",
+ "jux_syntax",
+ "salsa",
+]
+
+[[package]]
 name = "jux_diagnostics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "serde",
@@ -1072,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "jux_fmt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bumpalo",
  "jux_base",
@@ -1087,8 +1110,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jux_hir"
+version = "0.5.0"
+dependencies = [
+ "jux_base",
+ "jux_classfile",
+ "jux_db",
+ "jux_diagnostics",
+ "jux_stub",
+ "jux_syntax",
+ "rustc-hash",
+ "salsa",
+]
+
+[[package]]
 name = "jux_javacd"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -1103,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "jux_jdk"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "jux_base",
@@ -1123,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "jux_lexer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "memchr",
@@ -1132,11 +1169,12 @@ dependencies = [
 
 [[package]]
 name = "jux_lint"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "jux_diagnostics",
  "jux_lexer",
+ "jux_sema",
  "jux_syntax",
  "rustc-hash",
  "serde",
@@ -1147,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "jux_manifest"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "indexmap",
  "jux_base",
@@ -1160,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "jux_maven"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "jux_cache",
@@ -1179,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "jux_migrate"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_cache",
  "jux_fmt",
@@ -1194,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "jux_project"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dunce",
  "indexmap",
@@ -1214,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "jux_resolver"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "jux_cache",
@@ -1226,8 +1264,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "jux_sema"
+version = "0.5.0"
+dependencies = [
+ "jux_augment",
+ "jux_base",
+ "jux_db",
+ "jux_diagnostics",
+ "jux_hir",
+ "jux_stub",
+ "jux_syntax",
+ "jux_types",
+ "jux_vfs",
+ "rustc-hash",
+ "salsa",
+ "serde",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "jux_spikes"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "jux_syntax",
@@ -1240,8 +1298,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "jux_stub"
+version = "0.5.0"
+dependencies = [
+ "jux_base",
+ "jux_classfile",
+ "jux_syntax",
+ "memmap2",
+ "rkyv",
+ "tempfile",
+]
+
+[[package]]
 name = "jux_syntax"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "jux_diagnostics",
@@ -1250,6 +1320,30 @@ dependencies = [
  "rustc-hash",
  "smol_str",
  "triomphe",
+]
+
+[[package]]
+name = "jux_types"
+version = "0.5.0"
+dependencies = [
+ "jux_augment",
+ "jux_base",
+ "jux_db",
+ "jux_diagnostics",
+ "jux_hir",
+ "jux_stub",
+ "jux_syntax",
+ "salsa",
+]
+
+[[package]]
+name = "jux_vfs"
+version = "0.5.0"
+dependencies = [
+ "dunce",
+ "jux_base",
+ "rustc-hash",
+ "thiserror",
 ]
 
 [[package]]

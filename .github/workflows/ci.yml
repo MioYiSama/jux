@@ -111,6 +111,9 @@ jobs:
       - name: Native report validator tests
         if: matrix.os == 'ubuntu-latest'
         run: python3 -B -m unittest discover -s .github/scripts -p test_native_reports.py
+      - name: Semantic corpus validator tests
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -B -m unittest discover -s .github/scripts -p test_sema_corpus.py
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test Workspace
@@ -156,9 +159,95 @@ jobs:
           cargo test --locked -p jux_build --test incremental_workload_and_contracts_gate
           cargo test --locked -p jux_javacd --lib
           cargo test --locked -p jux_cli --test cli_m2b_commands
+      - name: M3A Mandatory Conformance & Spike A Full-Sema Gate
+        shell: bash
+        run: |
+          cargo test --locked -p jux_sema --test mandatory_conformance_gate --test spike_a_full_sema_gate --test lombok_augmentation_gate \
+            --test member_resolution_gate --test declaration_flow_gate --test pattern_coverage_gate --test control_flow_gate \
+            --test annotation_use_gate --test annotation_decl_gate --test enum_gate --test generic_declaration_gate
+          cargo test --locked -p jux_cli --test cli_check_gate
+          for package in jux_sema jux_lint; do
+            cargo tree --locked -p "$package" > "${RUNNER_TEMP}/${package}-tree.txt"
+            if grep -E '(^|[[:space:]├└│─])tokio v' "${RUNNER_TEMP}/${package}-tree.txt"; then
+              echo "tokio crossed the semantic compilation firewall" >&2
+              exit 1
+            fi
+          done
       - name: Doc
         if: matrix.os == 'ubuntu-latest'
         run: cargo doc --workspace --all-features --no-deps
+
+  m3a-langtools-conformance:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    name: OpenJDK langtools (${{ matrix.version }})
+    # OutputFileClashTest requires the case folding and Unicode normalization of macOS.
+    runs-on: macos-15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 17
+            repository: openjdk/jdk17
+            archive: jdk17/0d483333a00540d886896bac774ff48b/35
+            checksum: b5bf6377aabdc935bd72b36c494e178b12186b0e1f4be50f35134daa33bda052
+            jtreg: '6%2B1'
+            jtreg_checksum: fd3dcf49eb22fce5bdda371d71963c36ddf941a61361244e2baa1dbff4462b5d
+            sha: dfacda488bfbe2e11e8d607a6d08527710286982
+          - version: 21
+            repository: openjdk/jdk21
+            archive: jdk21/fd2272bbf8e04c3dbaee13770090416c/35
+            checksum: f12e1e0a2dffc847951598f597c8ee60fb0913932f24b2b09c62cfd2f0f4dfb9
+            jtreg: '7.5.2%2B1'
+            jtreg_checksum: 1bcb9c6ee41f008ae48f2e8c8f993ec7e05869b1adddc62577e461dec219c20e
+            sha: 890adb6410dab4606a4f26a942aed02fb2f55387
+          - version: 25
+            repository: openjdk/jdk25u
+            archive: jdk25/bd75d5f9689641da8e1daabeccb5528b/36
+            checksum: 2006337bf326fdfdf6117081751ba38c1c8706d63419ecac7ff102ff7c776876
+            jtreg: '7.5.2%2B1'
+            jtreg_checksum: 1bcb9c6ee41f008ae48f2e8c8f993ec7e05869b1adddc62577e461dec219c20e
+            sha: 6c48f4ed707bf0b15f9b6098de30db8aae6fa40f
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.sha }}
+          path: .corpus/langtools
+          sparse-checkout: |
+            test/langtools
+            test/lib
+            test/jtreg-ext
+            make/langtools
+            src/java.compiler/share/classes
+            src/java.base/share/classes/java/lang
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install matching GA JDK and jtreg
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL 'https://download.java.net/java/GA/${{ matrix.archive }}/GPL/openjdk-${{ matrix.version }}_macos-aarch64_bin.tar.gz' -o jdk.tar.gz
+          curl -fsSL 'https://builds.shipilev.net/jtreg/jtreg-${{ matrix.jtreg }}.zip' -o jtreg.zip
+          echo '${{ matrix.checksum }}  jdk.tar.gz' | shasum -a 256 -c -
+          echo '${{ matrix.jtreg_checksum }}  jtreg.zip' | shasum -a 256 -c -
+          tar -xzf jdk.tar.gz
+          unzip -q jtreg.zip
+          echo "JAVA_HOME=$PWD/jdk-${{ matrix.version }}.jdk/Contents/Home" >> "$GITHUB_ENV"
+          echo "JUX_JTREG_JAR=$PWD/jtreg/lib/jtreg.jar" >> "$GITHUB_ENV"
+      - name: Run pinned langtools conformance
+        env:
+          JUX_LANGTOOLS_VERSION: ${{ matrix.version }}
+          PINNED_SHA: ${{ matrix.sha }}
+        run: |
+          test "$(git -C .corpus/langtools rev-parse HEAD)" = "$PINNED_SHA"
+          export "JUX_LANGTOOLS_${JUX_LANGTOOLS_VERSION}_DIR=$GITHUB_WORKSPACE/.corpus/langtools"
+          cargo test --locked --release -p jux_sema --test openjdk_langtools_gate -- --ignored --nocapture
 
   m2b-maven-parity:
     name: M2B Maven reactor parity (${{ matrix.repo }})
@@ -234,6 +323,13 @@ jobs:
             tag: rel/commons-lang-3.22.0
             sha: 562de6e40e0742f471adefcf05bd4b273d995028
             expected_files: "638"
+          - name: spring-boot-admin
+            repo: codecentric/spring-boot-admin
+            tag: 3.4.6
+            sha: d527f735dcf177ad30d53afb2938b975cb907470
+            expected_files: "361"
+            # CLI directory traversal excludes .mvn/wrapper/MavenWrapperDownloader.java.
+            cli_files: "360"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -258,11 +354,20 @@ jobs:
           test "$(git -C .corpus/input rev-parse HEAD)" = "${{ matrix.sha }}"
           cargo test --locked --release -p jux_syntax --test java_corpus pinned_external_corpus_round_trips -- --ignored --exact --nocapture
           cargo test --locked --release -p jux_fmt --test corpus_idempotency pinned_external_corpus_idempotent_and_comment_lossless -- --ignored --exact --nocapture
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
       - name: M1B read-only lint corpus throughput gate
         env:
           JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
-          JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
+          JUX_EXPECTED_FILES: ${{ matrix.cli_files || matrix.expected_files }}
         run: python3 -B .github/scripts/check_lint_corpus.py
+      - name: M3A semantic corpus gate
+        env:
+          JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
+          JUX_EXPECTED_FILES: ${{ matrix.cli_files || matrix.expected_files }}
+        run: python3 -B .github/scripts/check_sema_corpus.py
       - name: Setup JDK 21 (Temurin) for Guava test toolchain
         id: guava-java-21
         if: matrix.name == 'guava'
@@ -334,6 +439,7 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Run M1A native corpus gate (${{ env.JUX_NATIVE_GATE_SCOPE }})
+        if: matrix.name != 'spring-boot-admin'
         env:
           PROJECT: ${{ matrix.name }}
           JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input

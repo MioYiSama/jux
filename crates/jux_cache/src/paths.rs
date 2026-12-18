@@ -129,6 +129,10 @@ impl JuxDirs {
     pub fn cache_dir(&self) -> &Path {
         &self.cache
     }
+    /// Directory for persistent declaration stubs.
+    pub fn stubs_cache_dir(&self) -> PathBuf {
+        self.cache.join("stubs")
+    }
     /// Directory for checked repository metadata.
     pub fn metadata_cache_dir(&self) -> PathBuf {
         self.cache.join("metadata")
@@ -183,6 +187,7 @@ mod tests {
         assert_eq!(dirs.bin_dir(), home.join(".local/share/jux/bin"));
         assert_eq!(dirs.config_file(), home.join(".config/jux/config.toml"));
         assert_eq!(dirs.cas_dir(), home.join(".cache/jux/cas"));
+        assert_eq!(dirs.stubs_cache_dir(), home.join(".cache/jux/stubs"));
     }
 
     #[test]

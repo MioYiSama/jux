@@ -73,7 +73,25 @@ impl Parser<'_> {
                 if p.at(SyntaxKind::InstanceofKw) && 17 >= min_bp {
                     let m = lhs.precede(p);
                     p.bump(); // `instanceof`
-                    if p.at_pattern_start() {
+                    if p.at_parenthesized_pattern() {
+                        let mut parens = 0;
+                        while p.eat(SyntaxKind::LParen) {
+                            parens += 1;
+                        }
+                        p.parse_pattern();
+                        while parens > 0 {
+                            if p.at(SyntaxKind::AmpAmp) {
+                                let guard = p.start();
+                                p.bump();
+                                if p.parse_expr().is_none() {
+                                    p.error("expected guard expression after &&");
+                                }
+                                guard.complete(p, SyntaxKind::Guard);
+                            }
+                            p.expect(SyntaxKind::RParen);
+                            parens -= 1;
+                        }
+                    } else if p.at_pattern_start() {
                         p.parse_pattern();
                     } else if p.parse_reference_type().is_none() {
                         p.error("expected type or pattern after `instanceof`");
@@ -90,6 +108,17 @@ impl Parser<'_> {
                     break;
                 }
 
+                if op.is_assign
+                    && !matches!(
+                        lhs.kind(p),
+                        SyntaxKind::NameExpr
+                            | SyntaxKind::FieldAccessExpr
+                            | SyntaxKind::ArrayAccessExpr
+                            | SyntaxKind::ParenExpr
+                    )
+                {
+                    p.error("expected variable on left side of assignment");
+                }
                 let m = lhs.precede(p);
                 p.bump_compound(op.kind, op.n_tokens);
                 if p.parse_expr_bp(op.r_bp, lambda).is_none() {
@@ -172,6 +201,16 @@ impl Parser<'_> {
             // or primitive array constructor reference (`int[]::new`).
             k if k.is_primitive_type() || k == SyntaxKind::VoidKw => {
                 Some(self.parse_primitive_type_expr())
+            }
+            SyntaxKind::At
+                if self
+                    .scan_type(self.pos(), 0)
+                    .is_some_and(|end| self.kind_at(end) == SyntaxKind::ColonColon) =>
+            {
+                let m = self.start();
+                self.parse_type();
+                self.parse_method_ref_tail();
+                Some(m.complete(self, SyntaxKind::MethodRefExpr))
             }
             SyntaxKind::Ident => Some(self.parse_ident_primary_expr()),
             SyntaxKind::UnderscoreKw => {
@@ -295,6 +334,15 @@ impl Parser<'_> {
     fn parse_postfix(&mut self, lhs: CompletedMarker) -> CompletedMarker {
         match self.current() {
             SyntaxKind::Dot => {
+                if matches!(
+                    self.nth(1),
+                    SyntaxKind::StringLiteral | SyntaxKind::TextBlockLiteral
+                ) {
+                    let m = lhs.precede(self);
+                    self.bump();
+                    self.bump();
+                    return m.complete(self, SyntaxKind::TemplateExpr);
+                }
                 // `expr.class`
                 if self.nth(1) == SyntaxKind::ClassKw {
                     let m = lhs.precede(self);
@@ -334,6 +382,8 @@ impl Parser<'_> {
                     }
                     if self.at(SyntaxKind::LParen) {
                         self.parse_arg_list();
+                    } else {
+                        self.error("expected `(` after method name with type arguments");
                     }
                     return m.complete(self, SyntaxKind::CallExpr);
                 }
@@ -407,6 +457,7 @@ impl Parser<'_> {
     }
 
     fn parse_new_expr(&mut self, outer: Option<crate::parser::Marker>) -> CompletedMarker {
+        let qualified = outer.is_some();
         let m = outer.unwrap_or_else(|| self.start());
         self.expect(SyntaxKind::NewKw);
 
@@ -432,7 +483,13 @@ impl Parser<'_> {
             return self.parse_new_array_rest(m);
         }
 
-        self.parse_class_type();
+        if qualified {
+            let ty = self.start();
+            self.parse_class_type_segment();
+            ty.complete(self, SyntaxKind::ClassType);
+        } else {
+            self.parse_class_type();
+        }
 
         // Check for array creation: `new String[10][]` or `new String @Ann []{...}`.
         let next_after_anns = self.skip_annotations_from(self.pos());
@@ -475,12 +532,20 @@ impl Parser<'_> {
         m.complete(self, SyntaxKind::NewArrayExpr)
     }
 
+    // JLS 10.6 and 9.7.1 allow a trailing comma even without an element list.
+    pub(super) fn eat_empty_list_comma(&mut self) {
+        if self.at(SyntaxKind::Comma) && self.nth(1) == SyntaxKind::RBrace {
+            self.bump();
+        }
+    }
+
     pub(super) fn parse_array_init(&mut self) -> CompletedMarker {
         self.with_depth_or_else(
             |p| p.recover_balanced_group(SyntaxKind::LBrace, SyntaxKind::RBrace),
             |p| {
                 let m = p.start();
                 p.expect(SyntaxKind::LBrace);
+                p.eat_empty_list_comma();
                 while !p.is_eof() && !p.at(SyntaxKind::RBrace) {
                     let start = p.pos();
                     if p.at(SyntaxKind::LBrace) {
@@ -804,6 +869,12 @@ impl Parser<'_> {
                     let start = p.pos();
                     p.parse_pattern();
                     if !p.eat(SyntaxKind::Comma) {
+                        break;
+                    }
+                    if p.at(SyntaxKind::RParen) {
+                        let missing = p.start();
+                        p.error("expected pattern after comma");
+                        missing.complete(p, SyntaxKind::Error);
                         break;
                     }
                     if p.pos() == start {
