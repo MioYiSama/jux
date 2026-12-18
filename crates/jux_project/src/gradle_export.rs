@@ -282,7 +282,7 @@ fn apply_args(
     }
     for (option, value) in &releases {
         match value.and_then(|value| value.parse::<ReleaseTarget>().ok()) {
-            Some(release) if host.is_none_or(|host| release <= host) => {
+            Some(release) if release.is_stable() && host.is_none_or(|host| release <= host) => {
                 if releases.len() == 1 && !explicit_source_target {
                     module.language_level.release = Some(release);
                 }

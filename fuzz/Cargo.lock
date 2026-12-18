@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "jux_base"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "jux_cache"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fs4",
  "jux_base",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "jux_classfile"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "foldhash",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "jux_diagnostics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "serde",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "jux_lexer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "memchr",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "jux_manifest"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "indexmap",
  "jux_base",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "jux_maven"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "jux_cache",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "jux_syntax"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jux_base",
  "jux_diagnostics",
