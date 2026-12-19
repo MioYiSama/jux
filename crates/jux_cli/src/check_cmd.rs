@@ -673,23 +673,10 @@ fn select_paths(
         })
         .filter(|p| p.exists())
         .collect();
-    let default_roots = [PathBuf::from(".")];
     let selected = if args.lint.stdin_filename.is_some() {
         Vec::new()
     } else if args.lint.paths.is_empty() {
-        if roots.is_empty() && args.module.is_some() {
-            Vec::new()
-        } else {
-            collect(
-                if roots.is_empty() {
-                    &default_roots
-                } else {
-                    &roots
-                },
-                args.lint.fix,
-                args.lint.threads,
-            )?
-        }
+        collect(&roots, args.lint.fix, args.lint.threads)?
     } else {
         collect(&args.lint.paths, args.lint.fix, args.lint.threads)?
     };
