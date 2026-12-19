@@ -193,6 +193,13 @@ fn contains_class(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn test_key_prefix(runner: Digest) -> DigestHasher {
+    let mut hash = DigestHasher::new_domain("jux.test-result.v2");
+    hash.update_bytes(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update_digest(runner);
+    hash
+}
+
 fn test_key(
     build: &WorkspaceBuild,
     module: &WorkspaceModule,
@@ -200,9 +207,8 @@ fn test_key(
     paths: &[PathBuf],
     filter: Option<&str>,
 ) -> Result<Digest> {
-    let mut hash = DigestHasher::new_domain("jux.test-result.v2");
+    let mut hash = test_key_prefix(jux_build::runner_identity());
     let options = &module.manifest.test;
-    hash.update_bytes(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update_bytes(build.jdk.home.as_os_str().as_encoded_bytes());
     hash.update_bytes(build.jdk.version.as_bytes());
     hash.update_bytes(&serde_json::to_vec(&(&options.jvm_args, filter))?);
@@ -247,4 +253,36 @@ fn hash_tree(hash: &mut DigestHasher, path: &Path) -> io::Result<()> {
         hash.update_bytes(content.finalize().as_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod runner_identity_tests {
+    use super::*;
+
+    #[test]
+    fn runner_identity_changes_cached_report_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = |runner| {
+            let mut hash = test_key_prefix(runner);
+            hash.update_bytes(b"same execution inputs");
+            hash.finalize()
+        };
+        let original = Digest::hash(b"original runner");
+        let changed = Digest::hash(b"changed runner");
+        let report = TestSuiteReport {
+            executed_invocations: 1,
+            passed: 1,
+            ..TestSuiteReport::default()
+        };
+        fs::write(
+            dir.path().join(format!("{}.json", key(original))),
+            serde_json::to_vec(&report)?,
+        )?;
+        let cached = fs::read(dir.path().join(format!("{}.json", key(original))))?;
+        let cached: TestSuiteReport = serde_json::from_slice(&cached)?;
+        assert_eq!(cached.executed_invocations, 1);
+        assert_eq!(cached.passed, 1);
+        assert!(!dir.path().join(format!("{}.json", key(changed))).exists());
+        Ok(())
+    }
 }

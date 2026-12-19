@@ -1352,6 +1352,29 @@ pub struct TestRunOptions<'a> {
     pub env_allowlist: Option<&'a [String]>,
 }
 
+const TEST_RUNNER_SOURCES: &[(&str, &str)] = &[(
+    "dev/jux/testrunner/TestRunner.java",
+    include_str!("../../../runtime/testrunner/TestRunner.java"),
+)];
+const TEST_RUNNER_RELEASE: u16 = 8;
+
+fn runner_identity_for(sources: &[(&str, &str)], release: u16) -> jux_base::Digest {
+    let mut hash = jux_base::DigestHasher::new_domain("jux.test-runner.identity.v1");
+    hash.update_u16(release);
+    for (path, content) in sources {
+        hash.update_bytes(path.as_bytes());
+        hash.update_bytes(content.as_bytes());
+    }
+    hash.finalize()
+}
+
+/// Identifies the embedded test runner sources and Java target without compiling them.
+pub fn runner_identity() -> jux_base::Digest {
+    static IDENTITY: std::sync::LazyLock<jux_base::Digest> =
+        std::sync::LazyLock::new(|| runner_identity_for(TEST_RUNNER_SOURCES, TEST_RUNNER_RELEASE));
+    *IDENTITY
+}
+
 /// Executes tests from a compiled output directory using its ordered runtime classpath.
 ///
 /// # Errors
@@ -1384,11 +1407,8 @@ pub fn run_tests(
         &executable(&host.home, "javac"),
         dirs.cache_dir(),
         "testrunner",
-        &[(
-            "dev/jux/testrunner/TestRunner.java",
-            include_str!("../../../runtime/testrunner/TestRunner.java"),
-        )],
-        8,
+        TEST_RUNNER_SOURCES,
+        TEST_RUNNER_RELEASE,
     )?;
     let mut paths = vec![runtime, classes.to_path_buf()];
     paths.extend_from_slice(classpath);
@@ -1646,4 +1666,34 @@ pub fn task(
         &mut BTreeSet::new(),
         &mut BTreeSet::new(),
     )
+}
+
+#[cfg(test)]
+mod runner_identity_tests {
+    use super::runner_identity_for;
+
+    #[test]
+    fn runner_identity_tracks_sources_and_release() {
+        let original = runner_identity_for(&[("runner.java", "original")], 8);
+        assert_eq!(
+            original,
+            runner_identity_for(&[("runner.java", "original")], 8)
+        );
+        assert_ne!(
+            original,
+            runner_identity_for(&[("runner.java", "changed")], 8)
+        );
+        assert_ne!(
+            original,
+            runner_identity_for(&[("other.java", "original")], 8)
+        );
+        assert_ne!(
+            original,
+            runner_identity_for(&[("runner.java", "original")], 11)
+        );
+        assert_ne!(
+            runner_identity_for(&[("a", "bc")], 8),
+            runner_identity_for(&[("ab", "c")], 8)
+        );
+    }
 }
