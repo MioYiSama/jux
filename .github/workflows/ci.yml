@@ -106,7 +106,7 @@ jobs:
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v5
         with:
-          gradle-version: "8.14.3"
+          gradle-version: "9.9.4"
       - uses: Swatinem/rust-cache@v2
       - name: Native report validator tests
         if: matrix.os == 'ubuntu-latest'

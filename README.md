@@ -29,7 +29,7 @@ jux metadata --format-version 0
 
 `fmt --check` 只检查格式，不修改文件；需要调整时返回非零状态。`lint` 默认只报告诊断，`--fix` 会写入修复。`metadata` 输出实验性的 `jux-project.json` v0 编译视图，当前只接受格式版本 0，不是已冻结的稳定接口。对 Maven 或 Gradle 项目，显式指定 `--sync` 会执行相应构建工具以导出编译视图；对原生项目，`--sync` 解析 `jux.toml` 并填充依赖缓存。不指定时，原生项目仅读取本地锁文件和缓存。
 
-基本的格式检查和单文件 lint 不需要 JDK。运行完整测试及外部构建导出器对照则需要 JDK 21（`JAVA_HOME` 与 `PATH` 指向同一套 JDK）、Gradle 8.14.3 和 Maven。
+基本的格式检查和单文件 lint 不需要 JDK。运行完整测试及外部构建导出器对照则需要 JDK 21（`JAVA_HOME` 与 `PATH` 指向同一套 JDK）、Gradle 9.9.4 和 Maven。
 
 ## 构建与依赖管理
 
