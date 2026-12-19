@@ -79,6 +79,11 @@ impl LintEngine {
             config: config.clone(),
         }
     }
+    /// Returns the effective configuration used by this engine.
+    pub fn config(&self) -> &LintConfig {
+        &self.config
+    }
+
     /// Parses and checks one source file.
     pub fn lint(
         &self,

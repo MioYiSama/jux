@@ -16,7 +16,7 @@ use jux_base::{FileId, PlatformApiMode, ReleaseTarget, SpecChannel, Utf8Offset, 
 use jux_cache::JuxDirs;
 use jux_diagnostics::{Diagnostic, FileSpan};
 use jux_fmt::{FormatOptions, FormatSession};
-use jux_lint::{LintConfig, LintEngine};
+use jux_lint::LintEngine;
 use jux_project::model::{
     BuildSystemKind, CompletenessStatus, ModuleModel, ProjectModel, SearchPathEntry, SourceRootKind,
 };
@@ -68,39 +68,7 @@ pub(crate) struct CheckArgs {
 struct InputFile {
     path: PathBuf,
     id: FileId,
-    config: LintConfig,
-}
-
-fn config_for(args: &LintArgs, path: &Path) -> Result<LintConfig> {
-    let config = if let Some(path) = &args.config {
-        let text =
-            fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-        LintConfig::from_toml(&text)
-            .with_context(|| format!("invalid config file {}", path.display()))?
-    } else {
-        let absolute = std::path::absolute(path)?;
-        let mut found = None;
-        for dir in absolute.parent().into_iter().flat_map(Path::ancestors) {
-            let candidate = dir.join("jux.toml");
-            match fs::read_to_string(&candidate) {
-                Ok(text) => {
-                    if let Some(config) = lint_cmd::parse_ancestor_config(&text)
-                        .with_context(|| format!("invalid config file {}", candidate.display()))?
-                    {
-                        found = Some(config);
-                        break;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("cannot read {}", candidate.display()));
-                }
-            }
-        }
-        found.unwrap_or_default()
-    };
-    args.configuration(config)
+    engine: Arc<LintEngine>,
 }
 
 fn paths(entries: &[SearchPathEntry]) -> Vec<PathBuf> {
@@ -238,7 +206,6 @@ fn analyze(snapshot: &jux_sema::AnalysisSnapshot, file: &InputFile) -> CheckedFi
     let session = snapshot.session();
     let source = session.text(file.id);
     let report = session.check_file(file.id);
-    let engine = LintEngine::new(&file.config);
     let mut diagnostics: Vec<Diagnostic> = report
         .diagnostics
         .iter()
@@ -249,8 +216,12 @@ fn analyze(snapshot: &jux_sema::AnalysisSnapshot, file: &InputFile) -> CheckedFi
         })
         .cloned()
         .collect();
-    diagnostics.extend(engine.lint_with_semantic(&report, source, file.id));
-    diagnostics.extend(jux_lint::lint_semantic(&report, source, &file.config));
+    diagnostics.extend(file.engine.lint_with_semantic(&report, source, file.id));
+    diagnostics.extend(jux_lint::lint_semantic(
+        &report,
+        source,
+        file.engine.config(),
+    ));
     diagnostics
         .sort_by(|a, b| (a.primary_span.range, &a.code).cmp(&(b.primary_span.range, &b.code)));
     CheckedFile {
@@ -771,6 +742,7 @@ fn register_files(
     };
     let mut inputs = Vec::new();
     let mut other_files = Vec::new();
+    let mut resolver = lint_cmd::EngineResolver::new(&args.lint);
     for path in all {
         let absolute = normalize_path(&path)?.0;
         if stdin_identity
@@ -796,7 +768,7 @@ fn register_files(
         )?;
         if is_selected {
             inputs.push(InputFile {
-                config: config_for(&args.lint, &path)?,
+                engine: resolver.resolve(&path)?,
                 path,
                 id,
             });
@@ -816,7 +788,7 @@ fn register_files(
             Arc::from(text),
         )?;
         inputs.push(InputFile {
-            config: config_for(&args.lint, path)?,
+            engine: resolver.resolve(path)?,
             path: path.clone(),
             id,
         });
@@ -836,8 +808,7 @@ fn execute(args: &CheckArgs, mut host: AnalysisHost, files: Files) -> Result<Exi
 
     if let Some(policy) = args.lint.fix_policy() {
         for input in &inputs {
-            let engine = LintEngine::new(&input.config);
-            let result = engine.fix_with_sema(&mut host, input.id, policy);
+            let result = input.engine.fix_with_sema(&mut host, input.id, policy);
             let mut source = result.source;
             if args.fmt {
                 let options = FormatOptions::resolve_for_path(&input.path)?;

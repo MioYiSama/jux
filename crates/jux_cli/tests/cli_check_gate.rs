@@ -333,6 +333,137 @@ fn check_output_is_deterministic_across_worker_counts() {
 }
 
 #[test]
+fn config_cache_precedence_and_workers() {
+    const RULE: &str = "suspicious/lowercase-long-suffix";
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    fs::create_dir_all(root.join("sub/nested")).expect("directories");
+    fs::write(
+        root.join("jux.toml"),
+        format!(
+            "[workspace.lint]\npreset = 'minimal'\n[workspace.lint.rules]\n'{RULE}' = 'error'\n"
+        ),
+    )
+    .expect("ancestor config");
+    fs::write(root.join("sub/jux.toml"), "[fmt]\nline-width = 90\n").expect("fmt config");
+    fs::write(
+        root.join("sub/nested/jux.toml"),
+        format!("[lint]\npreset = 'minimal'\n[lint.rules]\n'{RULE}' = 'allow'\n"),
+    )
+    .expect("nested config");
+    for path in ["sub/A.java", "sub/B.java", "sub/nested/C.java"] {
+        fs::write(root.join(path), "class Example { long n = 12l; }\n").expect("source");
+    }
+    let run = |threads: &str, extra: &[&str]| {
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["check", "--format", "json", "--threads", threads])
+            .args(extra)
+            .arg("sub")
+            .output()
+            .expect("run check")
+    };
+    let one = run("1", &[]);
+    let four = run("4", &[]);
+    assert_eq!(one.status.code(), Some(1));
+    assert_eq!(one.status.code(), four.status.code());
+    assert_eq!(one.stdout, four.stdout);
+    let report: Value = serde_json::from_slice(&one.stdout).expect("JSON");
+    assert_eq!(report["summary"]["error"], 2);
+    assert_eq!(run("1", &["--ignore", RULE]).status.code(), Some(0));
+    fs::write(
+        root.join("explicit.toml"),
+        format!("[lint]\npreset = 'minimal'\n[lint.rules]\n'{RULE}' = 'error'\n"),
+    )
+    .expect("explicit config");
+    let explicit = run("1", &["--config", "explicit.toml"]);
+    assert_eq!(explicit.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&explicit.stdout).expect("JSON");
+    assert_eq!(report["summary"]["error"], 3);
+    let original = "class Example { long n = 12l; }\n";
+    let fixed_one = run("1", &["--fix"]);
+    let bytes_one: Vec<_> = ["sub/A.java", "sub/B.java", "sub/nested/C.java"]
+        .iter()
+        .map(|path| fs::read(root.join(path)).expect("fixed source"))
+        .collect();
+    for path in ["sub/A.java", "sub/B.java", "sub/nested/C.java"] {
+        fs::write(root.join(path), original).expect("reset source");
+    }
+    let fixed_four = run("4", &["--fix"]);
+    assert_eq!(fixed_one.status.code(), fixed_four.status.code());
+    assert_eq!(fixed_one.stdout, fixed_four.stdout);
+    let bytes_four: Vec<_> = ["sub/A.java", "sub/B.java", "sub/nested/C.java"]
+        .iter()
+        .map(|path| fs::read(root.join(path)).expect("fixed source"))
+        .collect();
+    assert_eq!(bytes_one, bytes_four);
+    assert_eq!(bytes_one[0], b"class Example { long n = 12L; }\n");
+    assert_eq!(bytes_one[2], original.as_bytes());
+    fs::write(root.join("jux.toml"), "[lint]\npreset = 'minimal'\n").expect("edited config");
+    for path in ["sub/A.java", "sub/B.java"] {
+        fs::write(root.join(path), original).expect("reset source");
+    }
+    assert_eq!(run("1", &[]).status.code(), Some(0));
+}
+
+#[test]
+fn config_cache_errors_stdin_and_empty_selection() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    fs::create_dir(root.join("empty")).expect("empty directory");
+    let invoke = |args: &[&str]| {
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["check", "--format", "json"])
+            .args(args)
+            .output()
+            .expect("check")
+    };
+    assert_eq!(
+        invoke(&["--config", "missing.toml", "empty"]).status.code(),
+        Some(0)
+    );
+    fs::write(root.join("invalid.toml"), "[lint\n").expect("invalid config");
+    fs::write(
+        root.join("Example.java"),
+        "class Example { long n = 12l; }\n",
+    )
+    .expect("source");
+    let invalid = invoke(&["--config", "invalid.toml", "Example.java"]);
+    assert_ne!(invalid.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid config file"));
+    fs::write(root.join("jux.toml"), "[lint]\npreset = 'minimal'\n").expect("valid config");
+    let invalid_selector = invoke(&["--select", "not-a-real-rule", "Example.java"]);
+    assert_ne!(invalid_selector.status.code(), Some(0));
+    let mut child = Command::new(JUX)
+        .current_dir(root)
+        .args([
+            "check",
+            "--stdin-filename",
+            "Virtual.java",
+            "--format",
+            "json",
+            "--select",
+            "suspicious/lowercase-long-suffix",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stdin check");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"class Virtual { long n = 12l; }\n")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("stdin output");
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("stdin JSON");
+    assert_eq!(report["summary"]["total"], 1);
+}
+
+#[test]
 fn formatting_check_and_fix_report_correct_exit_status() {
     let temp = TempDir::new().expect("temporary directory");
     let file = temp.path().join("Example.java");

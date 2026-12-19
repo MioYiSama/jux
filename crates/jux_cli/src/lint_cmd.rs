@@ -167,26 +167,94 @@ impl LintArgs {
     }
 }
 
+pub(crate) struct EngineResolver<'a> {
+    args: &'a LintArgs,
+    explicit: Option<Arc<LintEngine>>,
+    fallback: Option<Arc<LintEngine>>,
+    cache: HashMap<PathBuf, Arc<LintEngine>>,
+}
+
+impl<'a> EngineResolver<'a> {
+    pub(crate) fn new(args: &'a LintArgs) -> Self {
+        Self {
+            args,
+            explicit: None,
+            fallback: None,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn initialize(&mut self) -> Result<()> {
+        if self.fallback.is_none() {
+            let explicit = self
+                .args
+                .config
+                .as_deref()
+                .map(|path| {
+                    let text = read_config(path)
+                        .with_context(|| format!("cannot read {}", path.display()))?;
+                    let config = LintConfig::from_toml(&text)
+                        .with_context(|| format!("invalid config file {}", path.display()))?;
+                    Ok::<_, anyhow::Error>(Arc::new(self.args.engine(config)?))
+                })
+                .transpose()?;
+            let fallback = Arc::new(self.args.engine(LintConfig::default())?);
+            self.explicit = explicit;
+            self.fallback = Some(fallback);
+        }
+        Ok(())
+    }
+
+    fn fork(&self) -> Self {
+        Self {
+            args: self.args,
+            explicit: self.explicit.clone(),
+            fallback: self.fallback.clone(),
+            cache: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, path: &Path) -> Result<Arc<LintEngine>> {
+        self.initialize()?;
+        if let Some(engine) = &self.explicit {
+            return Ok(Arc::clone(engine));
+        }
+        let path = std::path::absolute(path)?;
+        let parent = path
+            .parent()
+            .context("Java source must have a parent directory")?;
+        resolve_engine(
+            self.args,
+            parent,
+            &mut self.cache,
+            self.fallback.as_ref().expect("resolver initialized"),
+        )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONFIG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_config(path: &Path) -> io::Result<String> {
+    #[cfg(test)]
+    CONFIG_READS.with(|count| count.set(count.get() + 1));
+    fs::read_to_string(path)
+}
+
 struct Worker<'a> {
     args: &'a LintArgs,
-    explicit: Option<&'a LintEngine>,
+    resolver: EngineResolver<'a>,
     session: LintSession,
-    cache: HashMap<PathBuf, Arc<LintEngine>>,
-    fallback: &'a Arc<LintEngine>,
 }
 
 impl<'a> Worker<'a> {
-    fn new(
-        args: &'a LintArgs,
-        explicit: Option<&'a LintEngine>,
-        fallback: &'a Arc<LintEngine>,
-    ) -> Self {
+    fn new(resolver: EngineResolver<'a>) -> Self {
         Self {
-            args,
-            explicit,
+            args: resolver.args,
+            resolver,
             session: LintSession::new(),
-            cache: HashMap::new(),
-            fallback,
         }
     }
 
@@ -212,17 +280,8 @@ impl<'a> Worker<'a> {
 
     fn analyze(&mut self, path: &Path, source: &str) -> Result<(Option<String>, Vec<Diagnostic>)> {
         u32::try_from(source.len()).context("Java source is larger than 4 GiB")?;
-        let engine;
-        let active = if let Some(explicit) = self.explicit {
-            explicit
-        } else {
-            let path = std::path::absolute(path)?;
-            let parent = path
-                .parent()
-                .context("Java source must have a parent directory")?;
-            engine = resolve_engine(self.args, parent, &mut self.cache, self.fallback)?;
-            engine.as_ref()
-        };
+        let engine = self.resolver.resolve(path)?;
+        let active = engine.as_ref();
         Ok(if let Some(policy) = self.args.fix_policy() {
             let result = active.fix(&mut self.session, LOCAL_FILE, source, policy);
             (Some(result.source), result.diagnostics)
@@ -247,7 +306,7 @@ fn resolve_engine(
         }
         visited.push(ancestor);
         let path = ancestor.join("jux.toml");
-        match fs::read_to_string(&path) {
+        match read_config(&path) {
             Ok(text) => {
                 let config = parse_ancestor_config(&text)
                     .with_context(|| format!("invalid config file {}", path.display()))?;
@@ -269,6 +328,90 @@ fn resolve_engine(
     Ok(engine)
 }
 
+#[cfg(test)]
+mod config_cache_tests {
+    use super::*;
+
+    fn args(config: Option<PathBuf>) -> LintArgs {
+        LintArgs {
+            paths: Vec::new(),
+            fix: false,
+            unsafe_fixes: false,
+            format: Format::Json,
+            preset: None,
+            select: Vec::new(),
+            ignore: Vec::new(),
+            deny_warnings: false,
+            config,
+            stdin_filename: None,
+            color: Color::Never,
+            threads: 1,
+            list_rules: false,
+        }
+    }
+
+    #[test]
+    fn config_cache_siblings_override_and_explicit() {
+        const RULE: &str = "suspicious/lowercase-long-suffix";
+        let temp = tempfile::TempDir::new().expect("temporary directory");
+        let root = temp.path();
+        let dir = root.join("sub");
+        let child = dir.join("child");
+        fs::create_dir_all(&child).expect("directories");
+        let enabled = format!("[lint]\npreset = 'minimal'\n[lint.rules]\n'{RULE}' = 'error'\n");
+        fs::write(root.join("jux.toml"), &enabled).expect("ancestor config");
+        fs::write(
+            child.join("jux.toml"),
+            format!("[lint]\npreset = 'minimal'\n[lint.rules]\n'{RULE}' = 'allow'\n"),
+        )
+        .expect("child config");
+        let lint_args = args(None);
+        let source = "class Example { long n = 12l; }\n";
+        let mut counts = Vec::new();
+        for siblings in [1, 32] {
+            CONFIG_READS.with(|count| count.set(0));
+            let mut resolver = EngineResolver::new(&lint_args);
+            for i in 0..siblings {
+                let engine = resolver
+                    .resolve(&dir.join(format!("{i}.java")))
+                    .expect("resolve");
+                let mut session = LintSession::new();
+                assert_eq!(engine.lint(&mut session, LOCAL_FILE, source).len(), 1);
+                let fixed = engine.fix(&mut session, LOCAL_FILE, source, FixPolicy::SafeOnly);
+                assert_eq!(fixed.source, "class Example { long n = 12L; }\n");
+            }
+            counts.push(CONFIG_READS.with(std::cell::Cell::get));
+            let override_engine = resolver
+                .resolve(&child.join("C.java"))
+                .expect("child resolve");
+            assert_eq!(
+                override_engine.lint(&mut LintSession::new(), LOCAL_FILE, source),
+                []
+            );
+            assert_eq!(
+                CONFIG_READS.with(std::cell::Cell::get),
+                counts.last().copied().expect("count") + 1
+            );
+        }
+        assert_eq!(counts, [2, 2]);
+        let explicit_path = root.join("explicit.toml");
+        fs::write(&explicit_path, enabled).expect("explicit config");
+        let explicit_args = args(Some(explicit_path));
+        let mut resolver = EngineResolver::new(&explicit_args);
+        CONFIG_READS.with(|count| count.set(0));
+        for path in [dir.join("A.java"), child.join("C.java")] {
+            let engine = resolver.resolve(&path).expect("explicit resolve");
+            assert_eq!(
+                engine
+                    .lint(&mut LintSession::new(), LOCAL_FILE, source)
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(CONFIG_READS.with(std::cell::Cell::get), 1);
+    }
+}
+
 pub(crate) fn parse_ancestor_config(text: &str) -> Result<Option<LintConfig>> {
     let mut doc: toml::Table = toml::from_str(text)?;
     let lint = doc
@@ -287,19 +430,9 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let explicit = args
-        .config
-        .as_deref()
-        .map(|path| {
-            let text = fs::read_to_string(path)
-                .with_context(|| format!("cannot read {}", path.display()))?;
-            let config = LintConfig::from_toml(&text)
-                .with_context(|| format!("invalid config file {}", path.display()))?;
-            args.engine(config)
-        })
-        .transpose()?;
-    let fallback = Arc::new(args.engine(LintConfig::default())?);
-    let mut worker = Worker::new(args, explicit.as_ref(), &fallback);
+    let mut resolver = EngineResolver::new(args);
+    resolver.initialize()?;
+    let mut worker = Worker::new(resolver.fork());
 
     if let Some(path) = &args.stdin_filename {
         let mut source = String::new();
@@ -344,7 +477,7 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
             walker.threads(args.threads);
         }
         walker.build_parallel().run(|| {
-            let mut worker = Worker::new(args, explicit.as_ref(), &fallback);
+            let mut worker = Worker::new(resolver.fork());
             let batch = &batch;
             let seen = seen.as_ref();
             Box::new(move |entry| {
