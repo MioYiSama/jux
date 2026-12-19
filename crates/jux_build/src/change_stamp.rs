@@ -60,14 +60,14 @@ pub(crate) fn capture(path: &Path, _metadata: &fs::Metadata) -> Option<ChangeSta
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
             0,
-            (&mut basic as *mut BasicInfo).cast(),
-            size_of::<BasicInfo>() as u32,
+            (&raw mut basic).cast(),
+            u32::try_from(size_of::<BasicInfo>()).ok()?,
         ) != 0
             && GetFileInformationByHandleEx(
                 file.as_raw_handle(),
                 18,
-                (&mut id as *mut IdInfo).cast(),
-                size_of::<IdInfo>() as u32,
+                (&raw mut id).cast(),
+                u32::try_from(size_of::<IdInfo>()).ok()?,
             ) != 0
     };
     if !ok || basic.change <= 0 || basic.change % 10_000_000 == 0 {
@@ -79,7 +79,7 @@ pub(crate) fn capture(path: &Path, _metadata: &fs::Metadata) -> Option<ChangeSta
     Some(ChangeStamp {
         identity,
         change_seconds: basic.change / 10_000_000,
-        change_nanos: (basic.change % 10_000_000) as u32 * 100,
+        change_nanos: u32::try_from(basic.change % 10_000_000).ok()? * 100,
     })
 }
 
