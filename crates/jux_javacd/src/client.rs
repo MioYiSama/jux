@@ -14,18 +14,88 @@ struct Metadata {
     token: [u8; 32],
     endpoint: PathBuf,
 }
+fn feed_identity(hash: &mut blake3::Hasher, java: &Path) -> io::Result<()> {
+    fn field(hash: &mut blake3::Hasher, tag: &[u8], value: Option<&[u8]>) {
+        hash.update(&(tag.len() as u64).to_le_bytes());
+        hash.update(tag);
+        match value {
+            Some(value) => {
+                hash.update(&[1]);
+                hash.update(&(value.len() as u64).to_le_bytes());
+                hash.update(value);
+            }
+            None => {
+                hash.update(&[0]);
+            }
+        }
+    }
+    fn file_metadata(hash: &mut blake3::Hasher, tag: &[u8], path: &Path) -> io::Result<()> {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                let modified = meta.modified()?;
+                let (before_epoch, elapsed) = match modified.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(duration) => (0, duration),
+                    Err(error) => (1, error.duration()),
+                };
+                let mut value = [0_u8; 21];
+                value[..8].copy_from_slice(&meta.len().to_le_bytes());
+                value[8] = before_epoch;
+                value[9..17].copy_from_slice(&elapsed.as_secs().to_le_bytes());
+                value[17..].copy_from_slice(&elapsed.subsec_nanos().to_le_bytes());
+                field(hash, tag, Some(&value));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => field(hash, tag, None),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    let home = java.parent().and_then(Path::parent).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "java path has no installation home",
+        )
+    })?;
+    field(hash, b"domain", Some(b"jux-javacd-host-identity-v1"));
+    field(
+        hash,
+        b"java-path",
+        Some(java.as_os_str().as_encoded_bytes()),
+    );
+    match fs::read(home.join("release")) {
+        Ok(bytes) => field(hash, b"release", Some(&bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => field(hash, b"release", None),
+        Err(error) => return Err(error),
+    }
+    file_metadata(hash, b"java", java)?;
+    file_metadata(
+        hash,
+        b"javac",
+        &home
+            .join("bin")
+            .join(format!("javac{}", std::env::consts::EXE_SUFFIX)),
+    )?;
+    file_metadata(hash, b"modules", &home.join("lib/modules"))?;
+    field(hash, b"source", Some(SOURCE.as_bytes()));
+    field(hash, b"file-manager", Some(FILE_MANAGER.as_bytes()));
+    for (tag, name) in [
+        (b"idle".as_slice(), "JUX_JAVACD_IDLE_SECONDS"),
+        (b"mx".as_slice(), "JUX_JAVACD_MX"),
+    ] {
+        let value = std::env::var_os(name);
+        field(
+            hash,
+            tag,
+            value.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
+        );
+    }
+    Ok(())
+}
+
 fn locations(java: &Path, cache: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
     let java = fs::canonicalize(java)?;
     let mut hash = blake3::Hasher::new();
-    hash.update(java.to_string_lossy().as_bytes());
-    hash.update(SOURCE.as_bytes());
-    hash.update(FILE_MANAGER.as_bytes());
-    if let Some(idle) = std::env::var_os("JUX_JAVACD_IDLE_SECONDS") {
-        hash.update(idle.to_string_lossy().as_bytes());
-    }
-    if let Some(mx) = std::env::var_os("JUX_JAVACD_MX") {
-        hash.update(mx.to_string_lossy().as_bytes());
-    }
+    feed_identity(&mut hash, &java)?;
     let id = hash.finalize().to_hex().to_string();
     let runtime = cache.join("runtime");
     fs::create_dir_all(&runtime)?;
@@ -200,6 +270,96 @@ pub(crate) fn shutdown(java: &Path, cache: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use std::fs::{File, FileTimes};
+
+    fn installation(root: &Path) -> io::Result<PathBuf> {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(root.join("lib"))?;
+        let java = bin.join(format!("java{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&java, b"java")?;
+        fs::write(
+            bin.join(format!("javac{}", std::env::consts::EXE_SUFFIX)),
+            b"javac",
+        )?;
+        fs::write(root.join("release"), b"VERSION=1")?;
+        fs::write(root.join("lib/modules"), b"image")?;
+        Ok(java)
+    }
+
+    fn assert_switched(before: &(PathBuf, PathBuf, PathBuf), after: &(PathBuf, PathBuf, PathBuf)) {
+        assert_ne!(before.0, after.0, "metadata path must switch");
+        assert_ne!(before.1, after.1, "endpoint path must switch");
+        assert_ne!(before.2, after.2, "lock path must switch");
+    }
+
+    #[test]
+    fn daemon_identity_release_bytes_change_with_preserved_mtime() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("jdk");
+        let java = installation(&home)?;
+        let cache = temp.path().join("cache");
+        let original = locations(&java, &cache)?;
+        assert_eq!(original, locations(&java, &cache)?);
+        let release = home.join("release");
+        let mtime = fs::metadata(&release)?.modified()?;
+        fs::write(&release, b"VERSION=2")?;
+        File::options()
+            .write(true)
+            .open(&release)?
+            .set_times(FileTimes::new().set_modified(mtime))?;
+        assert_switched(&original, &locations(&java, &cache)?);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_identity_image_size_changes_with_preserved_mtime() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("jdk");
+        let java = installation(&home)?;
+        let cache = temp.path().join("cache");
+        let original = locations(&java, &cache)?;
+        let image = home.join("lib/modules");
+        let mtime = fs::metadata(&image)?.modified()?;
+        fs::write(&image, b"larger image")?;
+        File::options()
+            .write(true)
+            .open(&image)?
+            .set_times(FileTimes::new().set_modified(mtime))?;
+        assert_switched(&original, &locations(&java, &cache)?);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_identity_missing_optional_files_and_separate_homes() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first");
+        let java = installation(&first)?;
+        let other = installation(&temp.path().join("second"))?;
+        let cache = temp.path().join("cache");
+        let original = locations(&java, &cache)?;
+        assert_switched(&original, &locations(&other, &cache)?);
+        let mut previous = original;
+        for path in [
+            first.join("release"),
+            first
+                .join("bin")
+                .join(format!("javac{}", std::env::consts::EXE_SUFFIX)),
+            first.join("lib/modules"),
+        ] {
+            fs::remove_file(path)?;
+            let next = locations(&java, &cache)?;
+            assert_switched(&previous, &next);
+            assert_eq!(next, locations(&java, &cache)?);
+            previous = next;
+        }
+        Ok(())
     }
 }
 
