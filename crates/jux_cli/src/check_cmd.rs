@@ -132,16 +132,18 @@ fn compilation_view(
     } else {
         args.release.or(module.language_level.release)
     };
+    let target = release
+        .or(args.target)
+        .or(module.language_level.target)
+        .or(args.source)
+        .or(module.language_level.source)
+        .or(jdk.feature)
+        .unwrap_or(ReleaseTarget::MAX_STABLE);
     let source = args
         .source
         .or(release)
         .or(module.language_level.source)
-        .unwrap_or(view.source_level);
-    let target = args
-        .target
-        .or(release)
-        .or(module.language_level.target)
-        .unwrap_or(view.release);
+        .unwrap_or(target);
     view.source_level = source;
     view.release = target;
     view.mode = if let Some(release) = release {
@@ -150,10 +152,18 @@ fn compilation_view(
         } else {
             PlatformApiMode::CurrentRelease(release)
         }
-    } else if !module.language_level.boot_classpath.is_empty() {
-        PlatformApiMode::ExplicitBootClasspath
     } else {
-        PlatformApiMode::for_source_target(source, target)?
+        let mode = PlatformApiMode::for_source_target(source, target)?;
+        if let Some(host_jdk) = jdk.feature.filter(|&host| target > host) {
+            return Err(
+                jux_base::PlatformApiError::ReleaseExceedsHostJdk { host_jdk, target }.into(),
+            );
+        }
+        if module.language_level.boot_classpath.is_empty() {
+            mode
+        } else {
+            PlatformApiMode::ExplicitBootClasspath
+        }
     };
     view.spec_channel = if let Some(channel) = &args.experimental_channel {
         let (profile, build) = channel

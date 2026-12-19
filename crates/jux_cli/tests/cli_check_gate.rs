@@ -872,6 +872,196 @@ fn module_owner_rejects_equal_source_roots_in_either_order() {
 }
 
 #[test]
+fn host_level_implicit_and_explicit_settings() {
+    let temp = TempDir::new().expect("temporary directory");
+    let jdk = temp.path().join("jdk");
+    fs::create_dir(&jdk).expect("JDK fixture");
+    fs::write(temp.path().join("Example.java"), "void main() {}\n").expect("source");
+    let run = |extra: &[&str]| {
+        Command::new(JUX)
+            .current_dir(temp.path())
+            .args([
+                "check", "--jdk", "jdk", "--format", "json", "--preset", "minimal",
+            ])
+            .args(extra)
+            .arg("Example.java")
+            .output()
+            .expect("run check")
+    };
+    for (version, status, unsupported) in [(21, 1, true), (25, 0, false)] {
+        fs::write(jdk.join("release"), format!("JAVA_VERSION=\"{version}\"\n"))
+            .expect("JDK release");
+        let output = run(&[]);
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).expect("diagnostics JSON");
+        let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|d| d["code"] == "semantic/unsupported-feature"),
+            unsupported
+        );
+        assert!(!diagnostics.iter().any(|d| {
+            d["code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("syntax/"))
+        }));
+    }
+    fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("JDK release");
+    for args in [
+        ["--source", "25", "--target", "25"],
+        ["--source", "21", "--target", "17"],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_ne!(output.stderr, [] as [u8; 0]);
+    }
+    fs::write(
+        temp.path().join("Example.java"),
+        "record Example(int n) {}\n",
+    )
+    .expect("source");
+    let output = run(&["--release", "8"]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("diagnostics JSON");
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"] == "semantic/unsupported-feature")
+    );
+}
+
+fn assert_host_level_module(
+    temp: &TempDir,
+    module: &str,
+    extra: &[&str],
+    status: i32,
+    unsupported: bool,
+) {
+    let output = Command::new(JUX)
+        .current_dir(temp.path())
+        .args([
+            "check",
+            "--project",
+            "model.json",
+            "--module",
+            module,
+            "--format",
+            "json",
+            "--preset",
+            "minimal",
+        ])
+        .args(extra)
+        .output()
+        .expect("run check");
+    assert_eq!(
+        output.status.code(),
+        Some(status),
+        "{module}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("diagnostics JSON");
+    let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
+    assert_eq!(
+        diagnostics
+            .iter()
+            .any(|d| d["code"] == "semantic/unsupported-feature"),
+        unsupported,
+        "{module}"
+    );
+    assert!(
+        !diagnostics.iter().any(|d| d["code"]
+            .as_str()
+            .is_some_and(|code| code.starts_with("syntax/"))),
+        "{module}"
+    );
+}
+
+#[test]
+fn host_level_module_models_and_unknown_host() {
+    use jux_base::ReleaseTarget;
+    use jux_project::model::{
+        BuildSystemKind, JdkDescriptor, ModelCompleteness, ModuleModel, ProjectModel,
+        SCHEMA_VERSION_V0, SourceRoot, SourceRootKind,
+    };
+    let temp = TempDir::new().expect("temporary directory");
+    let module = |id: &str, jdk: &str, source: &str| {
+        let root = temp.path().join(id);
+        fs::create_dir(&root).expect("module directory");
+        let root = fs::canonicalize(root).expect("canonical module directory");
+        fs::write(root.join("Example.java"), source).expect("source");
+        ModuleModel {
+            id: id.into(),
+            name: id.into(),
+            root: root.clone(),
+            jdk: jdk.into(),
+            source_roots: vec![SourceRoot {
+                path: root,
+                kind: SourceRootKind::Main,
+            }],
+            ..ModuleModel::default()
+        }
+    };
+    let mut release_module = module("release", "21", "record Example(int n) {}\n");
+    release_module.language_level.release = Some(ReleaseTarget::JAVA_8);
+    let model = ProjectModel {
+        schema_version: SCHEMA_VERSION_V0,
+        workspace_root: temp.path().into(),
+        build_system: BuildSystemKind::Detached,
+        completeness: ModelCompleteness::default(),
+        jdks: [
+            (
+                "21".into(),
+                JdkDescriptor {
+                    home: None,
+                    feature: Some(ReleaseTarget::JAVA_21),
+                },
+            ),
+            (
+                "25".into(),
+                JdkDescriptor {
+                    home: None,
+                    feature: Some(ReleaseTarget::JAVA_25),
+                },
+            ),
+            ("unknown".into(), JdkDescriptor::default()),
+        ]
+        .into_iter()
+        .collect(),
+        modules: vec![
+            module("old", "21", "void main() {}\n"),
+            module("new", "25", "void main() {}\n"),
+            module("unknown", "unknown", "void main() {}\n"),
+            release_module,
+        ],
+    };
+    fs::write(
+        temp.path().join("model.json"),
+        serde_json::to_vec(&model).expect("model JSON"),
+    )
+    .expect("write model");
+    assert_host_level_module(&temp, "old", &[], 1, true);
+    assert_host_level_module(&temp, "new", &[], 0, false);
+    assert_host_level_module(&temp, "unknown", &[], 0, false);
+    assert_host_level_module(&temp, "release", &[], 1, true);
+    assert_host_level_module(
+        &temp,
+        "release",
+        &["--source", "21", "--target", "21"],
+        0,
+        false,
+    );
+}
+
+#[test]
 fn malformed_script_metadata_is_a_tool_error() {
     let temp = TempDir::new().expect("temporary directory");
     fs::write(
