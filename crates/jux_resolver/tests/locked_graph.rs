@@ -172,3 +172,101 @@ fn lock_distinguishes_gradle_variant_files_for_same_coordinate() {
         matches!(&graph.runtime[0], ResolvedEntry::ExternalJar { digest, logical_filename, .. } if *digest == runtime && logical_filename == "runtime.jar")
     );
 }
+
+#[test]
+fn artifact_identity_selects_extensions_and_equal_content_aliases() {
+    let temp = tempfile::tempdir().expect("cache");
+    let cas = CasStore::new(temp.path());
+    let first = cas.put_jar_bytes(b"first", None).expect("first");
+    let second = cas.put_jar_bytes(b"second", None).expect("second");
+    let encode = |value: &str| {
+        use std::fmt::Write;
+        value.bytes().fold(String::new(), |mut result, byte| {
+            write!(result, "{byte:02x}").expect("write hex");
+            result
+        })
+    };
+    let selected =
+        |digest, ext, name| format!("pkg:g:a:1@v1:{digest}:{}:{}", encode(ext), encode(name));
+    let mut lock = Lockfile {
+        package: vec![LockPackage {
+            id: "g:a:1".into(),
+            group: "g".into(),
+            artifact: "a".into(),
+            version: "1".into(),
+            artifacts: vec![
+                LockArtifact {
+                    ext: "jar".into(),
+                    sha256: first.to_string(),
+                    logical_filename: Some("one@.jar".into()),
+                    ..LockArtifact::default()
+                },
+                LockArtifact {
+                    ext: "zip".into(),
+                    sha256: second.to_string(),
+                    logical_filename: Some("two.zip".into()),
+                    ..LockArtifact::default()
+                },
+                LockArtifact {
+                    ext: "jar".into(),
+                    sha256: first.to_string(),
+                    logical_filename: Some("other.jar".into()),
+                    ..LockArtifact::default()
+                },
+                LockArtifact {
+                    ext: "jar".into(),
+                    sha256: first.to_string(),
+                    logical_filename: Some("one@.jar".into()),
+                    source: Some("https://other.example".into()),
+                    ..LockArtifact::default()
+                },
+            ],
+            ..LockPackage::default()
+        }],
+        module: vec![LockModule {
+            id: "root".into(),
+            compile: vec![
+                selected(first, "jar", "one@.jar"),
+                "module:between".into(),
+                selected(second, "zip", "two.zip"),
+                selected(first, "jar", "other.jar"),
+                selected(first, "jar", "one@.jar"),
+            ],
+            ..LockModule::default()
+        }],
+        ..Lockfile::default()
+    };
+    let graph = restore_locked_module(&lock, "root", &cas).expect("restore selected identities");
+    assert!(
+        matches!(&graph.compile[0], ResolvedEntry::ExternalJar { digest, logical_filename, .. } if *digest == first && logical_filename == "one@.jar")
+    );
+    assert!(
+        matches!(&graph.compile[1], ResolvedEntry::ModuleOutput { module_id } if module_id == "between")
+    );
+    assert!(
+        matches!(&graph.compile[2], ResolvedEntry::ExternalJar { digest, logical_filename, .. } if *digest == second && logical_filename == "two.zip")
+    );
+    assert!(
+        matches!(&graph.compile[3], ResolvedEntry::ExternalJar { digest, logical_filename, .. } if *digest == first && logical_filename == "other.jar")
+    );
+    assert_eq!(graph.compile[0], graph.compile[4]);
+    for reference in [
+        "pkg:g:a:1".to_owned(),
+        format!("pkg:g:a:1@{first}"),
+        format!("pkg:g:a:1@v1:{first}:zz:00"),
+    ] {
+        lock.module[0].compile = vec![reference];
+        let error = restore_locked_module(&lock, "root", &cas)
+            .expect_err("reject ambiguous or malformed reference")
+            .to_string();
+        assert!(error.contains("regenerate"), "{error}");
+    }
+    lock.package[0].artifacts[2].os = Some("other-os".into());
+    lock.package[0].artifacts[1].os = Some("other-os".into());
+    lock.module[0].compile = vec!["pkg:g:a:1".into()];
+    let graph = restore_locked_module(&lock, "root", &cas)
+        .expect("platform filtering resolves legacy reference");
+    assert!(
+        matches!(&graph.compile[0], ResolvedEntry::ExternalJar { logical_filename, .. } if logical_filename == "one@.jar")
+    );
+}

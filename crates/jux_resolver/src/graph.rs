@@ -2,9 +2,106 @@ use std::path::PathBuf;
 
 use jux_base::Sha256Digest;
 use jux_cache::CasStore;
-use jux_manifest::{LockModule, Lockfile};
+use jux_manifest::{LockArtifact, LockModule, LockPackage, Lockfile};
 
 use crate::ResolveError;
+
+fn hex_encode(value: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for byte in value.bytes() {
+        write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    encoded
+}
+
+fn hex_decode(value: &str) -> Option<String> {
+    if !value.len().is_multiple_of(2)
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let bytes = value
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
+}
+
+pub(crate) fn artifact_reference(
+    id: &str,
+    classifier: Option<&str>,
+    digest: &str,
+    extension: &str,
+    filename: &str,
+) -> String {
+    let prefix = classifier.map_or_else(|| format!("pkg:{id}"), |c| format!("pkg:{id}:{c}"));
+    format!(
+        "{prefix}@v1:{digest}:{}:{}",
+        hex_encode(extension),
+        hex_encode(filename)
+    )
+}
+
+struct Selector {
+    digest: String,
+    extension: Option<String>,
+    filename: Option<String>,
+}
+
+fn parse_reference(entry: &str) -> Result<(&str, Option<Selector>), ResolveError> {
+    let invalid = || {
+        ResolveError::Invalid(format!(
+            "invalid lock entry {entry}; regenerate the lockfile"
+        ))
+    };
+    let reference = entry.strip_prefix("pkg:").ok_or_else(invalid)?;
+    let Some((prefix, suffix)) = reference.rsplit_once('@') else {
+        return Ok((reference, None));
+    };
+    let (digest, extension, filename) = if let Some(tagged) = suffix.strip_prefix("v1:") {
+        let mut parts = tagged.split(':');
+        let digest = parts.next().ok_or_else(invalid)?;
+        let extension = hex_decode(parts.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
+        let filename = hex_decode(parts.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
+        if parts.next().is_some() {
+            return Err(invalid());
+        }
+        (digest, Some(extension), Some(filename))
+    } else {
+        (suffix, None, None)
+    };
+    let parsed: Sha256Digest = digest.parse().map_err(|_| invalid())?;
+    if digest != parsed.to_string() || prefix.is_empty() || prefix.contains('@') {
+        return Err(invalid());
+    }
+    Ok((
+        prefix,
+        Some(Selector {
+            digest: digest.to_owned(),
+            extension,
+            filename,
+        }),
+    ))
+}
+
+fn logical_filename(package: &LockPackage, artifact: &LockArtifact) -> String {
+    artifact.logical_filename.clone().unwrap_or_else(|| {
+        let classifier = artifact
+            .classifier
+            .as_ref()
+            .map_or_else(String::new, |c| format!("-{c}"));
+        format!(
+            "{}-{}{}.{}",
+            package.artifact, package.version, classifier, artifact.ext
+        )
+    })
+}
 
 /// One ordered classpath entry, independent of project-model types.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,14 +252,7 @@ fn restore_module(
                         module_id: id.to_owned(),
                     });
                 }
-                let reference = entry
-                    .strip_prefix("pkg:")
-                    .ok_or_else(|| ResolveError::Invalid(format!("invalid lock entry {entry}")))?;
-                let (reference, selected_digest) = reference
-                    .rsplit_once('@')
-                    .map_or((reference, None), |(reference, digest)| {
-                        (reference, Some(digest))
-                    });
+                let (reference, selector) = parse_reference(entry)?;
                 let (package, classifier) = lock
                     .package
                     .iter()
@@ -179,20 +269,41 @@ fn restore_module(
                     .ok_or_else(|| {
                         ResolveError::Invalid(format!("unknown locked package {reference}"))
                     })?;
-                let artifact = package
-                    .artifacts
-                    .iter()
-                    .find(|a| {
-                        a.classifier.as_deref() == classifier
-                            && selected_digest.is_none_or(|digest| {
-                                a.sha256.strip_prefix("sha256:").unwrap_or(&a.sha256) == digest
-                            })
-                            && a.os.as_deref().is_none_or(|target| target == os)
-                            && a.arch.as_deref().is_none_or(|target| target == arch)
-                    })
-                    .ok_or_else(|| {
-                        ResolveError::Invalid(format!("no matching artifact for {entry}"))
-                    })?;
+                let mut matches = package.artifacts.iter().filter(|a| {
+                    a.classifier.as_deref() == classifier
+                        && a.os.as_deref().is_none_or(|target| target == os)
+                        && a.arch.as_deref().is_none_or(|target| target == arch)
+                        && selector.as_ref().is_none_or(|selected| {
+                            a.sha256.strip_prefix("sha256:").unwrap_or(&a.sha256) == selected.digest
+                                && selected.extension.as_ref().is_none_or(|ext| &a.ext == ext)
+                                && selected
+                                    .filename
+                                    .as_ref()
+                                    .is_none_or(|name| logical_filename(package, a) == *name)
+                        })
+                });
+                let artifact = matches.next().ok_or_else(|| {
+                    ResolveError::Invalid(format!(
+                        "no matching artifact for {entry}; regenerate the lockfile"
+                    ))
+                })?;
+                let name = logical_filename(package, artifact);
+                if matches.any(|other| {
+                    other.ext != artifact.ext
+                        || other
+                            .sha256
+                            .strip_prefix("sha256:")
+                            .unwrap_or(&other.sha256)
+                            != artifact
+                                .sha256
+                                .strip_prefix("sha256:")
+                                .unwrap_or(&artifact.sha256)
+                        || logical_filename(package, other) != name
+                }) {
+                    return Err(ResolveError::Invalid(format!(
+                        "ambiguous artifact for {entry}; regenerate the lockfile"
+                    )));
+                }
                 let digest: Sha256Digest = artifact
                     .sha256
                     .strip_prefix("sha256:")
@@ -209,19 +320,10 @@ fn restore_module(
                     }
                     verified.insert(digest);
                 }
-                let classifier = artifact
-                    .classifier
-                    .as_ref()
-                    .map_or_else(String::new, |c| format!("-{c}"));
                 Ok(ResolvedEntry::ExternalJar {
                     path: cas.jar_path(digest),
                     digest,
-                    logical_filename: artifact.logical_filename.clone().unwrap_or_else(|| {
-                        format!(
-                            "{}-{}{}.{}",
-                            package.artifact, package.version, classifier, artifact.ext
-                        )
-                    }),
+                    logical_filename: name,
                 })
             })
             .collect()

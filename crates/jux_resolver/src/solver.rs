@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
-    fmt::Write,
-};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use jux_cache::{CasStore, JuxDirs};
 use jux_manifest::{
@@ -513,6 +510,8 @@ fn role_graph(
                     size: artifact.size,
                     optional: dep.optional,
                     logical_filename: Some(artifact.logical_filename),
+                    source: Some(format!("system:{system_path}")),
+                    repository_id: None,
                     url: None,
                     coordinate: None,
                 }],
@@ -566,14 +565,13 @@ fn role_graph(
                 _ => vec![(client.artifact(&coord, &spec)?, None)],
             };
             for (artifact, gradle_file) in files {
-                let mut reference = dep
-                    .classifier
-                    .as_ref()
-                    .map_or_else(|| format!("pkg:{id}"), |c| format!("pkg:{id}:{c}"));
-                if gradle_file.is_some() {
-                    write!(reference, "@{}", artifact.sha256)
-                        .expect("writing to a String cannot fail");
-                }
+                let reference = crate::graph::artifact_reference(
+                    &id,
+                    dep.classifier.as_deref(),
+                    &artifact.sha256.to_string(),
+                    &extension,
+                    &artifact.logical_filename,
+                );
                 order.push(pending.order.clone());
                 references.push(reference);
                 entries.push(ResolvedEntry::ExternalJar {
@@ -586,14 +584,22 @@ fn role_graph(
                     group: coord.group.clone(),
                     artifact: coord.artifact.clone(),
                     version: coord.version.clone(),
-                    source: artifact.repository,
-                    repository_id: Some(artifact.repository_id),
+                    source: artifact.repository.clone(),
+                    repository_id: Some(artifact.repository_id.clone()),
                     artifacts: Vec::new(),
                     dependencies: Vec::new(),
                 });
                 let sha256 = artifact.sha256.to_string();
                 if !package.artifacts.iter().any(|a| {
-                    a.ext == extension && a.classifier == dep.classifier && a.sha256 == sha256
+                    a.ext == extension
+                        && a.classifier == dep.classifier
+                        && a.sha256 == sha256
+                        && a.logical_filename.as_deref() == Some(&artifact.logical_filename)
+                        && a.url.as_deref() == gradle_file.map(|(_, file)| file.url.as_str())
+                        && a.coordinate.as_deref()
+                            == gradle_file.map(|(target, _)| target.to_string()).as_deref()
+                        && a.source.as_deref() == Some(&artifact.repository)
+                        && a.repository_id.as_deref() == Some(&artifact.repository_id)
                 }) {
                     package.artifacts.push(LockArtifact {
                         ext: extension.clone(),
@@ -604,6 +610,8 @@ fn role_graph(
                         size: artifact.size,
                         optional: dep.optional,
                         logical_filename: Some(artifact.logical_filename),
+                        source: Some(artifact.repository),
+                        repository_id: Some(artifact.repository_id),
                         url: gradle_file.map(|(_, file)| file.url.clone()),
                         coordinate: gradle_file.map(|(target, _)| target.to_string()),
                     });
@@ -1098,13 +1106,7 @@ fn lock_target(
         for package in resolution.packages {
             if let Some(existing) = packages.get_mut(&package.id) {
                 for artifact in package.artifacts {
-                    if !existing.artifacts.iter().any(|a| {
-                        a.ext == artifact.ext
-                            && a.classifier == artifact.classifier
-                            && a.os == artifact.os
-                            && a.arch == artifact.arch
-                            && a.sha256 == artifact.sha256
-                    }) {
+                    if !existing.artifacts.contains(&artifact) {
                         existing.artifacts.push(artifact);
                     }
                 }
@@ -1218,7 +1220,16 @@ pub fn ensure_locked_artifacts(
             if cas.has_verified_jar(digest)? {
                 continue;
             }
-            if let Some(path) = package.source.strip_prefix("system:") {
+            let source = artifact.source.as_deref().unwrap_or(&package.source);
+            let repository_id = if artifact.source.is_some() {
+                artifact.repository_id.as_ref()
+            } else {
+                artifact
+                    .repository_id
+                    .as_ref()
+                    .or(package.repository_id.as_ref())
+            };
+            if let Some(path) = source.strip_prefix("system:") {
                 let file = std::fs::File::open(path)?;
                 cas.put_jar_reader(file, Some(digest))?;
                 continue;
@@ -1229,14 +1240,11 @@ pub fn ensure_locked_artifacts(
                     package.id
                 )));
             }
-            let key = (package.source.clone(), package.repository_id.clone());
+            let key = (source.to_owned(), repository_id.cloned());
             if !clients.contains_key(&key) {
                 let repo = Repository {
-                    id: package
-                        .repository_id
-                        .clone()
-                        .unwrap_or_else(|| "locked".into()),
-                    url: package.source.clone(),
+                    id: repository_id.cloned().unwrap_or_else(|| "locked".into()),
+                    url: source.to_owned(),
                     releases: true,
                     snapshots: true,
                 };

@@ -775,3 +775,103 @@ fn gradle_constraints_apply_to_other_branches_without_installing_artifacts() {
         "{error}"
     );
 }
+
+fn artifact_identity_fixture(root: &Path) -> (LoadedWorkspace, Lockfile) {
+    let a = root.join("repo-a");
+    let b = root.join("repo-b");
+    let group = "artifact.identity.fixture";
+    publish(&a, group, "item", "1", "");
+    let b_dir = b.join("artifact/identity/fixture/item/1");
+    fs::create_dir_all(&b_dir).expect("create second repository");
+    for (name, bytes) in [
+        ("item-1.zip", b"zip bytes".as_slice()),
+        ("item-1-special.jar", b"classified bytes".as_slice()),
+    ] {
+        let path = b_dir.join(name);
+        fs::write(&path, bytes).expect("write artifact");
+        fs::write(
+            format!("{}.sha256", path.display()),
+            Sha256Digest::hash(bytes).to_string(),
+        )
+        .expect("write checksum");
+    }
+    let project = root.join("project");
+    fs::create_dir(&project).expect("create workspace");
+    fs::write(project.join("jux.toml"), format!("[workspace]\nmembers=['jar', 'zip', 'classified']\n[[repositories]]\nid='a'\nurl='{}'\n[[repositories]]\nid='b'\nurl='{}'\n", file_url(&a), file_url(&b))).expect("write workspace");
+    for (module, extra) in [
+        ("jar", ""),
+        ("zip", ", ext='zip'"),
+        ("classified", ", classifier='special'"),
+    ] {
+        let dir = project.join(module);
+        fs::create_dir(&dir).expect("create module");
+        fs::write(dir.join("jux.toml"), format!("[package]\nname='{module}'\n[dependencies]\n'{group}:item'={{ version='1'{extra} }}\n")).expect("write module");
+    }
+    let workspace = LoadedWorkspace::load(&project).expect("load workspace");
+    let dirs = JuxDirs::from_root(root.join("resolve-home")).expect("isolated cache");
+    let lock = jux_resolver::resolve_workspace(&workspace, &dirs).expect("resolve workspace");
+    let lock = Lockfile::from_toml(&lock.to_toml().expect("serialize lock")).expect("reload lock");
+    (workspace, lock)
+}
+
+#[test]
+fn artifact_identity_extensions_restore_selected_files() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let (_, lock) = artifact_identity_fixture(temp.path());
+    let dirs = JuxDirs::from_root(temp.path().join("resolve-home")).expect("cache");
+    let cas = CasStore::new(dirs.cas_dir());
+    for (module, filename) in [
+        ("jar", "item-1.jar"),
+        ("zip", "item-1.zip"),
+        ("classified", "item-1-special.jar"),
+    ] {
+        let graph =
+            jux_resolver::restore_locked_module(&lock, module, &cas).expect("restore module");
+        assert_eq!(names(&graph.compile), [filename], "{module}");
+        assert_eq!(names(&graph.runtime), [filename], "{module}");
+    }
+}
+
+#[test]
+fn artifact_identity_origin_replays_from_each_repository() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let (_, lock) = artifact_identity_fixture(temp.path());
+    let dirs = JuxDirs::from_root(temp.path().join("cold-home")).expect("isolated cold cache");
+    jux_resolver::ensure_locked_artifacts(&lock, &dirs, false).expect("replay both repositories");
+    jux_resolver::ensure_locked_artifacts(&lock, &dirs, true).expect("replay offline");
+    let cas = CasStore::new(dirs.cas_dir());
+    for (module, filename, bytes) in [
+        ("jar", "item-1.jar", b"jar item 1".as_slice()),
+        ("zip", "item-1.zip", b"zip bytes".as_slice()),
+        (
+            "classified",
+            "item-1-special.jar",
+            b"classified bytes".as_slice(),
+        ),
+    ] {
+        let graph =
+            jux_resolver::restore_locked_module(&lock, module, &cas).expect("restore cold fill");
+        assert_eq!(names(&graph.runtime), [filename], "{module}");
+        match &graph.runtime[0] {
+            ResolvedEntry::ExternalJar { digest, .. } => {
+                assert_eq!(*digest, Sha256Digest::hash(bytes));
+            }
+            ResolvedEntry::ModuleOutput { .. } => panic!("expected artifact"),
+        }
+    }
+    let classified = temp
+        .path()
+        .join("repo-b/artifact/identity/fixture/item/1/item-1-special.jar");
+    fs::write(&classified, b"tampered").expect("corrupt classified artifact");
+    let corrupt = JuxDirs::from_root(temp.path().join("corrupt-home")).expect("empty cache");
+    assert!(
+        jux_resolver::ensure_locked_artifacts(&lock, &corrupt, false).is_err(),
+        "checksum mismatch must fail"
+    );
+    fs::remove_file(classified).expect("remove classified artifact");
+    let empty = JuxDirs::from_root(temp.path().join("missing-home")).expect("empty cache");
+    assert!(
+        jux_resolver::ensure_locked_artifacts(&lock, &empty, false).is_err(),
+        "missing artifact must fail"
+    );
+}

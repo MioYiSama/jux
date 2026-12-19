@@ -126,6 +126,33 @@ fn lock_sorting_does_not_reorder_search_paths() {
 }
 
 #[test]
+fn lock_artifact_origin_round_trips_and_old_locks_load() {
+    let mut lock = Lockfile {
+        package: vec![LockPackage {
+            id: "g:a:1".into(),
+            artifacts: vec![LockArtifact {
+                ext: "jar".into(),
+                sha256: "abc".into(),
+                source: Some("https://example.com/repo".into()),
+                repository_id: Some("alternate".into()),
+                ..LockArtifact::default()
+            }],
+            ..LockPackage::default()
+        }],
+        ..Lockfile::default()
+    };
+    let text = lock.to_toml().expect("serialize origin");
+    assert_eq!(Lockfile::from_toml(&text).expect("reload origin"), lock);
+    lock.package[0].artifacts[0].source = None;
+    lock.package[0].artifacts[0].repository_id = None;
+    let old = lock.to_toml().expect("serialize legacy artifact");
+    assert_eq!(
+        Lockfile::from_toml(&old).expect("load legacy artifact"),
+        lock
+    );
+}
+
+#[test]
 fn script_header_parsing_and_credentials() {
     let source = "/// jux\n/// java = '29'\n/// dependencies = [\n///   'g:a:1',\n/// ]\n///\nvoid main() {}\n";
     let header = ScriptHeader::parse(source)
