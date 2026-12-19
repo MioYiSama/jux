@@ -1,5 +1,7 @@
 //! Incremental Java compilation with clean staging and ordered dependency fingerprints.
 
+mod change_stamp;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -143,12 +145,22 @@ pub struct BuildResult {
     abis: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Fingerprint {
     size: u64,
     modified_secs: u64,
     modified_nanos: u32,
+    stamp: Option<change_stamp::ChangeStamp>,
     hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OutputMetadata {
+    path: PathBuf,
+    size: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
+    stamp: Option<change_stamp::ChangeStamp>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -159,9 +171,9 @@ struct State {
     abi: String,
     outputs: Vec<PathBuf>,
     #[serde(default)]
-    output_metadata: Vec<(PathBuf, u64, u64, u32)>,
+    output_metadata: Vec<OutputMetadata>,
     #[serde(default)]
-    generated_metadata: Vec<(PathBuf, u64, u64, u32)>,
+    generated_metadata: Vec<OutputMetadata>,
 }
 
 fn invalid(message: impl Into<String>) -> BuildError {
@@ -172,7 +184,7 @@ fn state_namespace(id: &str, root: &Path) -> jux_cache::rkyv_cache::CacheNamespa
     name.push('\0');
     name.push_str(id);
     jux_cache::rkyv_cache::CacheNamespace::new(
-        *b"BLDSTAT1",
+        *b"BLDSTAT2",
         jux_base::Digest::hash(name.as_bytes()),
     )
 }
@@ -276,8 +288,11 @@ fn fingerprint(
     let outside_race = std::time::SystemTime::now()
         .duration_since(metadata.modified()?)
         .is_ok_and(|age| age >= std::time::Duration::from_secs(1));
+    let mut stamp = change_stamp::capture(path, &metadata);
     let existing = previous.get(path).filter(|old| {
         outside_race
+            && stamp.is_some()
+            && old.stamp == stamp
             && old.size == metadata.len()
             && old.modified_secs == time.as_secs()
             && old.modified_nanos == time.subsec_nanos()
@@ -288,6 +303,14 @@ fn fingerprint(
         let bytes = fs::read(path)?;
         stats.files_hashed += 1;
         stats.bytes_read += bytes.len() as u64;
+        let after = fs::metadata(path)?;
+        if stamp.is_none()
+            || stamp != change_stamp::capture(path, &after)
+            || metadata.len() != after.len()
+            || metadata.modified()? != after.modified()?
+        {
+            stamp = None;
+        }
         blake3::hash(&bytes).to_hex().to_string()
     };
     next.insert(
@@ -296,6 +319,7 @@ fn fingerprint(
             size: metadata.len(),
             modified_secs: time.as_secs(),
             modified_nanos: time.subsec_nanos(),
+            stamp,
             hash: hash.clone(),
         },
     );
@@ -382,7 +406,7 @@ fn output_paths(root: &Path, stats: &mut BuildWorkloadStats) -> Result<Vec<PathB
 fn tree_metadata(
     root: &Path,
     stats: &mut BuildWorkloadStats,
-) -> Result<Vec<(PathBuf, u64, u64, u32)>, BuildError> {
+) -> Result<Vec<OutputMetadata>, BuildError> {
     let mut files = Vec::new();
     collect(root, stats, &mut files)?;
     files.sort();
@@ -399,7 +423,13 @@ fn tree_metadata(
                 .strip_prefix(root)
                 .map_err(|e| invalid(e.to_string()))?
                 .to_path_buf();
-            Ok((rel, metadata.len(), time.as_secs(), time.subsec_nanos()))
+            Ok(OutputMetadata {
+                path: rel,
+                size: metadata.len(),
+                modified_secs: time.as_secs(),
+                modified_nanos: time.subsec_nanos(),
+                stamp: change_stamp::capture(&path, &metadata),
+            })
         })
         .collect()
 }
@@ -837,7 +867,7 @@ fn build_module(
         .join("target/jux/state")
         .join(format!("{id}.rkyv"));
     let namespace = state_namespace(&id, &root);
-    let state: State = jux_cache::rkyv_cache::read(&state_path, namespace, |bytes| {
+    let mut state: State = jux_cache::rkyv_cache::read(&state_path, namespace, |bytes| {
         rkyv::from_bytes::<Vec<u8>, rkyv::rancor::Error>(bytes)
     })?
     .and_then(|b| serde_json::from_slice(&b).ok())
@@ -929,9 +959,15 @@ fn build_module(
         && !state.abi.is_empty()
         && output.is_dir()
         && generated.is_dir()
+        && current.iter().all(|entry| entry.stamp.is_some())
+        && current_generated.iter().all(|entry| entry.stamp.is_some())
         && current == state.output_metadata
         && current_generated == state.generated_metadata
     {
+        if state.files != next.files {
+            state.files = next.files;
+            write_state(&state_path, namespace, &state)?;
+        }
         result.stats.cache_hits += 1;
         if module
             .classpath

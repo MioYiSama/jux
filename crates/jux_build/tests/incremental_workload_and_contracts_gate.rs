@@ -137,6 +137,186 @@ fn hot_build_avoids_io_and_abi_controls_downstream_recompilation() {
 }
 
 #[test]
+fn same_stat_input_constant() {
+    for replace in [false, true] {
+        let tmp = tempfile::tempdir().expect("workspace");
+        let root = tmp.path();
+        let upstream = root.join("up");
+        let downstream = root.join("down");
+        fs::create_dir_all(upstream.join("src")).expect("upstream source");
+        fs::create_dir_all(downstream.join("src")).expect("downstream source");
+        let source = upstream.join("src/Library.java");
+        let first = "public class Library { public static final int VALUE=1; }";
+        let second = "public class Library { public static final int VALUE=2; }";
+        write_old(&source, first, 1);
+        write_old(
+            &downstream.join("src/Client.java"),
+            "public class Client { int x=Library.VALUE; }",
+            1,
+        );
+        let plan = BuildPlan {
+            modules: vec![
+                module("up", &upstream, vec![]),
+                module(
+                    "down",
+                    &downstream,
+                    vec![PathEntry::Module { id: "up".into() }],
+                ),
+            ],
+        };
+        let jdk = jdk();
+        let dirs = JuxDirs::from_root(root.join("home")).expect("dirs");
+        assert_eq!(
+            build(&plan, &jdk, None, &dirs)
+                .expect("cold")
+                .stats
+                .javac_modules_invoked,
+            2
+        );
+        write_old(&source, first, 1);
+        let unchanged = build(&plan, &jdk, None, &dirs).expect("identical rewrite");
+        assert_eq!(unchanged.stats.javac_modules_invoked, 0);
+        assert!(unchanged.stats.bytes_read > 0, "changed stamp must rehash");
+        let hot = build(&plan, &jdk, None, &dirs).expect("hot after rewrite");
+        assert_eq!(
+            (hot.stats.javac_modules_invoked, hot.stats.bytes_read),
+            (0, 0)
+        );
+        let before = fs::metadata(&source).expect("before metadata");
+        if replace {
+            let replacement = upstream.join("src/replacement");
+            write_old(&replacement, second, 1);
+            fs::rename(replacement, &source).expect("replace source");
+        } else {
+            write_old(&source, second, 1);
+        }
+        let after = fs::metadata(&source).expect("after metadata");
+        assert_eq!(
+            (before.len(), before.modified().expect("before mtime")),
+            (after.len(), after.modified().expect("after mtime"))
+        );
+        let changed = build(&plan, &jdk, None, &dirs).expect("changed build");
+        assert_eq!(
+            changed.stats.javac_modules_invoked, 2,
+            "constant edit must rebuild both modules"
+        );
+        assert!(changed.stats.bytes_read > 0, "real edit must read content");
+        let hot = build(&plan, &jdk, None, &dirs).expect("hot after constant edit");
+        assert_eq!(
+            (hot.stats.javac_modules_invoked, hot.stats.bytes_read),
+            (0, 0)
+        );
+        let class = fs::read(downstream.join("target/classes/Client.class")).expect("client class");
+        let clean_dirs = JuxDirs::from_root(root.join("clean-home")).expect("clean dirs");
+        fs::remove_dir_all(upstream.join("target")).expect("remove upstream target");
+        fs::remove_dir_all(downstream.join("target")).expect("remove downstream target");
+        assert_eq!(
+            build(&plan, &jdk, None, &clean_dirs)
+                .expect("clean build")
+                .stats
+                .javac_modules_invoked,
+            2
+        );
+        assert_eq!(
+            class,
+            fs::read(downstream.join("target/classes/Client.class")).expect("clean class")
+        );
+        let hot = build(&plan, &jdk, None, &clean_dirs).expect("hot");
+        assert_eq!(
+            (hot.stats.javac_modules_invoked, hot.stats.bytes_read),
+            (0, 0)
+        );
+    }
+}
+
+#[test]
+fn missing_stamp_and_legacy_state_are_not_trusted() {
+    let tmp = tempfile::tempdir().expect("workspace");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).expect("source directory");
+    let source = root.join("src/A.java");
+    write_old(&source, "public class A {}", 1);
+    let plan = BuildPlan {
+        modules: vec![module("app", root, vec![])],
+    };
+    let dirs = JuxDirs::from_root(root.join("home")).expect("dirs");
+    let jdk = jdk();
+    build(&plan, &jdk, None, &dirs).expect("cold build");
+    let id = format!("{}-main", blake3::hash(b"app").to_hex());
+    let state_path = root.join("target/jux/state").join(format!("{id}.rkyv"));
+    let mut name = fs::canonicalize(root)
+        .expect("canonical root")
+        .to_string_lossy()
+        .into_owned();
+    name.push('\0');
+    name.push_str(&id);
+    let digest = jux_base::Digest::hash(name.as_bytes());
+    let namespace = jux_cache::rkyv_cache::CacheNamespace::new(*b"BLDSTAT2", digest);
+    let read_state = || {
+        let bytes = jux_cache::rkyv_cache::read(&state_path, namespace, |bytes| {
+            rkyv::from_bytes::<Vec<u8>, rkyv::rancor::Error>(bytes)
+        })
+        .expect("read state")
+        .expect("state exists");
+        serde_json::from_slice::<serde_json::Value>(&bytes).expect("state json")
+    };
+    let write = |state: &serde_json::Value, namespace| {
+        let json = serde_json::to_vec(state).expect("serialize state");
+        let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&json).expect("archive state");
+        jux_cache::rkyv_cache::write(&state_path, namespace, &archive).expect("write state");
+    };
+    let mut state = read_state();
+    for file in state["files"].as_object_mut().expect("files").values_mut() {
+        file["stamp"] = serde_json::Value::Null;
+    }
+    write(&state, namespace);
+    let missing = build(&plan, &jdk, None, &dirs).expect("missing source stamp");
+    assert!(
+        missing.stats.bytes_read > 0,
+        "missing source stamp must rehash"
+    );
+    assert_eq!(missing.stats.javac_modules_invoked, 0);
+    let hot = build(&plan, &jdk, None, &dirs).expect("hot after rehash");
+    assert_eq!(
+        (hot.stats.javac_modules_invoked, hot.stats.bytes_read),
+        (0, 0)
+    );
+    let class = root.join("target/classes/A.class");
+    let original = fs::read(&class).expect("original class");
+    let damage = || {
+        let modified = fs::metadata(&class)
+            .expect("class metadata")
+            .modified()
+            .expect("mtime");
+        let mut bytes = original.clone();
+        bytes[0] ^= 1;
+        fs::write(&class, bytes).expect("damage class");
+        File::options()
+            .write(true)
+            .open(&class)
+            .expect("open class")
+            .set_times(FileTimes::new().set_modified(modified))
+            .expect("restore mtime");
+    };
+    damage();
+    let mut state = read_state();
+    state["output_metadata"].as_array_mut().expect("outputs")[0]["stamp"] = serde_json::Value::Null;
+    write(&state, namespace);
+    build(&plan, &jdk, None, &dirs).expect("missing output stamp");
+    assert_eq!(fs::read(&class).expect("restored class"), original);
+    let state = read_state();
+    damage();
+    let legacy = jux_cache::rkyv_cache::CacheNamespace::new(*b"BLDSTAT1", digest);
+    write(&state, legacy);
+    let rebuilt = build(&plan, &jdk, None, &dirs).expect("legacy state");
+    assert!(
+        rebuilt.stats.bytes_read > 0,
+        "legacy state must not reuse fingerprints"
+    );
+    assert_eq!(fs::read(&class).expect("restored legacy class"), original);
+}
+
+#[test]
 fn automatic_module_name_is_preserved_through_cas_for_compile_and_run() {
     let tmp = tempfile::tempdir().expect("workspace");
     let root = tmp.path();
