@@ -251,6 +251,116 @@ fn analyze(snapshot: &jux_sema::AnalysisSnapshot, file: &InputFile) -> CheckedFi
     }
 }
 
+fn normalize_path(path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let absolute = std::path::absolute(path)?;
+    let mut ancestor = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match dunce::canonicalize(ancestor) {
+            Ok(existing) => {
+                let mut normalized = existing.clone();
+                for component in missing.iter().rev() {
+                    normalized.push(component);
+                }
+                return Ok((normalized, existing));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = ancestor
+                    .file_name()
+                    .context("missing path has no normal component")?;
+                missing.push(name.to_os_string());
+                ancestor = ancestor
+                    .parent()
+                    .context("missing path has no existing ancestor")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+struct ModuleOwners {
+    roots: Vec<(PathBuf, (u8, usize), usize)>,
+}
+
+impl ModuleOwners {
+    fn new(model: &ProjectModel) -> Result<Self> {
+        let mut roots = Vec::new();
+        for (index, module) in model.modules.iter().enumerate() {
+            for (kind, root) in module
+                .source_roots
+                .iter()
+                .map(|root| (1, &root.path))
+                .chain(std::iter::once((0, &module.root)))
+            {
+                let root = normalize_path(&model.workspace_root.join(root))?.0;
+                let score = (kind, root.components().count());
+                roots.push((root, score, index));
+            }
+        }
+        Ok(Self { roots })
+    }
+
+    fn owner(&self, model: &ProjectModel, path: &Path, selected: Option<&str>) -> Result<usize> {
+        let mut best: Option<((u8, usize), usize)> = None;
+        let mut ambiguous = false;
+        for (root, score, index) in &self.roots {
+            if path.starts_with(root) {
+                match best {
+                    Some((previous, other)) if previous == *score && other != *index => {
+                        ambiguous = true;
+                    }
+                    Some((previous, _)) if previous >= *score => {}
+                    _ => {
+                        best = Some((*score, *index));
+                        ambiguous = false;
+                    }
+                }
+            }
+        }
+        if ambiguous {
+            bail!("{} belongs to multiple project modules", path.display());
+        }
+        let index = match best {
+            Some((_, index)) => index,
+            None if model.modules.len() == 1 => 0,
+            None => bail!("{} has no unambiguous project module", path.display()),
+        };
+        if selected.is_some_and(|id| model.modules[index].id != id) {
+            bail!("{} does not belong to the selected module", path.display());
+        }
+        Ok(index)
+    }
+}
+
+fn apply_script_header(
+    args: &CheckArgs,
+    model: &mut ProjectModel,
+    owners: &ModuleOwners,
+    script: Option<&jux_manifest::ScriptHeader>,
+) -> Result<Option<usize>> {
+    let Some(header) = script else {
+        return Ok(None);
+    };
+    let path = args
+        .lint
+        .stdin_filename
+        .as_ref()
+        .or(args.lint.paths.first())
+        .context("script has no input path")?;
+    let identity = normalize_path(path)?.0;
+    let index = owners.owner(model, &identity, args.module.as_deref())?;
+    if let Some(release) = &header.release {
+        model.modules[index].language_level.release = Some(release.parse()?);
+    } else if header.preview {
+        let feature = model
+            .jdks
+            .get(&model.modules[index].jdk)
+            .and_then(|jdk| jdk.feature);
+        model.modules[index].language_level.release = feature;
+    }
+    Ok(Some(index))
+}
+
 pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
     if args.lint.list_rules {
         return lint_cmd::run(&args.lint);
@@ -292,14 +402,11 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
         .first()
         .or(args.lint.stdin_filename.as_ref())
         .map_or(Path::new("."), PathBuf::as_path);
-    // A stdin filename need not exist; discover from its nearest existing parent.
+    let (_, discovery_ancestor) = normalize_path(discovery)?;
     let discovery = if discovery.exists() {
         discovery
     } else {
-        discovery
-            .parent()
-            .filter(|p| p.exists())
-            .unwrap_or(Path::new("."))
+        &discovery_ancestor
     };
     let mut model = if args.sync && script.is_none() {
         sync::sync(discovery, jdk)?
@@ -308,17 +415,8 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
     } else {
         discover::discover(discovery, args.project.as_deref(), jdk)?
     };
-    if let Some(header) = &script {
-        if let Some(release) = &header.release {
-            model.modules[0].language_level.release = Some(release.parse()?);
-        } else if header.preview {
-            let feature = model
-                .jdks
-                .get(&model.modules[0].jdk)
-                .and_then(|jdk| jdk.feature);
-            model.modules[0].language_level.release = feature;
-        }
-    }
+    let owners = ModuleOwners::new(&model)?;
+    let script_owner = apply_script_header(args, &mut model, &owners, script.as_ref())?;
     let script_missing = script
         .as_ref()
         .is_some_and(|header| !header.dependencies.is_empty() || !header.boms.is_empty())
@@ -338,11 +436,18 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
         };
         writeln!(io::stderr().lock(), "note: partial project model: {detail}")?;
     }
-    let (mut host, views) = create_host(args, &model, script.as_ref(), script_source.as_deref())?;
+    let (mut host, views) = create_host(
+        args,
+        &model,
+        script.as_ref(),
+        script_source.as_deref(),
+        script_owner,
+    )?;
     let selected = selected_files(args, &model)?;
     let files = register_files(
         args,
         &model,
+        &owners,
         selected,
         &views,
         &mut host,
@@ -368,6 +473,7 @@ fn create_host(
     model: &ProjectModel,
     script: Option<&jux_manifest::ScriptHeader>,
     script_source: Option<&str>,
+    script_owner: Option<usize>,
 ) -> Result<(AnalysisHost, Vec<jux_sema::CompilationViewInput>)> {
     let dirs = JuxDirs::discover()?;
     let script_graph = if args.sync {
@@ -392,9 +498,12 @@ fn create_host(
     };
     let mut host = AnalysisHost::new(Some(dirs.stubs_cache_dir()));
     let mut views = Vec::new();
-    for module in &model.modules {
+    for (index, module) in model.modules.iter().enumerate() {
         let mut view = compilation_view(args, model, module)?;
-        if let Some(graph) = &script_graph {
+        if let Some(graph) = script_graph
+            .as_ref()
+            .filter(|_| script_owner == Some(index))
+        {
             view.classpath
                 .extend(graph.compile.iter().filter_map(|entry| match entry {
                     jux_resolver::ResolvedEntry::ExternalJar { path, .. } => Some(path.clone()),
@@ -410,14 +519,24 @@ fn create_host(
             });
             view.complete = view.host_release.is_some();
         }
-        if script.as_ref().is_some_and(|header| header.preview)
-            && args.experimental_channel.is_none()
-        {
-            if view.host_release.is_some_and(|host| host != view.release) {
+        if script_owner == Some(index) && script.is_some_and(|header| header.preview) {
+            if view
+                .host_release
+                .is_some_and(|host| host != view.release || host != view.source_level)
+            {
                 bail!("preview requires the selected JDK's own release");
             }
-            view.spec_channel =
-                SpecChannel::experimental("preview", format!("jdk-{}", view.release))?;
+            if args.experimental_channel.is_none() {
+                view.spec_channel =
+                    SpecChannel::experimental("preview", format!("jdk-{}", view.release))?;
+            }
+            if !view
+                .compiler_options
+                .iter()
+                .any(|option| option == "--enable-preview")
+            {
+                view.compiler_options.push("--enable-preview".into());
+            }
         }
         views.push(host.add_module(view));
     }
@@ -431,7 +550,11 @@ fn select_paths(
 ) -> Result<Vec<PathBuf>> {
     let roots: Vec<PathBuf> = modules
         .iter()
-        .flat_map(|m| m.source_roots.iter().map(|r| r.path.clone()))
+        .flat_map(|m| {
+            m.source_roots
+                .iter()
+                .map(|r| model.workspace_root.join(&r.path))
+        })
         .filter(|p| p.exists())
         .collect();
     let default_roots = [PathBuf::from(".")];
@@ -454,19 +577,6 @@ fn select_paths(
     } else {
         collect(&args.lint.paths, args.lint.fix, args.lint.threads)?
     };
-    if args.module.is_some() && !args.lint.paths.is_empty() {
-        for path in &selected {
-            let absolute = fs::canonicalize(path)?;
-            let owner = model
-                .modules
-                .iter()
-                .filter(|module| absolute.starts_with(&module.root))
-                .max_by_key(|module| module.root.components().count());
-            if owner.is_none_or(|module| Some(&module.id) != args.module.as_ref()) {
-                bail!("{} does not belong to the selected module", path.display());
-            }
-        }
-    }
     Ok(selected)
 }
 
@@ -478,6 +588,7 @@ struct Files {
 fn register_files(
     args: &CheckArgs,
     model: &ProjectModel,
+    owners: &ModuleOwners,
     selected: Vec<PathBuf>,
     views: &[jux_sema::CompilationViewInput],
     host: &mut AnalysisHost,
@@ -486,13 +597,27 @@ fn register_files(
     let mut all_roots: Vec<_> = model
         .modules
         .iter()
-        .flat_map(|m| m.source_roots.iter().map(|r| r.path.clone()))
+        .flat_map(|m| {
+            m.source_roots
+                .iter()
+                .map(|r| model.workspace_root.join(&r.path))
+        })
         .filter(|p| p.exists())
         .collect();
     let selected_ids: HashSet<_> = selected
         .iter()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-        .collect();
+        .map(|p| normalize_path(p).map(|(path, _)| path))
+        .collect::<Result<_>>()?;
+    let stdin_identity = args
+        .lint
+        .stdin_filename
+        .as_ref()
+        .map(|path| -> Result<_> {
+            let identity = normalize_path(path)?.0;
+            let owner = owners.owner(model, &identity, args.module.as_deref())?;
+            Ok((identity, owner))
+        })
+        .transpose()?;
     all_roots.extend(selected);
     let all = if all_roots.is_empty() {
         Vec::new()
@@ -502,29 +627,25 @@ fn register_files(
     let mut inputs = Vec::new();
     let mut other_files = Vec::new();
     for path in all {
-        let absolute = fs::canonicalize(&path)?;
-        if args
-            .lint
-            .stdin_filename
+        let absolute = normalize_path(&path)?.0;
+        if stdin_identity
             .as_ref()
-            .and_then(|path| fs::canonicalize(path).ok())
-            .as_ref()
-            == Some(&absolute)
+            .is_some_and(|(identity, _)| identity == &absolute)
         {
             continue;
         }
-        let index = model
-            .modules
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| absolute.starts_with(&m.root))
-            .max_by_key(|(_, m)| m.root.components().count())
-            .map_or(0, |(i, _)| i);
+        let is_selected = selected_ids.contains(&absolute);
+        let selector = if is_selected {
+            args.module.as_deref()
+        } else {
+            None
+        };
+        let index = owners.owner(model, &absolute, selector)?;
         let text =
             fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
         u32::try_from(text.len()).context("Java source is larger than 4 GiB")?;
         let id = host.try_add_file(views[index], path.clone(), Arc::from(text))?;
-        if selected_ids.contains(&absolute) {
+        if is_selected {
             inputs.push(InputFile {
                 config: config_for(&args.lint, &path)?,
                 path,
@@ -537,11 +658,10 @@ fn register_files(
     if let Some(path) = &args.lint.stdin_filename {
         let text = stdin_source.context("stdin source was not read")?;
         u32::try_from(text.len()).context("Java source is larger than 4 GiB")?;
-        let module_index = model
-            .modules
-            .iter()
-            .position(|module| args.module.as_ref().is_none_or(|id| &module.id == id))
-            .context("no matching project module")?;
+        let module_index = stdin_identity
+            .as_ref()
+            .context("stdin identity was not resolved")?
+            .1;
         let id = host.try_add_file(views[module_index], path.clone(), Arc::from(text))?;
         inputs.push(InputFile {
             config: config_for(&args.lint, path)?,

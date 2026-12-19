@@ -204,6 +204,394 @@ fn project_module_selection_and_invalid_platform_options_are_reported() {
     );
 }
 
+fn compare_disk_and_stdin(temp: &TempDir, source: &[u8]) {
+    let run = |stdin: bool| {
+        let mut command = Command::new(JUX);
+        command.current_dir(temp.path()).args([
+            "check",
+            "--project",
+            "model.json",
+            "--format",
+            "json",
+        ]);
+        if stdin {
+            command
+                .args(["--stdin-filename", "b/B.java"])
+                .stdin(Stdio::piped());
+        } else {
+            command.arg("b/B.java");
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start check");
+        if stdin {
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(source)
+                .expect("write stdin");
+        }
+        child.wait_with_output().expect("wait for check")
+    };
+    let disk = run(false);
+    let stdin = run(true);
+    let disk_report: Value = serde_json::from_slice(&disk.stdout).expect("disk JSON");
+    let stdin_report: Value = serde_json::from_slice(&stdin.stdout).expect("stdin JSON");
+    assert_eq!(disk_report["summary"]["checked_files"], 1);
+    assert_eq!(stdin_report["summary"]["checked_files"], 1);
+    assert_eq!(
+        stdin.status.code(),
+        disk.status.code(),
+        "stdin: {}",
+        String::from_utf8_lossy(&stdin.stdout)
+    );
+    let mut mismatch = Command::new(JUX)
+        .current_dir(temp.path())
+        .args([
+            "check",
+            "--project",
+            "model.json",
+            "--module",
+            "a",
+            "--stdin-filename",
+            "b/B.java",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start mismatch check");
+    mismatch
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(source)
+        .expect("write stdin");
+    let output = mismatch.wait_with_output().expect("wait for check");
+    assert_eq!(output.status.code(), Some(2), "mismatch must be rejected");
+    assert_eq!(
+        disk.status.code(),
+        Some(0),
+        "disk: {}",
+        String::from_utf8_lossy(&disk.stdout)
+    );
+    assert!(
+        !disk_report["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"] == "semantic/unsupported-feature")
+    );
+    assert!(
+        !stdin_report["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"] == "semantic/unsupported-feature")
+    );
+}
+
+fn check_paths(
+    temp: &TempDir,
+    model: &jux_project::model::ProjectModel,
+    source: &[u8],
+    invoke: &impl Fn(&str, &[u8], &[&str]) -> std::process::Output,
+) {
+    let virtual_path = temp.path().join("b/missing/deeper/B.java");
+    for reverse in [false, true] {
+        let mut reordered = model.clone();
+        if reverse {
+            reordered.modules.reverse();
+        }
+        fs::write(
+            temp.path().join("model.json"),
+            serde_json::to_vec(&reordered).expect("model JSON"),
+        )
+        .expect("write model");
+        compare_disk_and_stdin(temp, source);
+        for path in [
+            "b/B.java",
+            "b/missing/deeper/B.java",
+            virtual_path.to_str().expect("path UTF-8"),
+        ] {
+            let output = invoke(path, source, &[]);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+            assert_eq!(report["summary"]["checked_files"], 1);
+            assert!(
+                !report["diagnostics"]
+                    .as_array()
+                    .expect("diagnostics")
+                    .iter()
+                    .any(|d| d["code"] == "semantic/unsupported-feature")
+            );
+        }
+    }
+    assert!(!virtual_path.exists());
+    assert!(!temp.path().join("b/missing").exists());
+    let old_level = invoke("a/A.java", source, &[]);
+    assert_eq!(old_level.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&old_level.stdout).expect("JSON");
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"] == "semantic/unsupported-feature")
+    );
+    let mut nested = model.clone();
+    nested.modules[0].root = ".".into();
+    nested.modules[0].source_roots[0].path = ".".into();
+    nested.modules[1].root = "b".into();
+    nested.modules[1].source_roots[0].path = "b".into();
+    fs::write(
+        temp.path().join("model.json"),
+        serde_json::to_vec(&nested).expect("model JSON"),
+    )
+    .expect("write model");
+    let output = invoke("b/B.java", source, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert!(
+        !report["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"] == "semantic/unsupported-feature")
+    );
+    fs::write(
+        temp.path().join("model.json"),
+        serde_json::to_vec(&model).expect("model JSON"),
+    )
+    .expect("write model");
+}
+
+fn check_script_and_fix(
+    temp: &TempDir,
+    model: &jux_project::model::ProjectModel,
+    source: &[u8],
+    invoke: &impl Fn(&str, &[u8], &[&str]) -> std::process::Output,
+) {
+    assert_eq!(
+        invoke("b/B.java", source, &["--module", "missing"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let fixed = invoke(
+        "b/B.java",
+        b"class B { long n = 7l; }\n",
+        &[
+            "--fix",
+            "--preset",
+            "minimal",
+            "--select",
+            "suspicious/lowercase-long-suffix",
+        ],
+    );
+    assert_eq!(
+        fixed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fixed.stdout).contains("7L"));
+    assert_eq!(
+        fs::read(temp.path().join("b/B.java")).expect("disk source"),
+        source
+    );
+    let script = b"/// jux\n/// release = \"8\"\n///\nrecord B(int value) {}\n";
+    let output = invoke("b/B.java", script, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"] == "semantic/unsupported-feature")
+    );
+    let script_new = b"/// jux\n/// release = \"21\"\n///\nrecord A(int value) {}\n";
+    let output = invoke("a/A.java", script_new, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(report["summary"]["checked_files"], 1);
+    assert!(
+        !report["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"] == "semantic/unsupported-feature")
+    );
+    let mut empty = model.clone();
+    empty.modules.clear();
+    fs::write(
+        temp.path().join("model.json"),
+        serde_json::to_vec(&empty).expect("model JSON"),
+    )
+    .expect("write model");
+    let output = invoke("b/B.java", script, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+}
+
+#[test]
+fn module_owner_stdin_uses_owning_module_language_level() {
+    use jux_project::model::{
+        BuildSystemKind, JdkDescriptor, ModelCompleteness, ModuleModel, ProjectModel,
+        SCHEMA_VERSION_V0, SourceRoot, SourceRootKind,
+    };
+
+    let temp = TempDir::new().expect("temporary directory");
+    let module = |id: &str, release: &str| {
+        let root = temp.path().join(id);
+        fs::create_dir_all(&root).expect("module directory");
+        let mut module = ModuleModel {
+            id: id.into(),
+            name: id.into(),
+            root: root.clone(),
+            jdk: "default".into(),
+            source_roots: vec![SourceRoot {
+                path: root,
+                kind: SourceRootKind::Main,
+            }],
+            ..ModuleModel::default()
+        };
+        module.language_level.release = Some(release.parse().expect("release"));
+        module
+    };
+    let model = ProjectModel {
+        schema_version: SCHEMA_VERSION_V0,
+        workspace_root: temp.path().into(),
+        build_system: BuildSystemKind::Jux,
+        completeness: ModelCompleteness::default(),
+        jdks: [("default".into(), JdkDescriptor::default())]
+            .into_iter()
+            .collect(),
+        modules: vec![module("a", "8"), module("b", "21")],
+    };
+    fs::write(
+        temp.path().join("model.json"),
+        serde_json::to_vec(&model).expect("model JSON"),
+    )
+    .expect("write model");
+    let source = b"record B(int value) {}\n";
+    fs::write(temp.path().join("b/B.java"), source).expect("write source");
+    compare_disk_and_stdin(&temp, source);
+    let invoke = |path: &str, source: &[u8], extra: &[&str]| {
+        let mut child = Command::new(JUX)
+            .current_dir(temp.path())
+            .args([
+                "check",
+                "--project",
+                "model.json",
+                "--stdin-filename",
+                path,
+                "--format",
+                "json",
+            ])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start check");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(source)
+            .expect("write stdin");
+        child.wait_with_output().expect("wait for check")
+    };
+    check_paths(&temp, &model, source, &invoke);
+    check_script_and_fix(&temp, &model, source, &invoke);
+}
+
+#[test]
+fn module_owner_rejects_equal_source_roots_in_either_order() {
+    use jux_project::model::{
+        BuildSystemKind, JdkDescriptor, ModelCompleteness, ModuleModel, ProjectModel,
+        SCHEMA_VERSION_V0, SourceRoot, SourceRootKind,
+    };
+    let temp = TempDir::new().expect("temporary directory");
+    fs::write(temp.path().join("Shared.java"), "class Shared {}\n").expect("source");
+    let module = |id: &str| ModuleModel {
+        id: id.into(),
+        name: id.into(),
+        root: temp.path().join(id),
+        jdk: "default".into(),
+        source_roots: vec![SourceRoot {
+            path: temp.path().into(),
+            kind: SourceRootKind::Main,
+        }],
+        ..ModuleModel::default()
+    };
+    let mut model = ProjectModel {
+        schema_version: SCHEMA_VERSION_V0,
+        workspace_root: temp.path().into(),
+        build_system: BuildSystemKind::Jux,
+        completeness: ModelCompleteness::default(),
+        jdks: [("default".into(), JdkDescriptor::default())]
+            .into_iter()
+            .collect(),
+        modules: vec![module("a"), module("b")],
+    };
+    for _ in 0..2 {
+        fs::write(
+            temp.path().join("model.json"),
+            serde_json::to_vec(&model).expect("model"),
+        )
+        .expect("write model");
+        for selector in [None, Some("a")] {
+            let mut command = Command::new(JUX);
+            command.current_dir(temp.path()).args([
+                "check",
+                "--project",
+                "model.json",
+                "--format",
+                "json",
+            ]);
+            if let Some(id) = selector {
+                command.args(["--module", id]);
+            }
+            let output = command.arg("Shared.java").output().expect("run check");
+            assert_eq!(output.status.code(), Some(2));
+            assert_eq!(output.stdout, [] as [u8; 0]);
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("belongs to multiple project modules")
+            );
+        }
+        model.modules.reverse();
+    }
+}
+
 #[test]
 fn malformed_script_metadata_is_a_tool_error() {
     let temp = TempDir::new().expect("temporary directory");
@@ -299,4 +687,213 @@ fn semantic_import_fix_preserves_unicode_and_compiler_errors_fail_check() {
     assert_eq!(invalid.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&invalid.stdout).expect("diagnostics JSON");
     assert!(report["summary"]["error"].as_u64().expect("error count") > 0);
+}
+#[test]
+fn script_preview_opt_in_accepts_compact_unit() {
+    let temp = TempDir::new().expect("temporary directory");
+    let jdk = temp.path().join("jdk");
+    fs::create_dir(&jdk).expect("JDK fixture");
+    fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("JDK release");
+    fs::write(
+        temp.path().join("Script.java"),
+        "/// jux\n/// release = '21'\n/// preview = true\n///\nvoid main() {}\n",
+    )
+    .expect("script");
+    let output = Command::new(JUX)
+        .current_dir(temp.path())
+        .env("JUX_HOME", temp.path().join("home"))
+        .args(["check", "--jdk"])
+        .arg(&jdk)
+        .args(["--format", "json", "Script.java"])
+        .output()
+        .expect("run check");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON diagnostics");
+    assert!(
+        !report.to_string().contains("semantic/unsupported-feature"),
+        "{report}"
+    );
+    assert_eq!(output.status.code(), Some(0), "{report}");
+}
+
+#[test]
+fn script_preview_channel_and_host_controls() {
+    let temp = TempDir::new().expect("temporary directory");
+    let jdk = temp.path().join("jdk");
+    fs::create_dir(&jdk).expect("JDK fixture");
+    fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("JDK release");
+    for (metadata, channel, expected, unsupported) in [
+        ("preview = true", false, 0, false),
+        ("preview = true", true, 0, false),
+        ("preview = false", false, 1, true),
+        ("", false, 1, true),
+        ("", true, 1, true),
+    ] {
+        let source =
+            format!("/// jux\n/// release = '21'\n/// {metadata}\n///\nvoid main() {{}}\n");
+        // An empty metadata line is the terminator, so omit it for the absent flag.
+        let source = if metadata.is_empty() {
+            "/// jux\n/// release = '21'\n///\nvoid main() {}\n".to_owned()
+        } else {
+            source
+        };
+        fs::write(temp.path().join("Script.java"), source).expect("script");
+        let mut command = Command::new(JUX);
+        command
+            .current_dir(temp.path())
+            .env("JUX_HOME", temp.path().join("home"))
+            .args(["check", "--jdk"])
+            .arg(&jdk)
+            .args(["--format", "json"]);
+        if channel {
+            command.args(["--experimental-channel", "preview:fixture"]);
+        }
+        let output = command.arg("Script.java").output().expect("run check");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("JSON diagnostics");
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{metadata:?}, {channel}: {report}"
+        );
+        assert_eq!(
+            report.to_string().contains("semantic/unsupported-feature"),
+            unsupported,
+            "{report}"
+        );
+    }
+    fs::write(
+        temp.path().join("Script.java"),
+        "/// jux\n/// release = '17'\n/// preview = true\n///\nvoid main() {}\n",
+    )
+    .expect("script");
+    for channel in [false, true] {
+        let mut command = Command::new(JUX);
+        command
+            .current_dir(temp.path())
+            .env("JUX_HOME", temp.path().join("home"))
+            .args(["check", "--jdk"])
+            .arg(&jdk)
+            .args(["--format", "json"]);
+        if channel {
+            command.args(["--experimental-channel", "preview:fixture"]);
+        }
+        let output = command.arg("Script.java").output().expect("run check");
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("preview requires"));
+    }
+}
+
+#[test]
+fn script_preview_uses_the_owning_project_module() {
+    use jux_project::model::{
+        BuildSystemKind, JdkDescriptor, ModelCompleteness, ModuleModel, ProjectModel,
+        SCHEMA_VERSION_V0, SourceRoot, SourceRootKind,
+    };
+    let temp = TempDir::new().expect("temporary directory");
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    fs::create_dir_all(&a).expect("module a");
+    fs::create_dir_all(&b).expect("module b");
+    fs::write(
+        b.join("Script.java"),
+        "/// jux\n/// release = '21'\n/// preview = true\n///\nvoid main() {}\n",
+    )
+    .expect("script");
+    let module = |id: &str, root: &std::path::Path| ModuleModel {
+        id: id.into(),
+        name: id.into(),
+        root: root.into(),
+        jdk: id.into(),
+        source_roots: vec![SourceRoot {
+            path: root.into(),
+            kind: SourceRootKind::Main,
+        }],
+        ..ModuleModel::default()
+    };
+    let model = ProjectModel {
+        schema_version: SCHEMA_VERSION_V0,
+        workspace_root: temp.path().into(),
+        build_system: BuildSystemKind::Jux,
+        completeness: ModelCompleteness::default(),
+        jdks: [
+            (
+                "a".into(),
+                JdkDescriptor {
+                    feature: Some("17".parse().expect("release")),
+                    ..JdkDescriptor::default()
+                },
+            ),
+            (
+                "b".into(),
+                JdkDescriptor {
+                    feature: Some("21".parse().expect("release")),
+                    ..JdkDescriptor::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        modules: vec![module("a", &a), module("b", &b)],
+    };
+    fs::write(
+        temp.path().join("model.json"),
+        serde_json::to_vec(&model).expect("model JSON"),
+    )
+    .expect("model");
+    let output = Command::new(JUX)
+        .current_dir(temp.path())
+        .env("JUX_HOME", temp.path().join("home"))
+        .args([
+            "check",
+            "--project",
+            "model.json",
+            "--format",
+            "json",
+            "b/Script.java",
+        ])
+        .output()
+        .expect("run check");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON diagnostics");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{report}; {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !report.to_string().contains("semantic/unsupported-feature"),
+        "{report}"
+    );
+}
+
+#[test]
+fn script_preview_stdin_accepts_compact_unit() {
+    let temp = TempDir::new().expect("temporary directory");
+    let jdk = temp.path().join("jdk");
+    fs::create_dir(&jdk).expect("JDK fixture");
+    fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("JDK release");
+    let mut child = Command::new(JUX)
+        .current_dir(temp.path())
+        .env("JUX_HOME", temp.path().join("home"))
+        .args(["check", "--jdk"])
+        .arg(&jdk)
+        .args(["--format", "json", "--stdin-filename", "Script.java"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start check");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"/// jux\n/// release = '21'\n/// preview = true\n///\nvoid main() {}\n")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for check");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON diagnostics");
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    assert!(
+        !report.to_string().contains("semantic/unsupported-feature"),
+        "{report}"
+    );
 }
