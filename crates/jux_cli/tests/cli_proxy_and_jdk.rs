@@ -136,6 +136,127 @@ fn proxy_probe_child() {
     std::process::exit(37);
 }
 
+fn config_fixture(command: &str) -> (Fixture, PathBuf, &'static str) {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.home).expect("create isolated home");
+    let (path, original) = match command {
+        "pin" => (
+            fixture.project.join("jux.toml"),
+            "[toolchain]\njdk = '11'\n",
+        ),
+        "use" => (fixture.home.join("config.toml"), "default_jdk = '11'\n"),
+        _ => unreachable!(),
+    };
+    (fixture, path, original)
+}
+
+fn assert_config_rejected(fixture: &Fixture, command: &str, path: &Path) {
+    let output = fixture.jdk(&[command, "21"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&*path.to_string_lossy()),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn config_destination_regular_and_absent() {
+    for command in ["pin", "use"] {
+        let (fixture, path, _) = config_fixture(command);
+        assert_ok(&fixture.jdk(&[command, "21"]));
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read created config")
+                .contains("21")
+        );
+        assert_ok(&fixture.jdk(&[command, "21"]));
+        fs::write(
+            &path,
+            if command == "pin" {
+                "[toolchain]\njdk = '11'\n"
+            } else {
+                "default_jdk = '11'\n"
+            },
+        )
+        .expect("write config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("set custom mode");
+        }
+        assert_ok(&fixture.jdk(&[command, "21"]));
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read updated config")
+                .contains("21")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path)
+                    .expect("stat config")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+        }
+    }
+}
+
+#[test]
+fn config_destination_readonly_and_directory() {
+    for command in ["pin", "use"] {
+        let (fixture, path, original) = config_fixture(command);
+        fs::write(&path, original).expect("write config");
+        let permissions = fs::metadata(&path).expect("stat config").permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).expect("set readonly");
+        let output = fixture.jdk(&[command, "21"]);
+        fs::set_permissions(&path, permissions).expect("restore permissions");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&*path.to_string_lossy()),
+            "{output:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read config"), original);
+        fs::remove_file(&path).expect("remove config");
+        fs::create_dir(&path).expect("create directory destination");
+        assert_config_rejected(&fixture, command, &path);
+        assert!(path.is_dir());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_destination_symlinks() {
+    use std::os::unix::fs::symlink;
+    for command in ["pin", "use"] {
+        for dangling in [false, true] {
+            let (fixture, path, original) = config_fixture(command);
+            let target = fixture.root.path().join("target.toml");
+            if !dangling {
+                fs::write(&target, original).expect("write target");
+            }
+            symlink(&target, &path).expect("create symlink");
+            assert_config_rejected(&fixture, command, &path);
+            assert!(
+                fs::symlink_metadata(&path)
+                    .expect("stat link")
+                    .file_type()
+                    .is_symlink()
+            );
+            if dangling {
+                assert!(!target.exists());
+            } else {
+                assert_eq!(fs::read_to_string(&target).expect("read target"), original);
+            }
+        }
+    }
+}
+
 #[test]
 fn pin_preserves_unrelated_toml() {
     let fixture = Fixture::new();

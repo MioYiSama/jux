@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -283,6 +284,7 @@ impl JdkManager {
         let _: ToolchainRequest = spec.parse()?;
         let path = self.dirs.config_file();
         let _guard = FileLockGuard::acquire(path.with_extension("lock"))?;
+        let permissions = config_permissions(&path)?;
         let mut value: toml::Value = match fs::read_to_string(&path) {
             Ok(s) => toml::from_str(&s)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Value::Table(Table::new()),
@@ -292,7 +294,11 @@ impl JdkManager {
             .as_table_mut()
             .ok_or_else(|| JdkError::Invalid("configuration is not a table".into()))?
             .insert("default_jdk".into(), toml::Value::String(spec.into()));
-        index::atomic_write(&path, toml::to_string_pretty(&value)?.as_bytes())
+        publish_config(
+            &path,
+            toml::to_string_pretty(&value)?.as_bytes(),
+            permissions,
+        )
     }
 
     /// Pins a toolchain in a project's `jux.toml`, preserving other settings.
@@ -304,6 +310,7 @@ impl JdkManager {
         let path = project.join("jux.toml");
         fs::create_dir_all(project)?;
         let _guard = FileLockGuard::acquire_project_config(&path)?;
+        let permissions = config_permissions(&path)?;
         let original = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -344,7 +351,7 @@ impl JdkManager {
         if updated == original && path.exists() {
             return Ok(());
         }
-        index::atomic_write(&path, updated.as_bytes())
+        publish_config(&path, updated.as_bytes(), permissions)
     }
 
     /// Resolves a toolchain locally, without network or async runtime initialization.
@@ -529,6 +536,49 @@ impl JdkManager {
         }
         Ok(path)
     }
+}
+
+fn config_permissions(path: &Path) -> Result<Option<fs::Permissions>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let permissions = metadata.permissions();
+    if !metadata.is_file() || permissions.readonly() {
+        return Err(JdkError::Invalid(format!(
+            "{} is not a writable regular file",
+            path.display()
+        )));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    Ok(Some(permissions))
+}
+
+fn publish_config(path: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| JdkError::Invalid("invalid path".into()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    if let Some(permissions) = permissions {
+        file.as_file().set_permissions(permissions)?;
+        file.as_file().sync_all()?;
+        if config_permissions(path)?.is_none() {
+            return Err(JdkError::Invalid(format!(
+                "{} no longer exists",
+                path.display()
+            )));
+        }
+        file.persist(path).map_err(|error| error.error)?;
+    } else {
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path).map_err(|error| error.error)?;
+    }
+    Ok(())
 }
 
 fn compiler_path(home: &Path) -> PathBuf {
