@@ -303,6 +303,79 @@ fn named_modules_respect_qualified_exports() {
 }
 
 #[test]
+fn direct_source_visibility_does_not_follow_dependency_edges() {
+    let mut host = AnalysisHost::default();
+    let module_c = host.add_module(CompilationView {
+        module_id: "c".into(),
+        complete: true,
+        ..CompilationView::default()
+    });
+    host.add_file(
+        module_c,
+        "c/C.java".into(),
+        Arc::from("package c; public class C {}"),
+    );
+    let module_b = host.add_module(CompilationView {
+        module_id: "b".into(),
+        dependencies: vec!["c".into()],
+        complete: true,
+        ..CompilationView::default()
+    });
+    let b_file = host.add_file(
+        module_b,
+        "b/B.java".into(),
+        Arc::from("package b; import c.C; class B { C c; }"),
+    );
+    let transitive = host.add_module(CompilationView {
+        module_id: "transitive".into(),
+        dependencies: vec!["b".into()],
+        complete: true,
+        ..CompilationView::default()
+    });
+    let direct = host.add_module(CompilationView {
+        module_id: "direct".into(),
+        dependencies: vec!["b".into()],
+        source_visibility: jux_sema::SourceVisibility::Direct,
+        complete: true,
+        ..CompilationView::default()
+    });
+    let listed = host.add_module(CompilationView {
+        module_id: "listed".into(),
+        dependencies: vec!["b".into(), "c".into()],
+        source_visibility: jux_sema::SourceVisibility::Direct,
+        complete: true,
+        ..CompilationView::default()
+    });
+    let source = Arc::from("import c.C; class User { C c; }");
+    let transitive_file = host.add_file(
+        transitive,
+        "transitive/User.java".into(),
+        Arc::clone(&source),
+    );
+    let direct_file = host.add_file(direct, "direct/User.java".into(), Arc::clone(&source));
+    let listed_file = host.add_file(listed, "listed/User.java".into(), source);
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    for (file, unresolved) in [
+        (transitive_file, false),
+        (b_file, false),
+        (direct_file, true),
+        (listed_file, false),
+    ] {
+        let report = session.check_file(file);
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == "semantic/unresolved-import"),
+            unresolved,
+            "{:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
 fn strict_and_incomplete_compilation_views() {
     let text = "import third.party.Widget; class Example { Widget widget; }";
     pass(text);

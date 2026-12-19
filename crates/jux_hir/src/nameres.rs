@@ -23,6 +23,14 @@ pub struct ImportFact {
 
 fn views(db: &dyn SourceDatabase, root: CompilationViewInput) -> Vec<CompilationViewInput> {
     let mut result = vec![root];
+    if root.config(db).source_visibility == jux_db::SourceVisibility::Direct {
+        for &dependency in root.dependencies(db) {
+            if !result.contains(&dependency) {
+                result.push(dependency);
+            }
+        }
+        return result;
+    }
     let mut i = 0;
     while i < result.len() {
         for &dependency in result[i].dependencies(db) {

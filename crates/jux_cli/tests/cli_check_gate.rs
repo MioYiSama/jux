@@ -9,6 +9,285 @@ use tempfile::TempDir;
 
 const JUX: &str = env!("CARGO_BIN_EXE_jux");
 
+fn native_role_workspace() -> TempDir {
+    use jux_manifest::{LoadedWorkspace, LockModule, Lockfile};
+
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    fs::write(
+        root.join("jux.toml"),
+        "[workspace]\nmembers = ['app', 'lib', 'other']\n",
+    )
+    .expect("workspace manifest");
+    for name in ["app", "lib", "other"] {
+        fs::create_dir(root.join(name)).expect("module directory");
+        fs::write(
+            root.join(name).join("jux.toml"),
+            format!("[package]\nname = '{name}'\n"),
+        )
+        .expect("module manifest");
+    }
+    for (path, source) in [
+        (
+            "app/src/main/java/app/Main.java",
+            "package app; public class Main {}\n",
+        ),
+        (
+            "app/src/test/java/app/Use.java",
+            "package app; import lib.TestOnly; class Use { Main main; TestOnly value; }\n",
+        ),
+        (
+            "lib/src/test/java/lib/TestOnly.java",
+            "package lib; public class TestOnly {}\n",
+        ),
+        (
+            "lib/src/main/java/lib/MainOnly.java",
+            "package lib; public class MainOnly {}\n",
+        ),
+        (
+            "other/src/test/java/other/Hidden.java",
+            "package other; public class Hidden {}\n",
+        ),
+        (
+            "app/target/jux/generated-sources/apt/main/gen/GeneratedMain.java",
+            "package gen; public class GeneratedMain {}\n",
+        ),
+        (
+            "app/target/jux/generated-sources/apt/test/gen/GeneratedTest.java",
+            "package gen; public class GeneratedTest {}\n",
+        ),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("source parent")).expect("source directory");
+        fs::write(path, source).expect("source");
+    }
+    let workspace = LoadedWorkspace::load(root).expect("load workspace");
+    let lock = Lockfile {
+        manifest_hash: format!("sha256:{}", workspace.manifest_hash()),
+        module: workspace
+            .modules
+            .iter()
+            .map(|module| LockModule {
+                id: module.id.clone(),
+                compile: if module.id == "app" {
+                    vec!["module:lib".into()]
+                } else {
+                    Vec::new()
+                },
+                test_compile: if module.id == "app" {
+                    vec!["module:lib#test".into()]
+                } else {
+                    Vec::new()
+                },
+                ..LockModule::default()
+            })
+            .collect(),
+        ..Lockfile::default()
+    };
+    lock.save(&root.join("jux.lock")).expect("save lock");
+    temp
+}
+
+#[test]
+fn native_role_classpath_is_detached_from_project_discovery() {
+    let workspace = native_role_workspace();
+    let control = TempDir::new().expect("control directory");
+    let classes = control.path().join("classes");
+    fs::create_dir(&classes).expect("classpath directory");
+    let source = "package app; import lib.TestOnly; class OverrideUse { TestOnly value; }\n";
+    let workspace_dir = workspace.path().join("app/src/test/java/app");
+    fs::write(workspace_dir.join("OverrideUse.java"), source).expect("workspace source");
+    fs::write(control.path().join("OverrideUse.java"), source).expect("control source");
+    let run = |dir: &std::path::Path| {
+        Command::new(JUX)
+            .current_dir(dir)
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--preset",
+                "minimal",
+                "--classpath",
+            ])
+            .arg(&classes)
+            .arg("OverrideUse.java")
+            .output()
+            .expect("run check")
+    };
+    let baseline = run(control.path());
+    assert_ne!(
+        baseline.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    let baseline_json: Value = serde_json::from_slice(&baseline.stdout).expect("control JSON");
+    assert_eq!(baseline_json["summary"]["checked_files"], 1);
+    for malformed in [false, true] {
+        if malformed {
+            fs::write(workspace.path().join("jux-project.json"), "{").expect("malformed model");
+        }
+        let output = run(&workspace_dir);
+        assert_eq!(
+            output.status.code(),
+            baseline.status.code(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).expect("workspace JSON");
+        assert_eq!(report, baseline_json, "malformed model: {malformed}");
+        assert_eq!(
+            output.stderr, baseline.stderr,
+            "malformed model: {malformed}"
+        );
+    }
+}
+
+#[test]
+fn native_role_test_sees_test_dependency_but_main_does_not() {
+    let temp = native_role_workspace();
+    let root = temp.path();
+    let run = |path: &str| {
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["check", "--format", "json", "--preset", "minimal", path])
+            .output()
+            .expect("run check")
+    };
+    let test = run("app/src/test/java/app/Use.java");
+    assert_eq!(
+        test.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+    let implicit = Command::new(JUX)
+        .current_dir(root)
+        .args([
+            "check", "--module", "app", "--format", "json", "--preset", "minimal",
+        ])
+        .output()
+        .expect("implicit module roots");
+    assert_eq!(
+        implicit.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&implicit.stdout),
+        String::from_utf8_lossy(&implicit.stderr)
+    );
+    let report: Value = serde_json::from_slice(&implicit.stdout).expect("implicit JSON");
+    assert_eq!(report["summary"]["checked_files"], 4);
+    fs::write(
+        root.join("app/src/test/java/app/Unrelated.java"),
+        "package app; import other.Hidden; class Unrelated { Hidden value; }\n",
+    )
+    .expect("unrelated test source");
+    let unrelated = run("app/src/test/java/app/Unrelated.java");
+    assert_eq!(
+        unrelated.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&unrelated.stdout),
+        String::from_utf8_lossy(&unrelated.stderr)
+    );
+    assert!(String::from_utf8_lossy(&unrelated.stdout).contains("semantic/unresolved-import"));
+    check_native_role_negatives(root);
+}
+
+fn check_native_role_negatives(root: &std::path::Path) {
+    let run = |path: &str| {
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["check", "--format", "json", "--preset", "minimal", path])
+            .output()
+            .expect("run check")
+    };
+    fs::write(
+        root.join("app/src/main/java/app/Bad.java"),
+        "package app; import lib.TestOnly; class Bad { TestOnly value; }\n",
+    )
+    .expect("main source");
+    let main = run("app/src/main/java/app/Bad.java");
+    assert_eq!(
+        main.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&main.stdout),
+        String::from_utf8_lossy(&main.stderr)
+    );
+    assert!(String::from_utf8_lossy(&main.stdout).contains("semantic/unresolved-import"));
+    fs::write(
+        root.join("app/src/test/java/app/Forbidden.java"),
+        "package app; import lib.MainOnly; class Forbidden { MainOnly value; }\n",
+    )
+    .expect("test negative control");
+    let forbidden = run("app/src/test/java/app/Forbidden.java");
+    assert_eq!(
+        forbidden.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&forbidden.stdout),
+        String::from_utf8_lossy(&forbidden.stderr)
+    );
+    assert!(String::from_utf8_lossy(&forbidden.stdout).contains("semantic/unresolved-import"));
+    fs::write(root.join("app/src/test/java/app/GeneratedUse.java"), "package app; import gen.GeneratedMain; import gen.GeneratedTest; class GeneratedUse { GeneratedMain a; GeneratedTest b; }\n").expect("generated test use");
+    let generated = run("app/src/test/java/app/GeneratedUse.java");
+    assert_eq!(
+        generated.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&generated.stdout),
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    fs::write(
+        root.join("app/src/main/java/app/GeneratedBad.java"),
+        "package app; import gen.GeneratedTest; class GeneratedBad { GeneratedTest value; }\n",
+    )
+    .expect("generated negative control");
+    let generated_main = run("app/src/main/java/app/GeneratedBad.java");
+    assert_eq!(
+        generated_main.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&generated_main.stdout),
+        String::from_utf8_lossy(&generated_main.stderr)
+    );
+    assert!(String::from_utf8_lossy(&generated_main.stdout).contains("semantic/unresolved-import"));
+    let mut child = Command::new(JUX)
+        .current_dir(root)
+        .args([
+            "check",
+            "--module",
+            "app",
+            "--stdin-filename",
+            "app/src/test/java/app/Use.java",
+            "--format",
+            "json",
+            "--preset",
+            "minimal",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start stdin check");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"package app; import lib.TestOnly; class Use { Main main; TestOnly value; }")
+        .expect("write stdin");
+    let stdin = child.wait_with_output().expect("wait for stdin check");
+    assert_eq!(
+        stdin.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&stdin.stdout),
+        String::from_utf8_lossy(&stdin.stderr)
+    );
+}
+
 #[test]
 fn check_output_is_deterministic_across_worker_counts() {
     let temp = TempDir::new().expect("temporary directory");

@@ -4,6 +4,16 @@ use std::{path::PathBuf, sync::Arc};
 
 use jux_base::{Digest, FileId, PlatformApiMode, ReleaseTarget, SpecChannel};
 
+/// Source dependency traversal used for name lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SourceVisibility {
+    /// Follow dependency edges transitively.
+    #[default]
+    Transitive,
+    /// Use only the explicitly listed dependency views.
+    Direct,
+}
+
 /// Ordered, local-only compiler inputs for one build module. Search paths are
 /// deliberately not sets: an earlier class shadows later classes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -40,6 +50,8 @@ pub struct CompilationView {
     pub complete: bool,
     /// Ordered source dependencies identified by build module name.
     pub dependencies: Vec<String>,
+    /// How source dependencies are traversed during name lookup.
+    pub source_visibility: SourceVisibility,
     /// Module-wide default for unannotated reference types.
     pub null_marked: bool,
 }
@@ -63,6 +75,7 @@ impl Default for CompilationView {
             lombok: false,
             complete: false,
             dependencies: Vec::new(),
+            source_visibility: SourceVisibility::Transitive,
             null_marked: false,
         }
     }

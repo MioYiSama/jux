@@ -18,10 +18,10 @@ use jux_diagnostics::{Diagnostic, FileSpan};
 use jux_fmt::{FormatOptions, FormatSession};
 use jux_lint::{LintConfig, LintEngine};
 use jux_project::model::{
-    BuildSystemKind, CompletenessStatus, ModuleModel, ProjectModel, SearchPathEntry,
+    BuildSystemKind, CompletenessStatus, ModuleModel, ProjectModel, SearchPathEntry, SourceRootKind,
 };
 use jux_project::{discover, sync};
-use jux_sema::{AnalysisHost, CompilationView};
+use jux_sema::{AnalysisHost, CompilationView, SourceVisibility};
 
 use crate::file_io;
 use crate::lint_cmd::{self, CheckedFile, LintArgs};
@@ -468,13 +468,35 @@ fn selected_files(args: &CheckArgs, model: &ProjectModel) -> Result<Vec<PathBuf>
     select_paths(args, model, &modules)
 }
 
+struct ModuleViews {
+    main: jux_sema::CompilationViewInput,
+    test: Option<jux_sema::CompilationViewInput>,
+    roots: Vec<(PathBuf, bool)>,
+}
+
+impl ModuleViews {
+    fn for_path(&self, path: &Path) -> jux_sema::CompilationViewInput {
+        let test = self
+            .roots
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .is_some_and(|(_, test)| *test);
+        if test {
+            self.test.unwrap_or(self.main)
+        } else {
+            self.main
+        }
+    }
+}
+
 fn create_host(
     args: &CheckArgs,
     model: &ProjectModel,
     script: Option<&jux_manifest::ScriptHeader>,
     script_source: Option<&str>,
     script_owner: Option<usize>,
-) -> Result<(AnalysisHost, Vec<jux_sema::CompilationViewInput>)> {
+) -> Result<(AnalysisHost, Vec<ModuleViews>)> {
     let dirs = JuxDirs::discover()?;
     let script_graph = if args.sync {
         if let (Some(header), Some(source)) = (script, script_source) {
@@ -538,9 +560,122 @@ fn create_host(
                 view.compiler_options.push("--enable-preview".into());
             }
         }
-        views.push(host.add_module(view));
+        views.push(add_module_views(
+            &mut host,
+            args,
+            model,
+            module,
+            view,
+            script_graph
+                .as_ref()
+                .filter(|_| script_owner == Some(index)),
+        )?);
     }
     Ok((host, views))
+}
+
+fn add_module_views(
+    host: &mut AnalysisHost,
+    args: &CheckArgs,
+    model: &ProjectModel,
+    module: &ModuleModel,
+    mut view: CompilationView,
+    script_graph: Option<&jux_resolver::ResolvedGraph>,
+) -> Result<ModuleViews> {
+    let native = model.build_system == BuildSystemKind::Jux;
+    let has_test = native
+        && (module.test_compilation.is_some()
+            || module
+                .source_roots
+                .iter()
+                .any(|root| root.kind == SourceRootKind::Test));
+    let mut roots = Vec::new();
+    if has_test {
+        let generated_test = module.test_compilation.as_ref().map_or_else(
+            || vec![module.root.join("target/jux/generated-sources/apt/test")],
+            |test| test.generated_roots.clone(),
+        );
+        for root in &module.source_roots {
+            let is_test = root.kind == SourceRootKind::Test
+                || (root.kind == SourceRootKind::Generated && generated_test.contains(&root.path));
+            let path = normalize_path(&model.workspace_root.join(&root.path))?.0;
+            if roots
+                .iter()
+                .any(|(other, role)| *other == path && *role != is_test)
+            {
+                bail!(
+                    "ambiguous overlapping main and test source root {}",
+                    path.display()
+                );
+            }
+            roots.push((path, is_test));
+        }
+    }
+    let test_graph = module
+        .test_compilation
+        .as_ref()
+        .and_then(|test| test.ordered_classpath.as_ref());
+    if native && test_graph.is_some() {
+        view.source_visibility = SourceVisibility::Direct;
+    }
+    let test_view = if has_test {
+        let test_id = format!("{}#test", module.id);
+        if model.modules.iter().any(|other| other.id == test_id) {
+            bail!("internal test view id collision: {test_id}");
+        }
+        let mut test = view.clone();
+        test.module_id = test_id;
+        test.modulepath.clear();
+        test.upgrade_modulepath.clear();
+        if args.classpath.is_none() {
+            test.classpath = test_graph.map_or_else(Vec::new, |graph| paths(graph));
+            if matches!(test.mode, PlatformApiMode::ExplicitBootClasspath) {
+                let mut boot = paths(&module.language_level.boot_classpath);
+                boot.append(&mut test.classpath);
+                test.classpath = boot;
+            }
+            if let Some(graph) = script_graph {
+                test.classpath
+                    .extend(graph.compile.iter().filter_map(|entry| match entry {
+                        jux_resolver::ResolvedEntry::ExternalJar { path, .. } => Some(path.clone()),
+                        jux_resolver::ResolvedEntry::ModuleOutput { .. } => None,
+                    }));
+            }
+        }
+        if let Some(graph) = test_graph {
+            test.dependencies = graph
+                .iter()
+                .filter_map(|entry| match entry {
+                    SearchPathEntry::ModuleOutput { module_id, .. } => Some(module_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            test.source_visibility = SourceVisibility::Direct;
+        } else {
+            test.dependencies = vec![module.id.clone()];
+            test.source_visibility = SourceVisibility::Transitive;
+            test.complete = false;
+            writeln!(
+                io::stderr().lock(),
+                "note: partial test compilation for {}: test graph unavailable; run jux sync",
+                module.id
+            )?;
+        }
+        test.lombok = test.classpath.iter().chain(&test.processor_path).any(|path| {
+            path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().contains("lombok"))
+        }) || script_graph.is_some_and(|graph| graph.compile.iter().chain(&graph.processor).any(|entry| {
+            matches!(entry, jux_resolver::ResolvedEntry::ExternalJar { logical_filename, .. } if logical_filename.to_ascii_lowercase().contains("lombok"))
+        }));
+        Some(host.add_module(test))
+    } else {
+        None
+    };
+    let main = host.add_module(view);
+    Ok(ModuleViews {
+        main,
+        test: test_view,
+        roots,
+    })
 }
 
 fn select_paths(
@@ -590,7 +725,7 @@ fn register_files(
     model: &ProjectModel,
     owners: &ModuleOwners,
     selected: Vec<PathBuf>,
-    views: &[jux_sema::CompilationViewInput],
+    views: &[ModuleViews],
     host: &mut AnalysisHost,
     stdin_source: Option<&str>,
 ) -> Result<Files> {
@@ -644,7 +779,11 @@ fn register_files(
         let text =
             fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
         u32::try_from(text.len()).context("Java source is larger than 4 GiB")?;
-        let id = host.try_add_file(views[index], path.clone(), Arc::from(text))?;
+        let id = host.try_add_file(
+            views[index].for_path(&absolute),
+            path.clone(),
+            Arc::from(text),
+        )?;
         if is_selected {
             inputs.push(InputFile {
                 config: config_for(&args.lint, &path)?,
@@ -658,11 +797,14 @@ fn register_files(
     if let Some(path) = &args.lint.stdin_filename {
         let text = stdin_source.context("stdin source was not read")?;
         u32::try_from(text.len()).context("Java source is larger than 4 GiB")?;
-        let module_index = stdin_identity
+        let (identity, module_index) = stdin_identity
             .as_ref()
-            .context("stdin identity was not resolved")?
-            .1;
-        let id = host.try_add_file(views[module_index], path.clone(), Arc::from(text))?;
+            .context("stdin identity was not resolved")?;
+        let id = host.try_add_file(
+            views[*module_index].for_path(identity),
+            path.clone(),
+            Arc::from(text),
+        )?;
         inputs.push(InputFile {
             config: config_for(&args.lint, path)?,
             path: path.clone(),

@@ -15,7 +15,7 @@ use std::sync::{
 pub use archive::PhysicalArchiveCache;
 pub use input::{
     CompilationView, CompilationViewInput, PhysicalArchiveInput, PhysicalArchiveKind, SourceFile,
-    WorkspaceGraphInput,
+    SourceVisibility, WorkspaceGraphInput,
 };
 pub use queries::{body_green, file_body_greens, file_decl_shape, file_source_map, parse_skeleton};
 

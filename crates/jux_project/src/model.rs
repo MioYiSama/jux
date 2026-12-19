@@ -99,6 +99,50 @@ impl ProjectModel {
             }
         }
         for module in &self.modules {
+            if let Some(test) = &module.test_compilation {
+                for root in &test.generated_roots {
+                    if !module.source_roots.iter().any(|source| {
+                        source.kind == SourceRootKind::Generated && source.path == *root
+                    }) {
+                        return Err(ProjectError::InvalidModel(format!(
+                            "module {:?} references unknown generated test root {}",
+                            module.id,
+                            root.display()
+                        )));
+                    }
+                }
+                for entry in test.ordered_classpath.iter().flatten() {
+                    if let SearchPathEntry::ModuleOutput {
+                        module_id,
+                        classes_dir,
+                        ..
+                    } = entry
+                    {
+                        let (id, is_test) = module_id
+                            .strip_suffix("#test")
+                            .map_or((module_id.as_str(), false), |id| (id, true));
+                        let target = self
+                            .modules
+                            .iter()
+                            .find(|target| target.id == id)
+                            .ok_or_else(|| {
+                                ProjectError::InvalidModel(format!(
+                                    "unknown test classpath module {module_id:?}"
+                                ))
+                            })?;
+                        let expected = if is_test {
+                            &target.output_dirs.test
+                        } else {
+                            &target.output_dirs.main
+                        };
+                        if classes_dir != expected {
+                            return Err(ProjectError::InvalidModel(format!(
+                                "invalid output directory for test classpath module {module_id:?}"
+                            )));
+                        }
+                    }
+                }
+            }
             if !self.jdks.contains_key(&module.jdk) {
                 return Err(ProjectError::InvalidModel(format!(
                     "module {:?} references unknown JDK {:?}",
@@ -206,6 +250,18 @@ pub struct ModuleModel {
     pub ordered_upgrade_modulepath: Vec<SearchPathEntry>,
     /// Annotation processor path, in compiler order.
     pub ordered_processor_path: Vec<SearchPathEntry>,
+    /// Native test compilation, absent from legacy and non-native models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_compilation: Option<TestCompilation>,
+}
+
+/// Native test source associations and, when restored, its ordered classpath.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TestCompilation {
+    /// Generated source roots belonging to the test compilation.
+    pub generated_roots: Vec<PathBuf>,
+    /// Ordered test classpath, absent when the lock graph is unavailable.
+    pub ordered_classpath: Option<Vec<SearchPathEntry>>,
 }
 
 /// Compiler source, target, and platform settings.

@@ -9,6 +9,7 @@ use jux_resolver::ResolvedEntry;
 use crate::model::{
     BuildSystemKind, DependencyScope, LanguageLevel, ModelGap, ModelGapKind, ModuleModel,
     ModuleOutputs, ProjectError, ProjectModel, SearchPathEntry, SourceRoot, SourceRootKind,
+    TestCompilation,
 };
 use crate::sync::SyncError;
 
@@ -95,6 +96,10 @@ fn model_from_workspace(
                 main: module.root.join("target/classes"),
                 test: module.root.join("target/test-classes"),
             },
+            test_compilation: Some(TestCompilation {
+                generated_roots: vec![module.root.join("target/jux/generated-sources/apt/test")],
+                ordered_classpath: None,
+            }),
             ..ModuleModel::default()
         });
     }
@@ -115,13 +120,27 @@ fn restore_workspace_dependencies(
                 let id = model.modules[index].id.clone();
                 match session.restore(&id) {
                     Ok(graph) => {
-                        let paths = convert_entries(model, graph.compile).and_then(|classpath| {
-                            convert_entries(model, graph.processor)
-                                .map(|processors| (classpath, processors))
-                        });
+                        let paths =
+                            convert_entries(model, graph.compile, false).and_then(|classpath| {
+                                let mut test_classpath = vec![SearchPathEntry::ModuleOutput {
+                                    module_id: id.clone(),
+                                    classes_dir: model.modules[index].output_dirs.main.clone(),
+                                    scope: DependencyScope::Compile,
+                                }];
+                                test_classpath.extend(convert_entries(
+                                    model,
+                                    graph.test_compile,
+                                    true,
+                                )?);
+                                convert_entries(model, graph.processor, false)
+                                    .map(|processors| (classpath, test_classpath, processors))
+                            });
                         match paths {
-                            Ok((classpath, processors)) => {
+                            Ok((classpath, test_classpath, processors)) => {
                                 let module = &mut model.modules[index];
+                                if let Some(test) = &mut module.test_compilation {
+                                    test.ordered_classpath = Some(test_classpath);
+                                }
                                 if module.source_roots.iter().any(|source| {
                                     source.kind == SourceRootKind::Main
                                         && source.path.join("module-info.java").is_file()
@@ -182,6 +201,7 @@ fn dependency_gap(
 fn convert_entries(
     model: &ProjectModel,
     entries: Vec<ResolvedEntry>,
+    retain_test_role: bool,
 ) -> Result<Vec<SearchPathEntry>, ProjectError> {
     entries
         .into_iter()
@@ -199,7 +219,11 @@ fn convert_entries(
                         ))
                     })?;
                 Ok(SearchPathEntry::ModuleOutput {
-                    module_id: target.id.clone(),
+                    module_id: if retain_test_role {
+                        module_id.clone()
+                    } else {
+                        target.id.clone()
+                    },
                     classes_dir: if test_target.is_some() {
                         &target.output_dirs.test
                     } else {

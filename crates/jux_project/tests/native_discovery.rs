@@ -44,6 +44,17 @@ fn native_manifest_has_priority_and_missing_lock_is_partial() {
         .expect("discover native project");
     assert_eq!(model.build_system, BuildSystemKind::Jux);
     assert_eq!(model.modules[0].name, "sample");
+    let test = model.modules[0]
+        .test_compilation
+        .as_ref()
+        .expect("test role on partial discovery");
+    assert!(test.ordered_classpath.is_none());
+    assert_eq!(
+        test.generated_roots,
+        [fs::canonicalize(dir.path())
+            .expect("workspace path")
+            .join("target/jux/generated-sources/apt/test")]
+    );
     assert!(
         model.modules[0]
             .source_roots

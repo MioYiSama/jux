@@ -12,7 +12,7 @@ use jux_syntax::Parse;
 use rustc_hash::FxHashMap;
 
 pub use host::{AnalysisHost, AnalysisSnapshot};
-pub use jux_db::{CompilationView, CompilationViewInput, QueryEventKind};
+pub use jux_db::{CompilationView, CompilationViewInput, QueryEventKind, SourceVisibility};
 pub use jux_types::Nullness;
 pub use navigation::{NavigationTarget, ResolvedMethod, ResolvedSymbol, TypeDisplay};
 
