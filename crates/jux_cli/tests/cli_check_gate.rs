@@ -333,6 +333,76 @@ fn check_output_is_deterministic_across_worker_counts() {
 }
 
 #[test]
+fn readme_manifest_checks_local_source() {
+    let readme = include_str!("../../../README.md");
+    let section = readme
+        .split_once("## 构建与依赖管理\n")
+        .expect("native build section")
+        .1
+        .split_once("\n## ")
+        .expect("end of native build section")
+        .0;
+    let mut fences = section.split("```toml\n");
+    fences.next().expect("section before TOML fence");
+    let manifest = fences
+        .next()
+        .expect("README manifest fence")
+        .split_once("\n```")
+        .expect("end of README manifest fence")
+        .0;
+    assert!(fences.next().is_none(), "ambiguous TOML fences");
+
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    let home = root.join("jux-home");
+    fs::create_dir(&home).expect("isolated Jux home");
+    fs::write(root.join("jux.toml"), manifest).expect("write README manifest");
+    let source = root.join("src/main/java/Example.java");
+    fs::create_dir_all(source.parent().expect("source directory"))
+        .expect("create source directory");
+    fs::write(&source, "class Example { long n = 7l; }\n").expect("write source");
+    let run = |args: &[&str]| {
+        Command::new(JUX)
+            .current_dir(root)
+            .env("JUX_HOME", &home)
+            .env_remove("JUX_JDK")
+            .env_remove("JUX_CACHE")
+            .env_remove("JUX_CACHE_DIR")
+            .env_remove("JUX_JDK_INDEX_URL")
+            .args(args)
+            .output()
+            .expect("run check")
+    };
+    let checked = run(&["check", "--format", "json"]);
+    assert_eq!(
+        checked.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let report: Value = serde_json::from_slice(&checked.stdout).expect("JSON output");
+    assert_eq!(report["summary"]["checked_files"], 1);
+    assert_eq!(report["summary"]["total"], 1);
+    assert_eq!(
+        report["diagnostics"][0]["code"],
+        "suspicious/lowercase-long-suffix"
+    );
+    assert_eq!(report["diagnostics"][0]["severity"], "error");
+    let fixed = run(&["check", "--fix"]);
+    assert_eq!(
+        fixed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    assert_eq!(
+        fs::read(&source).expect("read fixed source"),
+        b"class Example { long n = 7L; }\n"
+    );
+    assert!(!root.join("jux.lock").exists(), "check created a lockfile");
+}
+
+#[test]
 fn config_cache_precedence_and_workers() {
     const RULE: &str = "suspicious/lowercase-long-suffix";
     let temp = TempDir::new().expect("temporary directory");
@@ -612,6 +682,182 @@ fn project_module_selection_and_invalid_platform_options_are_reported() {
             .code(),
         Some(2)
     );
+}
+
+struct ImplicitRootsFixture {
+    caller: TempDir,
+    project_dir: TempDir,
+    model: jux_project::model::ProjectModel,
+}
+
+impl ImplicitRootsFixture {
+    fn new(roots: Vec<std::path::PathBuf>) -> Self {
+        use jux_project::model::{
+            BuildSystemKind, JdkDescriptor, ModelCompleteness, ModuleModel, ProjectModel,
+            SCHEMA_VERSION_V0, SourceRoot, SourceRootKind,
+        };
+        let caller = TempDir::new().expect("caller directory");
+        let project_dir = TempDir::new().expect("project directory");
+        let model = ProjectModel {
+            schema_version: SCHEMA_VERSION_V0,
+            workspace_root: project_dir.path().into(),
+            build_system: BuildSystemKind::Jux,
+            completeness: ModelCompleteness::default(),
+            jdks: [("default".into(), JdkDescriptor::default())]
+                .into_iter()
+                .collect(),
+            modules: vec![ModuleModel {
+                id: "app".into(),
+                name: "app".into(),
+                root: project_dir.path().into(),
+                jdk: "default".into(),
+                source_roots: roots
+                    .into_iter()
+                    .map(|path| SourceRoot {
+                        path,
+                        kind: SourceRootKind::Main,
+                    })
+                    .collect(),
+                ..ModuleModel::default()
+            }],
+        };
+        fs::write(
+            caller.path().join("Unrelated.java"),
+            "class Unrelated{ long n=1l; }\n",
+        )
+        .expect("write unrelated source");
+        Self {
+            caller,
+            project_dir,
+            model,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        let project = self.project_dir.path().join("model.json");
+        fs::write(
+            &project,
+            serde_json::to_vec(&self.model).expect("project JSON"),
+        )
+        .expect("write project");
+        Command::new(JUX)
+            .current_dir(self.caller.path())
+            .args(["check", "--project"])
+            .arg(project)
+            .args([
+                "--format",
+                "json",
+                "--preset",
+                "minimal",
+                "--select",
+                "suspicious/lowercase-long-suffix",
+            ])
+            .args(args)
+            .output()
+            .expect("run check")
+    }
+}
+
+fn assert_checked(output: &std::process::Output, count: u64) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("diagnostics JSON");
+    assert_eq!(report["summary"]["checked_files"], count);
+    report
+}
+
+#[test]
+fn implicit_roots_absent_and_undeclared_do_not_check_caller() {
+    for declared in [false, true] {
+        let mut fixture = ImplicitRootsFixture::new(Vec::new());
+        if declared {
+            use jux_project::model::{SourceRoot, SourceRootKind};
+            fixture.model.modules[0].source_roots = ["src/main/java", "src/test/java"]
+                .into_iter()
+                .map(|path| SourceRoot {
+                    path: fixture.project_dir.path().join(path),
+                    kind: SourceRootKind::Main,
+                })
+                .collect();
+        }
+        let unrelated = fixture.caller.path().join("Unrelated.java");
+        let original = fs::read(&unrelated).expect("read unrelated source");
+        for args in [&[][..], &["--fmt", "--fix"][..], &["--module", "app"][..]] {
+            let report = assert_checked(&fixture.run(args), 0);
+            assert_eq!(
+                report["diagnostics"].as_array().expect("diagnostics").len(),
+                0
+            );
+            assert_eq!(
+                fs::read(&unrelated).expect("read unrelated source"),
+                original
+            );
+        }
+        assert_eq!(fixture.run(&["--module", "missing"]).status.code(), Some(2));
+    }
+}
+
+#[test]
+fn implicit_roots_mixed_and_explicit_paths_stay_bounded() {
+    use jux_project::model::{SourceRoot, SourceRootKind};
+
+    let mut fixture = ImplicitRootsFixture::new(Vec::new());
+    let root = fixture.project_dir.path().join("src/main/java");
+    fs::create_dir_all(&root).expect("create source root");
+    let source = root.join("Inside.java");
+    fs::write(&source, "class Inside{ long n=1l; }\n").expect("write source");
+    fixture.model.modules[0].source_roots = [root, fixture.project_dir.path().join("missing")]
+        .into_iter()
+        .map(|path| SourceRoot {
+            path,
+            kind: SourceRootKind::Main,
+        })
+        .collect();
+    let unrelated = fixture.caller.path().join("Unrelated.java");
+    let original = fs::read(&unrelated).expect("read unrelated source");
+    assert_checked(&fixture.run(&["--fmt", "--fix"]), 1);
+    assert_ne!(
+        fs::read(&source).expect("read source"),
+        b"class Inside{ long n=1l; }\n"
+    );
+    assert_eq!(
+        fs::read(&unrelated).expect("read unrelated source"),
+        original
+    );
+    assert_checked(&fixture.run(&["--fix", "Unrelated.java"]), 1);
+    assert_ne!(
+        fs::read(&unrelated).expect("read unrelated source"),
+        original
+    );
+}
+
+#[test]
+fn implicit_roots_detached_checks_cwd_source() {
+    let caller = TempDir::new().expect("caller directory");
+    fs::write(
+        caller.path().join("Only.java"),
+        "class Only { long n = 1l; }\n",
+    )
+    .expect("write source");
+    let output = Command::new(JUX)
+        .current_dir(caller.path())
+        .args([
+            "check",
+            "--format",
+            "json",
+            "--preset",
+            "minimal",
+            "--select",
+            "suspicious/lowercase-long-suffix",
+        ])
+        .output()
+        .expect("run detached check");
+    let report = assert_checked(&output, 1);
+    assert_eq!(report["summary"]["total"], 1);
 }
 
 fn compare_disk_and_stdin(temp: &TempDir, source: &[u8]) {

@@ -263,7 +263,7 @@ impl<'a> Worker<'a> {
         let (fixed, diagnostics) = self.analyze(path, &source)?;
         let source = if let Some(fixed) = fixed {
             if fixed != source {
-                file_io::replace_file_safely(path, fixed.as_bytes())
+                file_io::replace_source_safely(path, source.as_bytes(), fixed.as_bytes())
                     .context("failed to write fixes")?;
             }
             fixed

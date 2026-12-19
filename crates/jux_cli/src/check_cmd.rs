@@ -69,6 +69,7 @@ struct InputFile {
     path: PathBuf,
     id: FileId,
     engine: Arc<LintEngine>,
+    original: Option<Arc<str>>,
 }
 
 fn paths(entries: &[SearchPathEntry]) -> Vec<PathBuf> {
@@ -748,16 +749,15 @@ fn register_files(
         let text =
             fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
         u32::try_from(text.len()).context("Java source is larger than 4 GiB")?;
-        let id = host.try_add_file(
-            views[index].for_path(&absolute),
-            path.clone(),
-            Arc::from(text),
-        )?;
+        let text: Arc<str> = Arc::from(text);
+        let original = (is_selected && args.lint.fix).then(|| Arc::clone(&text));
+        let id = host.try_add_file(views[index].for_path(&absolute), path.clone(), text)?;
         if is_selected {
             inputs.push(InputFile {
                 engine: resolver.resolve(&path)?,
                 path,
                 id,
+                original,
             });
         } else {
             other_files.push((path, id));
@@ -778,6 +778,7 @@ fn register_files(
             engine: resolver.resolve(path)?,
             path: path.clone(),
             id,
+            original: None,
         });
     }
     Ok(Files {
@@ -804,8 +805,15 @@ fn execute(args: &CheckArgs, mut host: AnalysisHost, files: Files) -> Result<Exi
             }
             if args.lint.stdin_filename.is_some() {
                 io::stdout().lock().write_all(source.as_bytes())?;
-            } else if fs::read_to_string(&input.path)? != source {
-                file_io::replace_file_safely(&input.path, source.as_bytes())?;
+            } else {
+                publish_source(
+                    &input.path,
+                    input
+                        .original
+                        .as_deref()
+                        .context("missing original source")?,
+                    &source,
+                )?;
             }
         }
         let snapshot = host.snapshot();
@@ -849,6 +857,14 @@ fn execute(args: &CheckArgs, mut host: AnalysisHost, files: Files) -> Result<Exi
         inputs.len(),
         args.lint.fix && args.lint.stdin_filename.is_some(),
     )
+}
+
+fn publish_source(path: &Path, original: &str, source: &str) -> Result<()> {
+    if original != source {
+        file_io::replace_source_safely(path, original.as_bytes(), source.as_bytes())
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn check_format(formatter: &mut FormatSession, file: &mut CheckedFile) -> Result<()> {
@@ -919,5 +935,37 @@ fn include_references(
                     diagnostics: Vec::new(),
                 }),
         );
+    }
+}
+
+#[cfg(test)]
+mod source_revision_tests {
+    use super::*;
+
+    #[test]
+    fn source_revision_unchanged_proposal_keeps_newer_disk_content() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.java");
+        fs::write(&path, "newer")?;
+        publish_source(&path, "original", "original")?;
+        assert_eq!(fs::read_to_string(&path)?, "newer");
+        Ok(())
+    }
+
+    #[test]
+    fn source_revision_changed_proposal_rejects_conflict() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.java");
+        fs::write(&path, "新しい")?;
+        let error =
+            publish_source(&path, "元の", "修正").expect_err("changed source must conflict");
+        assert!(format!("{error:#}").contains(&path.display().to_string()));
+        let message = format!("{error:#}");
+        assert!(message.contains("source changed"));
+        assert!(!message.contains("元の"));
+        assert!(!message.contains("修正"));
+        assert!(!message.contains("新しい"));
+        assert_eq!(fs::read_to_string(&path)?, "新しい");
+        Ok(())
     }
 }

@@ -12,6 +12,27 @@ pub(crate) fn replace_file_with_writer(
     path: &Path,
     write_content: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    replace_file_impl(path, None, write_content)
+}
+
+pub(crate) fn replace_source_safely(
+    path: &Path,
+    original: &[u8],
+    content: &[u8],
+) -> io::Result<()> {
+    replace_source_with_writer(path, original, content, |file| file.write_all(content))
+}
+
+fn replace_source_with_writer(
+    path: &Path,
+    original: &[u8],
+    content: &[u8],
+    write_content: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    replace_file_impl(path, Some((original, content)), write_content)
+}
+
+fn writable_metadata(path: &Path) -> io::Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Err(io::Error::new(
@@ -25,20 +46,44 @@ pub(crate) fn replace_file_with_writer(
             "target is not a regular file",
         ));
     }
-    let permissions = metadata.permissions();
-    if permissions.readonly() {
+    if metadata.permissions().readonly() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "target file is read-only",
         ));
     }
+    Ok(metadata)
+}
 
+fn replace_file_impl(
+    path: &Path,
+    revision: Option<(&[u8], &[u8])>,
+    write_content: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let permissions = writable_metadata(path)?.permissions();
     // Check write access without truncating; close before replacing on Windows.
     drop(fs::OpenOptions::new().write(true).open(path)?);
     let mut temp = temp_for(path)?;
     write_content(temp.as_file_mut())?;
     temp.as_file_mut().flush()?;
     temp.as_file().set_permissions(permissions)?;
+    if let Some((original, content)) = revision {
+        writable_metadata(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
+        let current = fs::read(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
+        if current == content {
+            return Ok(());
+        }
+        if current != original {
+            return Err(io::Error::other(format!(
+                "{}: source changed since analysis; retry",
+                path.display()
+            )));
+        }
+    }
     temp.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
@@ -60,4 +105,69 @@ fn temp_for(path: &Path) -> io::Result<tempfile::NamedTempFile> {
         .prefix(".jux-write-")
         .suffix(".tmp")
         .tempfile_in(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_revision_conflicts_and_cleans_up() -> io::Result<()> {
+        for replacement in ["newer", "longer change"] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("Test.java");
+            fs::write(&path, "input")?;
+            let error = replace_source_with_writer(&path, b"input", b"fixed", |file| {
+                file.write_all(b"fixed")?;
+                fs::write(&path, replacement)
+            })
+            .expect_err("changed source must conflict");
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert!(error.to_string().contains("source changed"));
+            assert_eq!(fs::read_to_string(&path)?, replacement);
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_revision_missing_cleans_up() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.java");
+        fs::write(&path, "input")?;
+        let error = replace_source_with_writer(&path, b"input", b"fixed", |file| {
+            file.write_all(b"fixed")?;
+            fs::remove_file(&path)
+        })
+        .expect_err("missing source must fail");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn source_revision_matching_input_is_replaced() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.java");
+        fs::write(&path, "input")?;
+        replace_source_safely(&path, b"input", b"fixed")?;
+        assert_eq!(fs::read(&path)?, b"fixed");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn source_revision_already_published_is_kept() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.java");
+        fs::write(&path, "input")?;
+        replace_source_with_writer(&path, b"input", b"fixed", |file| {
+            file.write_all(b"fixed")?;
+            fs::write(&path, "fixed")
+        })?;
+        assert_eq!(fs::read(&path)?, b"fixed");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
 }

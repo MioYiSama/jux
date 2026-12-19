@@ -14,9 +14,9 @@ use ignore::WalkBuilder;
 use jux_fmt::{FormatOptions, FormatSession, StylePreset};
 use similar::TextDiff;
 
-use crate::file_io::replace_file_safely;
+use crate::file_io::replace_source_safely;
 #[cfg(test)]
-use crate::file_io::replace_file_with_writer;
+use crate::file_io::{replace_file_safely, replace_file_with_writer};
 
 /// Format Java source files without a JVM or project model.
 #[derive(Debug, Args)]
@@ -377,7 +377,9 @@ fn process_file(
 
     match mode {
         RunMode::Write => {
-            if let Err(err) = replace_file_safely(path, formatted.output.as_bytes()) {
+            if let Err(err) =
+                replace_source_safely(path, src.as_bytes(), formatted.output.as_bytes())
+            {
                 errors
                     .lock()
                     .expect("errors lock poisoned")
