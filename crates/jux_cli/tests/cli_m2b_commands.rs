@@ -46,6 +46,180 @@ fn credentials_cli_error_is_redacted() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn clean_rejects_member_inside_managed_output() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let child = root.join("target/jux/child");
+    fs::create_dir_all(&child)?;
+    fs::write(
+        root.join("jux.toml"),
+        "[package]\nname = 'root'\n[workspace]\nmembers = ['target/jux/child']\n",
+    )?;
+    fs::write(child.join("jux.toml"), "[package]\nname = 'child'\n")?;
+    fs::write(child.join("sentinel"), "keep")?;
+    let output = Command::new(JUX).current_dir(root).arg("clean").output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            &fs::canonicalize(root.join("target/jux"))?
+                .display()
+                .to_string()
+        )
+    );
+    assert!(stderr.contains(&fs::canonicalize(&child)?.display().to_string()));
+    assert!(child.join("sentinel").exists());
+    Ok(())
+}
+
+#[test]
+fn clean_rejects_later_invalid_target_before_removal() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("target/classes"))?;
+    fs::create_dir(root.join("child"))?;
+    fs::write(
+        root.join("jux.toml"),
+        "[package]\nname = 'root'\n[workspace]\nmembers = ['child']\n",
+    )?;
+    fs::write(root.join("child/jux.toml"), "[package]\nname = 'child'\n")?;
+    fs::write(root.join("child/target"), "not a directory")?;
+    fs::write(root.join("target/classes/sentinel"), "keep")?;
+    let output = Command::new(JUX).current_dir(root).arg("clean").output()?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(root.join("target/classes/sentinel").exists());
+    Ok(())
+}
+
+#[test]
+fn clean_removes_only_managed_directories_and_is_idempotent() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("jux.toml"),
+        "[package]\nname = 'root'\n[workspace]\nmembers = ['child']\n",
+    )?;
+    fs::create_dir_all(root.join("child/target/classes"))?;
+    fs::write(root.join("child/jux.toml"), "[package]\nname = 'child'\n")?;
+    for name in ["classes", "test-classes", "jux", "classes-old", "keep"] {
+        fs::create_dir_all(root.join("target").join(name))?;
+    }
+    for _ in 0..2 {
+        run(Command::new(JUX).current_dir(root).arg("clean"));
+    }
+    for name in ["classes", "test-classes", "jux"] {
+        assert!(!root.join("target").join(name).exists());
+    }
+    for name in ["classes-old", "keep"] {
+        assert!(root.join("target").join(name).exists());
+    }
+    assert!(!root.join("child/target/classes").exists());
+    Ok(())
+}
+
+#[test]
+fn clean_rejects_declared_input_overlaps_across_modules() -> io::Result<()> {
+    for (section, input, existing) in [
+        (
+            "[sources]\nmain = ['target/classes/input']",
+            "target/classes/input",
+            "target/classes/input",
+        ),
+        (
+            "[sources]\nresources = ['../target/classes/input']",
+            "../target/classes/input",
+            "target/classes/input",
+        ),
+        (
+            "[sources]\ntest = ['../target/classes/input']",
+            "../target/classes/input",
+            "target/classes/input",
+        ),
+        (
+            "[sources]\ntest-resources = ['../target/classes/input']",
+            "../target/classes/input",
+            "target/classes/input",
+        ),
+        (
+            "[annotation-processors]\n'example:processor' = { version = '1', extra-inputs = ['../target/classes/input'] }",
+            "../target/classes/input",
+            "target/classes/input",
+        ),
+        ("[sources]\nmain = ['..']", "..", ""),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join(existing))?;
+        fs::create_dir_all(root.join("target/classes"))?;
+        fs::create_dir_all(root.join("child/target/jux"))?;
+        fs::write(root.join("target/classes/sentinel"), "keep")?;
+        fs::write(root.join("child/target/jux/sentinel"), "keep")?;
+        let same_module = !input.starts_with("..");
+        let root_extra = if same_module { section } else { "" };
+        let child_extra = if same_module { "" } else { section };
+        fs::write(
+            root.join("jux.toml"),
+            format!("[package]\nname = 'root'\n[workspace]\nmembers = ['child']\n{root_extra}\n"),
+        )?;
+        fs::write(
+            root.join("child/jux.toml"),
+            format!("[package]\nname = 'child'\n{child_extra}\n"),
+        )?;
+        let output = Command::new(JUX).current_dir(root).arg("clean").output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{section}: {stderr}");
+        let destination = fs::canonicalize(root.join("target/classes"))?;
+        let input_path = fs::canonicalize(root.join(existing))?;
+        assert!(
+            stderr.contains(&destination.display().to_string()),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&input_path.display().to_string()),
+            "{stderr}"
+        );
+        assert!(root.join("target/classes/sentinel").exists(), "{section}");
+        assert!(root.join("child/target/jux/sentinel").exists(), "{section}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_rejects_symlink_destinations_and_resolves_input_aliases() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("jux.toml"), "[package]\nname = 'root'\n")?;
+    fs::create_dir_all(root.join("target/classes"))?;
+    fs::write(root.join("target/classes/sentinel"), "keep")?;
+    fs::create_dir(root.join("outside"))?;
+    symlink(root.join("outside"), root.join("target/jux"))?;
+    let output = Command::new(JUX).current_dir(root).arg("clean").output()?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(root.join("target/classes/sentinel").exists());
+    fs::remove_file(root.join("target/jux"))?;
+    symlink(root.join("target/classes"), root.join("alias"))?;
+    fs::write(
+        root.join("jux.toml"),
+        "[package]\nname = 'root'\n[sources]\nmain = ['alias']\n",
+    )?;
+    let output = Command::new(JUX).current_dir(root).arg("clean").output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            &fs::canonicalize(root.join("target/classes"))?
+                .display()
+                .to_string()
+        )
+    );
+    assert!(root.join("target/classes/sentinel").exists());
+    Ok(())
+}
+
 fn run(command: &mut Command) -> Output {
     let out = command.output().expect("launch command");
     assert!(

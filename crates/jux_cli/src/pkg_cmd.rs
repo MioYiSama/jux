@@ -200,26 +200,92 @@ pub(crate) fn tree(args: &TreeArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn clean() -> Result<ExitCode> {
-    for module in workspace()?.modules {
-        let target = module.root.join("target");
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) => ensure!(
+fn clean_directory_exists(path: &std::path::Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
                 metadata.is_dir(),
                 "refusing to clean non-directory {}",
-                target.display()
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+pub(crate) fn clean() -> Result<ExitCode> {
+    let workspace = workspace()?;
+    let mut inputs = Vec::new();
+    for module in &workspace.modules {
+        let sources = &module.manifest.sources;
+        let paths = sources
+            .main
+            .iter()
+            .chain(&sources.resources)
+            .chain(&sources.test)
+            .chain(&sources.test_resources)
+            .chain(
+                module
+                    .manifest
+                    .annotation_processors
+                    .values()
+                    .flat_map(|p| &p.extra_inputs),
+            );
+        for path in paths {
+            let path = module.root.join(path);
+            match fs::canonicalize(&path) {
+                Ok(path) => inputs.push(path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("cannot resolve input {}", path.display()));
+                }
+            }
+        }
+    }
+    let mut destinations = Vec::new();
+    for module in &workspace.modules {
+        let target = module.root.join("target");
+        if !clean_directory_exists(&target)? {
+            continue;
         }
         for name in ["classes", "test-classes", "jux"] {
             let path = target.join(name);
-            match fs::remove_dir_all(&path) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => {
-                    return Err(error).with_context(|| format!("cannot clean {}", path.display()));
-                }
+            if !clean_directory_exists(&path)? {
+                continue;
+            }
+            let canonical = fs::canonicalize(&path)
+                .with_context(|| format!("cannot resolve {}", path.display()))?;
+            for other in &workspace.modules {
+                ensure!(
+                    !other.root.starts_with(&canonical),
+                    "managed output {} contains module {}",
+                    canonical.display(),
+                    other.root.display()
+                );
+            }
+            for input in &inputs {
+                ensure!(
+                    !input.starts_with(&canonical) && !canonical.starts_with(input),
+                    "managed output {} overlaps input {}",
+                    canonical.display(),
+                    input.display()
+                );
+            }
+            destinations.push((target.clone(), path));
+        }
+    }
+    for (target, path) in destinations {
+        if !clean_directory_exists(&target)? || !clean_directory_exists(&path)? {
+            continue;
+        }
+        match fs::remove_dir_all(&path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot clean {}", path.display()));
             }
         }
     }
