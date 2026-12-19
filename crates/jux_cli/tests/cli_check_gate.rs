@@ -334,7 +334,7 @@ fn check_output_is_deterministic_across_worker_counts() {
 
 #[test]
 fn readme_manifest_checks_local_source() {
-    let readme = include_str!("../../../README.md");
+    let readme = include_str!("../../../README.md").replace("\r\n", "\n");
     let section = readme
         .split_once("## 构建与依赖管理\n")
         .expect("native build section")

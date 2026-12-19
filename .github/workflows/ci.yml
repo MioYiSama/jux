@@ -108,6 +108,21 @@ jobs:
         with:
           gradle-version: "9.9.4"
       - uses: Swatinem/rust-cache@v2
+      - name: Use Google's Maven Central mirror for Maven and Jux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'XML'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-central</id>
+                <mirrorOf>central</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          XML
       - name: Native report validator tests
         if: matrix.os == 'ubuntu-latest'
         run: python3 -B -m unittest discover -s .github/scripts -p test_native_reports.py
