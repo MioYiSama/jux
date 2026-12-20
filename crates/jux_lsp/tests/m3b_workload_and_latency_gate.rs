@@ -105,6 +105,12 @@ fn readiness_and_warm_cache_are_observable() {
             2,
             "both source files must be indexed"
         );
+        for path in &fixture.files {
+            assert!(
+                counters["inferByUri"].get(uri(path)).is_some(),
+                "{label}: missing {path:?} in {counters}"
+            );
+        }
         assert!(
             number(&counters, "classEntriesLoaded") > 0,
             "referenced binary class must resolve: {counters}"

@@ -23,12 +23,14 @@ pub(crate) fn uri(path: &Path) -> String {
 
 pub(crate) struct Fixture {
     pub dir: TempDir,
+    root: PathBuf,
     pub files: Vec<PathBuf>,
 }
 impl Fixture {
     pub(crate) fn new(sources: &[(&str, &str)]) -> Self {
         let dir = TempDir::new().expect("temporary workspace");
-        let root = fs::canonicalize(dir.path()).expect("canonical workspace");
+        // Match the server's URI normalization before comparing module path prefixes on Windows.
+        let root = dunce::canonicalize(dir.path()).expect("canonical workspace");
         let files = sources
             .iter()
             .map(|(name, source)| {
@@ -39,7 +41,7 @@ impl Fixture {
                 path
             })
             .collect();
-        Self { dir, files }
+        Self { dir, root, files }
     }
 }
 
@@ -112,7 +114,7 @@ impl Client {
     ) -> Self {
         let (server, client) = Connection::memory();
         let config = ServerConfig {
-            root: fs::canonicalize(fixture.dir.path()).expect("canonical workspace"),
+            root: fixture.root.clone(),
             cache: cache.to_path_buf(),
             auto_sync: false,
             transport: TransportMode::Stdio,
@@ -132,7 +134,7 @@ impl Client {
             responses: Vec::new(),
             started: Instant::now(),
         };
-        let response = this.request("initialize", json!({"processId":null,"rootUri":uri(&fs::canonicalize(fixture.dir.path()).expect("canonical workspace")),"capabilities":{"workspace":{"workspaceEdit":{"documentChanges":true,"changeAnnotationSupport": if annotations { json!({"groupsOnLabel":true}) } else { Value::Null }}}}}));
+        let response = this.request("initialize", json!({"processId":null,"rootUri":uri(&fixture.root),"capabilities":{"workspace":{"workspaceEdit":{"documentChanges":true,"changeAnnotationSupport": if annotations { json!({"groupsOnLabel":true}) } else { Value::Null }}}}}));
         assert!(response.error.is_none(), "initialize: {response:?}");
         this.notify("initialized", json!({}));
         this
