@@ -6,9 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const SOURCE: &str = include_str!("../../../runtime/javacd/src/dev/jux/javacd/JavacdMain.java");
-const FILE_MANAGER: &str =
-    include_str!("../../../runtime/javacd/src/dev/jux/javacd/CachedCasFileManager.java");
+const SOURCE: &str = include_str!("../java/dev/jux/javacd/JavacdMain.java");
+const FILE_MANAGER: &str = include_str!("../java/dev/jux/javacd/CachedCasFileManager.java");
 #[derive(Serialize, Deserialize)]
 struct Metadata {
     token: [u8; 32],

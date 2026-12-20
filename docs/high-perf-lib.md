@@ -40,7 +40,7 @@
 3. **严格区分 `mmap` 与 `fs::read` 的粒度边界（防 `SIGBUS` 与 TLB 开销）**：
    - `mmap` **仅允许**用于**内容寻址、写临时文件 + `fsync` + 原子 `rename` 落盘、永不原地覆写**的大体量合并包（如合并后的模块 Stub Pack、`lib/modules`、CAS JAR）；
    - 对于单个 `< 64 KB` 的零散缓存文件，直接 `fs::read` 读入对齐缓冲（`rkyv::util::AlignedVec`）比 `mmap` **更快且无 `SIGBUS`/TLB shootdown 风险**。
-4. **`jux_javacd` IPC 绝不上 `rkyv`**：对端是零依赖 Java `runtime/javacd/`，坚持手写极简大端定长长度前缀二进制帧（Length-Prefixed Binary Frame + UTF-8）最快最稳。
+4. **`jux_javacd` IPC 绝不上 `rkyv`**：对端是零依赖 Java `crates/jux_javacd/java/`，坚持手写极简大端定长长度前缀二进制帧（Length-Prefixed Binary Frame + UTF-8）最快最稳。
 
 ---
 

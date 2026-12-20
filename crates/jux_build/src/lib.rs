@@ -1418,7 +1418,7 @@ pub struct TestRunOptions<'a> {
 
 const TEST_RUNNER_SOURCES: &[(&str, &str)] = &[(
     "dev/jux/testrunner/TestRunner.java",
-    include_str!("../../../runtime/testrunner/TestRunner.java"),
+    include_str!("../java/dev/jux/testrunner/TestRunner.java"),
 )];
 const TEST_RUNNER_RELEASE: u16 = 8;
 

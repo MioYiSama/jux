@@ -169,13 +169,13 @@ jux/
 │   ├── jux_sema/                   # 对外只读语义会话门面 (AnalysisSession, K2 风格解耦 API)
 │   ├── jux_fmt/                    # Wadler-Lindig Doc IR, Java 排版引擎, Import/Modifier IR Transform
 │   ├── jux_lint/                   # Tier 1 + Tier 2 Linter 引擎, 内置规则库, CodeFix, WASM 沙箱宿主
-│   ├── jux_javacd/                 # 常驻 javac Compiler Server 客户端/生命周期管理 + 内嵌 Java Agent 源码
+│   ├── jux_javacd/                 # 常驻 javac Compiler Server 客户端和生命周期管理
+│   │   └── java/dev/jux/javacd/    # 内嵌编译服务端源码
 │   ├── jux_build/                  # 增量构建图, Compile Avoidance, JUnit/Test Runner, Task Runner
+│   │   └── java/dev/jux/testrunner/ # 内嵌测试运行器源码
 │   ├── jux_ide/                    # 语言智能原语 (补全, 跳转, Hover, 重命名, Find Usages, Inlay Hints)
 │   ├── jux_lsp/                    # LSP JSON-RPC 服务端, 增量文档同步, 请求取消与调度
 │   └── jux_migrate/                # 存量项目迁移器 (pom.xml, build.gradle, Checkstyle, GJF)
-├── runtime/
-│   └── javacd/                     # 极简无依赖 Java 源码 (编译为内嵌资源供 jux_javacd 使用)
 ├── tests/
 │   ├── conformance/                # OpenJDK langtools (JDK 21/25/29/Valhalla) 一致性测试驱动
 │   └── benchmarks/                 # 大型开源 Java 仓库 (Spring/Guava/Kafka) 性能回归基准

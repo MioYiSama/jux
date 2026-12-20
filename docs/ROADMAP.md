@@ -197,7 +197,7 @@ flowchart LR
 **阶段目标**：交付完整的声明式包管理（`jux.toml` + `jux.lock`）、独立 Rust 双模式求解器、常驻编译服务 `jux-javacd`、保守可信增量构建与测试运行器，以及通用 `jux x`。
 
 #### 新建 Crate
-- `jux_manifest`、`jux_maven`、`jux_resolver`、`jux_javacd`、`jux_build`（及 `runtime/javacd/` 内嵌无依赖 Java 源码）
+- `jux_manifest`、`jux_maven`、`jux_resolver`、`jux_javacd`、`jux_build`（编译服务和测试运行器的 Java 源码分别内嵌在后两个 Crate 的 `java/` 目录中）
 
 #### 任务拆解
 - [x] **2B.1 声明式清单、锁文件、单文件脚本与通用 `jux x`**
@@ -209,7 +209,7 @@ flowchart LR
   - `jux_resolver`：`ResolutionProfile::PubGrub` 与 **`ResolutionProfile::MavenCompat`**（全链路兼容：纯 POM 忽略 `.module` + Maven scope/排除 + BFS 最近优先声明序）。
   - `jux_cache`：全局 CAS 零拷贝 `@argfile` + `--module-path` 无显式模块名 JAR 的零拷贝硬链接/符号链接/`reflink-copy` CoW `logical_filename` 映射（放进 CAS 前后自动模块名 100% 不变）。
 - [x] **2B.3 `jux-javacd` 常驻编译服务、产物清理与保守缓存构建**
-  - `runtime/javacd/` + `jux_javacd`：按 JDK 隔离的守护进程、手写大端长度前缀二进制帧 IPC（零 Java 外部依赖）、`ForwardingJavaFileManager` 元数据缓存、**`javax.tools.Diagnostic` UTF-16 → UTF-8 显式边界转换**、空闲退出与直连 `javac` 回退。
+  - `jux_javacd`（`crates/jux_javacd/java/`）：按 JDK 隔离的守护进程、手写大端长度前缀二进制帧 IPC（零 Java 外部依赖）、`ForwardingJavaFileManager` 元数据缓存、**`javax.tools.Diagnostic` UTF-16 → UTF-8 显式边界转换**、空闲退出与直连 `javac` 回退。
   - `jux_build`：Workspace DAG 并发调度、Stat-First（`mtime + size`）+ BLAKE3 增量扫描（显式包含受管生成源码根而不被 `.gitignore` 误过滤）、严格保序 `ActionKey`、Public ABI Compile Avoidance（含 `ConstantValue`）、四级保守 `CachePolicy`（未知 APT 默认不缓存且严禁上传共享缓存）、**精确陈旧产物清理（Stale Output Pruning）**。
   - `jux test`：内嵌 JUnit Platform 启动器并发跑测（默认真实执行不假绿，仅显式标记纯单元测试 + `--cache` 允许复用），输出结构化测试发现与执行清单。
   - `jux task` 与 `jux migrate --from maven`。
@@ -323,7 +323,7 @@ flowchart LR
 | **M3A** | `jux_vfs`, `jux_stub`, `jux_db`, `jux_hir`, `jux_types`, `jux_augment`, `jux_sema` | 24 |
 | **M3B** | `jux_ide`, `jux_lsp` | 26* |
 
-*\*注：`runtime/javacd/` 为内嵌极简无依赖 Java 源码，两个早期原型已退役，不计入 26 个产品 Rust Crate。*
+*\*注：`crates/jux_javacd/java/` 和 `crates/jux_build/java/` 为内嵌 Java 源码目录，不单独计入产品 Crate 数。*
 
 ---
 
