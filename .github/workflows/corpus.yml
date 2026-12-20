@@ -1,0 +1,235 @@
+name: Java corpus
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - '.github/workflows/corpus.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/scripts/**'
+      - 'crates/**'
+      - '!crates/jux_ide/**'
+      - '!crates/jux_lsp/**'
+      - '!**/*.md'
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-jux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release -p jux_cli --bin jux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jux-linux
+          path: target/release/jux
+          if-no-files-found: error
+          retention-days: 1
+
+  maven-parity:
+    needs: build-jux
+    if: github.event_name != 'pull_request'
+    timeout-minutes: 45
+    name: Maven reactor parity (${{ matrix.repo }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: apache/commons-geometry
+            sha: 5326851864f93a486409562628afaaa485b6d99f
+          - repo: apache/commons-numbers
+            sha: 77f715769e4039acb4babd9add80b78a06ca7279
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: .corpus/maven-parity
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: jux-linux
+          path: target/release
+      - run: chmod +x target/release/jux
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: .corpus/maven-parity/**/pom.xml
+      - name: Compare actual Maven and jux invocations
+        env:
+          PINNED_SHA: ${{ matrix.sha }}
+        run: |
+          cd .corpus/maven-parity
+          test "$(git rev-parse HEAD)" = "$PINNED_SHA"
+          maven_checkout="$PWD"
+          jux_checkout="$(mktemp -d "$RUNNER_TEMP/m2b-native.XXXXXX")"
+          git archive HEAD | tar -x -C "$jux_checkout"
+          mvn -B -ntp test
+          cd "$jux_checkout"
+          "$GITHUB_WORKSPACE/target/release/jux" migrate --from maven
+          "$GITHUB_WORKSPACE/target/release/jux" test --jdk "$JAVA_HOME" --format json > "$RUNNER_TEMP/jux-tests.json"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/check_m2b_test_parity.py" "$maven_checkout" "$RUNNER_TEMP/jux-tests.json"
+
+  java-corpus:
+    needs: build-jux
+    timeout-minutes: 60
+    name: Real Java Corpus (${{ matrix.name }} ${{ matrix.tag }})
+    runs-on: ubuntu-latest
+    env:
+      JUX_NATIVE_GATE_SCOPE: ${{ github.event_name == 'pull_request' && 'smoke' || 'full' }}
+      JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
+      JUX_EXPECTED_FILES: ${{ matrix.cli_files || matrix.expected_files }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: guava
+            repo: google/guava
+            tag: v33.4.8
+            sha: f06690fa3e874f65515e8fd338a74d636e2c792f
+            expected_files: "3267"
+          - name: spring-framework
+            repo: spring-projects/spring-framework
+            tag: v6.2.8
+            sha: 502b31a7f2b9710571bf973249ccb90c413982d0
+            expected_files: "8884"
+          - name: commons-lang
+            repo: apache/commons-lang
+            tag: rel/commons-lang-3.22.0
+            sha: 562de6e40e0742f471adefcf05bd4b273d995028
+            expected_files: "638"
+          - name: spring-boot-admin
+            repo: codecentric/spring-boot-admin
+            tag: 3.4.6
+            sha: d527f735dcf177ad30d53afb2938b975cb907470
+            expected_files: "361"
+            # CLI directory traversal excludes .mvn/wrapper/MavenWrapperDownloader.java.
+            cli_files: "360"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Checkout ${{ matrix.repo }} (${{ matrix.tag }})
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: .corpus/input
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: jux-linux
+          path: target/release
+      - run: chmod +x target/release/jux
+      - name: Verify pinned checkout and run read-only corpus gates
+        env:
+          JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
+        run: |
+          test "$(git -C .corpus/input rev-parse HEAD)" = "${{ matrix.sha }}"
+          cargo test --locked --release -p jux_syntax --test java_corpus pinned_external_corpus_round_trips -- --ignored --exact --nocapture
+          cargo test --locked --release -p jux_fmt --test corpus_idempotency pinned_external_corpus_idempotent_and_comment_lossless -- --ignored --exact --nocapture
+      - uses: actions/setup-java@v5
+        id: java-21
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Read-only lint corpus throughput gate
+        run: python3 -B .github/scripts/check_lint_corpus.py
+      - name: Semantic corpus gate
+        run: python3 -B .github/scripts/check_sema_corpus.py
+      - name: Setup JDK 24 (Temurin) for Guava Maven runtime
+        id: guava-java-24
+        if: matrix.name == 'guava'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "24"
+          # The full suite installs reactor artifacts; do not cache them for smoke runs.
+          cache: ${{ env.JUX_NATIVE_GATE_SCOPE == 'smoke' && 'maven' || '' }}
+          cache-dependency-path: .corpus/input/**/pom.xml
+      - name: Configure Maven toolchains for Guava (JDK 21 + 24)
+        if: matrix.name == 'guava'
+        env:
+          JDK_21_HOME: ${{ steps.java-21.outputs.path }}
+          JDK_24_HOME: ${{ steps.guava-java-24.outputs.path }}
+        run: |
+          mkdir -p "${HOME}/.m2"
+          cat > "${HOME}/.m2/toolchains.xml" <<EOF
+          <toolchains>
+            <toolchain>
+              <type>jdk</type>
+              <provides>
+                <version>21</version>
+                <vendor>temurin</vendor>
+              </provides>
+              <configuration>
+                <jdkHome>${JDK_21_HOME}</jdkHome>
+              </configuration>
+            </toolchain>
+            <toolchain>
+              <type>jdk</type>
+              <provides>
+                <version>24</version>
+                <vendor>temurin</vendor>
+              </provides>
+              <configuration>
+                <jdkHome>${JDK_24_HOME}</jdkHome>
+              </configuration>
+            </toolchain>
+          </toolchains>
+          EOF
+      - name: Setup JDK 21 (Liberica) additional toolchain for Spring Framework
+        if: matrix.name == 'spring-framework'
+        uses: actions/setup-java@v5
+        with:
+          distribution: liberica
+          java-version: "21"
+      - name: Setup JDK 17 (Liberica) for Spring Framework
+        if: matrix.name == 'spring-framework'
+        uses: actions/setup-java@v5
+        with:
+          distribution: liberica
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            .corpus/input/**/*.gradle*
+            .corpus/input/gradle/wrapper/gradle-wrapper.properties
+      - name: Setup JDK 17 (Temurin) for Apache Commons Lang
+        if: matrix.name == 'commons-lang'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Run native corpus gate (${{ env.JUX_NATIVE_GATE_SCOPE }})
+        if: matrix.name != 'spring-boot-admin'
+        env:
+          PROJECT: ${{ matrix.name }}
+          JUX_BIN: ${{ github.workspace }}/target/release/jux
+          PINNED_SHA: ${{ matrix.sha }}
+          JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
+        run: bash .github/scripts/m1a-native-gate.sh "$PROJECT" "$JUX_CORPUS_DIR" "$JUX_BIN" "$PINNED_SHA" "$JUX_EXPECTED_FILES"

@@ -1,0 +1,84 @@
+name: Scheduled health checks
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dependency-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0
+      - name: Report duplicate dependencies
+        run: cargo tree --locked --workspace --duplicates
+      - name: Check dependency policies
+        if: ${{ !cancelled() }}
+        run: cargo deny --locked check bans sources
+      - name: Audit dependencies
+        if: ${{ !cancelled() }}
+        run: cargo audit --file Cargo.lock
+
+  # cargo-fuzz may require a source build via cargo-binstall. Install it once.
+  fuzz-tool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-fuzz-linux
+          path: ~/.cargo/bin/cargo-fuzz
+          if-no-files-found: error
+          retention-days: 1
+
+  fuzz:
+    needs: fuzz-tool
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fuzz_lexer, fuzz_parser, fuzz_classfile, fuzz_manifest, fuzz_maven]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-01
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-fuzz-linux
+          path: ~/.cargo/bin
+      - name: Run fuzz target
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: |
+          chmod +x "$HOME/.cargo/bin/cargo-fuzz"
+          cargo fuzz run --fuzz-dir tests/fuzz "$FUZZ_TARGET" -- -max_total_time=60 -timeout=5
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: tests/fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

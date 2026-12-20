@@ -1,0 +1,105 @@
+name: OpenJDK conformance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - '.github/workflows/conformance.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/langtools.json'
+      - 'tests/conformance/**'
+      - 'crates/jux_base/**'
+      - 'crates/jux_diagnostics/**'
+      - 'crates/jux_lexer/**'
+      - 'crates/jux_syntax/**'
+      - 'crates/jux_stub/**'
+      - 'crates/jux_classfile/**'
+      - 'crates/jux_vfs/**'
+      - 'crates/jux_db/**'
+      - 'crates/jux_augment/**'
+      - 'crates/jux_hir/**'
+      - 'crates/jux_types/**'
+      - 'crates/jux_sema/**'
+      - '!**/*.md'
+  schedule:
+    - cron: '43 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  langtools:
+    name: OpenJDK langtools (${{ matrix.version }})
+    # OutputFileClashTest depends on macOS case folding and Unicode normalization.
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(github.event_name == 'pull_request' && '[21]' || '[17,21,25]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Select pinned OpenJDK and jtreg versions
+        id: pin
+        env:
+          VERSION: ${{ matrix.version }}
+        run: jq -er --arg v "$VERSION" '.[$v] | to_entries[] | "\(.key)=\(.value)"' .github/langtools.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.sha }}
+          path: .corpus/langtools
+          sparse-checkout: |
+            test/langtools
+            test/lib
+            test/jtreg-ext
+            make/langtools
+            src/java.compiler/share/classes
+            src/java.base/share/classes/java/lang
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        id: tools
+        with:
+          path: |
+            ${{ runner.temp }}/jdk-${{ matrix.version }}.jdk
+            ${{ runner.temp }}/jtreg
+          key: langtools-${{ runner.arch }}-${{ steps.pin.outputs.checksum }}-${{ steps.pin.outputs.jtreg_checksum }}
+      - name: Install matching GA JDK and jtreg
+        if: steps.tools.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        env:
+          ARCHIVE: ${{ steps.pin.outputs.archive }}
+          VERSION: ${{ matrix.version }}
+          JTREG: ${{ steps.pin.outputs.jtreg }}
+          CHECKSUM: ${{ steps.pin.outputs.checksum }}
+          JTREG_CHECKSUM: ${{ steps.pin.outputs.jtreg_checksum }}
+        run: |
+          curl -fsSL --retry 3 "https://download.java.net/java/GA/$ARCHIVE/GPL/openjdk-${VERSION}_macos-aarch64_bin.tar.gz" -o jdk.tar.gz
+          curl -fsSL --retry 3 "https://builds.shipilev.net/jtreg/jtreg-$JTREG.zip" -o jtreg.zip
+          echo "$CHECKSUM  jdk.tar.gz" | shasum -a 256 -c -
+          echo "$JTREG_CHECKSUM  jtreg.zip" | shasum -a 256 -c -
+          tar -xzf jdk.tar.gz
+          unzip -q jtreg.zip
+      - name: Run pinned langtools conformance
+        env:
+          JAVA_HOME: ${{ runner.temp }}/jdk-${{ matrix.version }}.jdk/Contents/Home
+          JUX_JTREG_JAR: ${{ runner.temp }}/jtreg/lib/jtreg.jar
+          JUX_LANGTOOLS_VERSION: ${{ matrix.version }}
+          PINNED_SHA: ${{ steps.pin.outputs.sha }}
+        run: |
+          test "$(git -C .corpus/langtools rev-parse HEAD)" = "$PINNED_SHA"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export "JUX_LANGTOOLS_${JUX_LANGTOOLS_VERSION}_DIR=$GITHUB_WORKSPACE/.corpus/langtools"
+          cargo test --locked --release -p jux_sema --test openjdk_langtools_gate -- --ignored --nocapture

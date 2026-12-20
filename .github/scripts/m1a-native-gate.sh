@@ -21,7 +21,7 @@ Arguments:
 Optional environment variables:
   RUNNER_TEMP           Required absolute path to writable temporary directory
   JUX_NATIVE_GATE_MODE   "formatted" (default) or "baseline" (unformatted upstream diagnostic)
-  JUX_NATIVE_GATE_SCOPE  "full" (default) or "smoke" (Guava and Spring only)
+  JUX_NATIVE_GATE_SCOPE  "full" (default) or "smoke"
 EOF
 }
 
@@ -67,6 +67,9 @@ case "$SCOPE/$PROJECT" in
   full/*) ;;
   smoke/guava)
     smoke_classes=(com.google.common.base.StringsTest com.google.common.base.SplitterTest)
+    ;;
+  smoke/commons-lang)
+    smoke_classes=(org.apache.commons.lang3.StringUtilsTest org.apache.commons.lang3.time.DurationFormatUtilsTest)
     ;;
   smoke/spring-framework)
     smoke_classes=(org.springframework.util.StringUtilsTests org.springframework.core.ResolvableTypeTests)
@@ -347,6 +350,10 @@ run_native_suite() {
         ;;
       full/spring-framework)
         ./gradlew --no-daemon --no-build-cache test
+        ;;
+      smoke/commons-lang)
+        test_classes="$(IFS=,; echo "${smoke_classes[@]}")"
+        mvn -B -ntp "-Dtest=$test_classes" test
         ;;
       full/commons-lang)
         mvn -B verify

@@ -1,0 +1,26 @@
+{
+  "17": {
+    "repository": "openjdk/jdk17",
+    "archive": "jdk17/0d483333a00540d886896bac774ff48b/35",
+    "checksum": "b5bf6377aabdc935bd72b36c494e178b12186b0e1f4be50f35134daa33bda052",
+    "jtreg": "6%2B1",
+    "jtreg_checksum": "fd3dcf49eb22fce5bdda371d71963c36ddf941a61361244e2baa1dbff4462b5d",
+    "sha": "dfacda488bfbe2e11e8d607a6d08527710286982"
+  },
+  "21": {
+    "repository": "openjdk/jdk21",
+    "archive": "jdk21/fd2272bbf8e04c3dbaee13770090416c/35",
+    "checksum": "f12e1e0a2dffc847951598f597c8ee60fb0913932f24b2b09c62cfd2f0f4dfb9",
+    "jtreg": "7.5.2%2B1",
+    "jtreg_checksum": "1bcb9c6ee41f008ae48f2e8c8f993ec7e05869b1adddc62577e461dec219c20e",
+    "sha": "890adb6410dab4606a4f26a942aed02fb2f55387"
+  },
+  "25": {
+    "repository": "openjdk/jdk25u",
+    "archive": "jdk25/bd75d5f9689641da8e1daabeccb5528b/36",
+    "checksum": "2006337bf326fdfdf6117081751ba38c1c8706d63419ecac7ff102ff7c776876",
+    "jtreg": "7.5.2%2B1",
+    "jtreg_checksum": "1bcb9c6ee41f008ae48f2e8c8f993ec7e05869b1adddc62577e461dec219c20e",
+    "sha": "6c48f4ed707bf0b15f9b6098de30db8aae6fa40f"
+  }
+}

@@ -4,92 +4,52 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: "23 3 * * 1"
-  workflow_dispatch:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTDOCFLAGS: "-D warnings"
 
 jobs:
-  fmt:
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
-    name: Format
+  hygiene:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            tests/fuzz -> target
       - run: cargo fmt --all -- --check
-
-  fuzz-check:
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
-    name: Check fuzz targets
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked --manifest-path tests/fuzz/Cargo.toml --bins
-
-  dependency-health:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    name: Dependency health
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install dependency tools
+      - run: python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Keep Tokio out of semantic and editor crates
+        shell: bash
         run: |
-          cargo install cargo-deny --locked --version '=0.22.3'
-          cargo install cargo-audit --locked --version '=0.23.0'
-          cargo deny --version
-          cargo audit --version
-      - name: Report duplicate dependencies
-        run: cargo tree --locked --workspace --duplicates
-      - name: Check dependency policies
-        if: always() && !cancelled()
-        run: cargo deny --locked check bans sources
-      - name: Audit dependencies
-        if: always() && !cancelled()
-        run: cargo audit --file Cargo.lock
+          cargo tree --locked --prefix none -p jux_sema -p jux_lint -p jux_ide -p jux_lsp > "$RUNNER_TEMP/editor-tree.txt"
+          if grep '^tokio v' "$RUNNER_TEMP/editor-tree.txt"; then
+            echo 'Tokio crossed the semantic compilation firewall' >&2
+            exit 1
+          fi
+      - run: cargo check --locked --manifest-path tests/fuzz/Cargo.toml --bins
+      - run: cargo doc --locked --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: '-D warnings'
 
-  fuzz:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    name: Fuzz (${{ matrix.target }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [fuzz_lexer, fuzz_parser, fuzz_classfile, fuzz_manifest, fuzz_maven]
-    env:
-      CARGO_FUZZ_VERSION: "0.13.2"
-      FUZZ_TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-11-01
-      - run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
-      - run: cargo fuzz run --fuzz-dir tests/fuzz "$FUZZ_TARGET" -- -max_total_time=60 -timeout=5
-      - name: Upload failure artifacts
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-${{ matrix.target }}
-          path: tests/fuzz/artifacts/${{ matrix.target }}/
-          if-no-files-found: ignore
-
-  check:
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
+  test:
     name: Clippy & Test (${{ matrix.os }})
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -123,383 +83,86 @@ jobs:
             </mirrors>
           </settings>
           XML
-      - name: Native report validator tests
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 -B -m unittest discover -s .github/scripts -p test_native_reports.py
-      - name: Semantic corpus validator tests
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 -B -m unittest discover -s .github/scripts -p test_sema_corpus.py
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Test Workspace
-        run: cargo test --workspace --all-features
-      - name: Declaration extraction and editor overlay parity
-        run: |
-          cargo test --locked -p jux_stub --test extraction
-          cargo test --locked -p jux_cli --test editor_overlay_parity
-      - name: M1A Formatter & Text Block Gate (JDK 21)
-        run: |
-          cargo test -p jux_fmt --test formatter_gates
-          cargo test -p jux_fmt --test text_block_semantics
-          cargo test -p jux_cli --test cli_fmt
-      - name: M1B Non-ASCII Diagnostics, SARIF & Fix Gate
-        run: |
-          cargo test --locked -p jux_diagnostics --test multi_format_non_ascii
-          cargo test --locked -p jux_lint -p jux_migrate
-          cargo test --locked -p jux_cli --test cli_lint
-      - name: M1B Single-Flight Install & CERNET Mirror Routing Gate
-        run: |
-          cargo test --locked -p jux_cache --test single_flight_and_cas
-          cargo test --locked -p jux_jdk
-      - name: M1B Hardlink Proxy Startup Budget Gate
-        # Other proxy tests also launch subprocesses and compete with the timing probe.
-        run: cargo test --locked --release -p jux_cli --test cli_proxy_and_jdk -- --nocapture --test-threads=1
-      - name: M2A Binary View, Project v0 & Explain Gate (JDK 21)
-        run: |
-          cargo test --locked -p jux_classfile --test platform_jep247_gate --test mr_jar_jep238_gate
-          cargo test --locked -p jux_project --test project_v0_gates --test exporter_gates
-          cargo test --locked -p jux_cli --test cli_project
-      - name: M2B MavenCompat dual-publish parity
-        run: cargo test --locked -p jux_resolver --test maven_compat_dual_publish_gate
-      - name: M2B processor inputs and stale output pruning
-        run: cargo test --locked -p jux_build --test stale_output_pruning_gate
-      - name: M2B migration and test invocations
-        run: cargo test --locked -p jux_cli --test cli_m2b_migrate_and_test_gate
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test workspace on JDK 21
+        run: cargo test --locked --workspace --all-features
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "25"
-      - name: M2B incremental workload, classpath order and isolated execution
+          java-version: '25'
+      - name: JDK 25 compact sources, incremental builds and compiler isolation
         run: |
+          cargo test --locked -p jux_cli --test cli_m2b_commands
           cargo test --locked -p jux_build --test incremental_workload_and_contracts_gate
           cargo test --locked -p jux_javacd --lib
-          cargo test --locked -p jux_cli --test cli_m2b_commands
-      - name: M3A Mandatory Conformance & Incremental Navigation Gate
-        shell: bash
-        run: |
-          cargo test --locked -p jux_sema --test mandatory_conformance_gate --test incremental_navigation_gate --test lombok_augmentation_gate \
-            --test member_resolution_gate --test declaration_flow_gate --test pattern_coverage_gate --test control_flow_gate \
-            --test annotation_use_gate --test annotation_decl_gate --test enum_gate --test generic_declaration_gate
-          cargo test --locked -p jux_cli --test cli_check_gate
-          for package in jux_sema jux_lint jux_ide jux_lsp; do
-            cargo tree --locked -p "$package" > "${RUNNER_TEMP}/${package}-tree.txt"
-            if grep -E '(^|[[:space:]├└│─])tokio v' "${RUNNER_TEMP}/${package}-tree.txt"; then
-              echo "tokio crossed the semantic compilation firewall" >&2
-              exit 1
-            fi
-          done
-      - name: M3B rewrite safety and unopened-file protection
-        run: cargo test --locked -p jux_lsp --test m3b_safety_and_toctou_gate
-      - name: M3B incremental workload and latency
-        run: cargo test --locked --release -p jux_lsp --test m3b_workload_and_latency_gate -- --nocapture --test-threads=1
-      - name: M3B batch and editor diagnostic parity
-        run: cargo test --locked -p jux_cli --test m3b_check_lsp_parity_gate
-      - name: Doc
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo doc --workspace --all-features --no-deps
 
-  m3b-editors:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - name: VS Code client
-        working-directory: editors/vscode
-        run: npm ci && npm run check && npm run compile && node --test test/verify.test.js
-      - name: Zed extension
-        run: cargo check --manifest-path editors/zed/Cargo.toml
-      - name: Neovim client
-        run: |
-          curl -fsSL https://github.com/neovim/neovim/releases/download/v0.11.5/nvim-linux-x86_64.tar.gz | tar -xz -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l editors/neovim/tests/rename.lua
-
-  m3a-langtools-conformance:
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
-    name: OpenJDK langtools (${{ matrix.version }})
-    # OutputFileClashTest requires the case folding and Unicode normalization of macOS.
-    runs-on: macos-15
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - version: 17
-            repository: openjdk/jdk17
-            archive: jdk17/0d483333a00540d886896bac774ff48b/35
-            checksum: b5bf6377aabdc935bd72b36c494e178b12186b0e1f4be50f35134daa33bda052
-            jtreg: '6%2B1'
-            jtreg_checksum: fd3dcf49eb22fce5bdda371d71963c36ddf941a61361244e2baa1dbff4462b5d
-            sha: dfacda488bfbe2e11e8d607a6d08527710286982
-          - version: 21
-            repository: openjdk/jdk21
-            archive: jdk21/fd2272bbf8e04c3dbaee13770090416c/35
-            checksum: f12e1e0a2dffc847951598f597c8ee60fb0913932f24b2b09c62cfd2f0f4dfb9
-            jtreg: '7.5.2%2B1'
-            jtreg_checksum: 1bcb9c6ee41f008ae48f2e8c8f993ec7e05869b1adddc62577e461dec219c20e
-            sha: 890adb6410dab4606a4f26a942aed02fb2f55387
-          - version: 25
-            repository: openjdk/jdk25u
-            archive: jdk25/bd75d5f9689641da8e1daabeccb5528b/36
-            checksum: 2006337bf326fdfdf6117081751ba38c1c8706d63419ecac7ff102ff7c776876
-            jtreg: '7.5.2%2B1'
-            jtreg_checksum: 1bcb9c6ee41f008ae48f2e8c8f993ec7e05869b1adddc62577e461dec219c20e
-            sha: 6c48f4ed707bf0b15f9b6098de30db8aae6fa40f
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: ${{ matrix.repository }}
-          ref: ${{ matrix.sha }}
-          path: .corpus/langtools
-          sparse-checkout: |
-            test/langtools
-            test/lib
-            test/jtreg-ext
-            make/langtools
-            src/java.compiler/share/classes
-            src/java.base/share/classes/java/lang
-          fetch-depth: 1
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install matching GA JDK and jtreg
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl -fsSL 'https://download.java.net/java/GA/${{ matrix.archive }}/GPL/openjdk-${{ matrix.version }}_macos-aarch64_bin.tar.gz' -o jdk.tar.gz
-          curl -fsSL 'https://builds.shipilev.net/jtreg/jtreg-${{ matrix.jtreg }}.zip' -o jtreg.zip
-          echo '${{ matrix.checksum }}  jdk.tar.gz' | shasum -a 256 -c -
-          echo '${{ matrix.jtreg_checksum }}  jtreg.zip' | shasum -a 256 -c -
-          tar -xzf jdk.tar.gz
-          unzip -q jtreg.zip
-          echo "JAVA_HOME=$PWD/jdk-${{ matrix.version }}.jdk/Contents/Home" >> "$GITHUB_ENV"
-          echo "JUX_JTREG_JAR=$PWD/jtreg/lib/jtreg.jar" >> "$GITHUB_ENV"
-      - name: Run pinned langtools conformance
-        env:
-          JUX_LANGTOOLS_VERSION: ${{ matrix.version }}
-          PINNED_SHA: ${{ matrix.sha }}
-        run: |
-          test "$(git -C .corpus/langtools rev-parse HEAD)" = "$PINNED_SHA"
-          export "JUX_LANGTOOLS_${JUX_LANGTOOLS_VERSION}_DIR=$GITHUB_WORKSPACE/.corpus/langtools"
-          cargo test --locked --release -p jux_sema --test openjdk_langtools_gate -- --ignored --nocapture
-
-  m2b-maven-parity:
-    name: M2B Maven reactor parity (${{ matrix.repo }})
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - repo: apache/commons-geometry
-            sha: 5326851864f93a486409562628afaaa485b6d99f
-          - repo: apache/commons-numbers
-            sha: 77f715769e4039acb4babd9add80b78a06ca7279
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: ${{ matrix.repo }}
-          ref: ${{ matrix.sha }}
-          path: .corpus/maven-parity
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: maven
-          cache-dependency-path: .corpus/maven-parity/**/pom.xml
-      - run: cargo build --locked -p jux_cli
-      - name: Compare actual Maven and jux invocations
-        env:
-          PINNED_SHA: ${{ matrix.sha }}
-        run: |
-          cd .corpus/maven-parity
-          test "$(git rev-parse HEAD)" = "$PINNED_SHA"
-          maven_checkout="$PWD"
-          jux_checkout="$(mktemp -d "$RUNNER_TEMP/m2b-native.XXXXXX")"
-          git archive HEAD | tar -x -C "$jux_checkout"
-          mvn -B -ntp test
-          cd "$jux_checkout"
-          "$GITHUB_WORKSPACE/target/debug/jux" migrate --from maven
-          "$GITHUB_WORKSPACE/target/debug/jux" test --jdk "$JAVA_HOME" --format json > "$RUNNER_TEMP/jux-tests.json"
-          python3 "$GITHUB_WORKSPACE/.github/scripts/check_m2b_test_parity.py" "$maven_checkout" "$RUNNER_TEMP/jux-tests.json"
-
-  java-corpus:
-    name: Real Java Corpus (${{ matrix.name }} ${{ matrix.tag }})
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    env:
-      # Keep the full upstream suites off the per-commit critical path.
-      JUX_NATIVE_GATE_SCOPE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || matrix.name == 'commons-lang') && 'full' || 'smoke' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: guava
-            repo: google/guava
-            tag: v33.4.8
-            sha: f06690fa3e874f65515e8fd338a74d636e2c792f
-            expected_files: "3267"
-          - name: spring-framework
-            repo: spring-projects/spring-framework
-            tag: v6.2.8
-            sha: 502b31a7f2b9710571bf973249ccb90c413982d0
-            expected_files: "8884"
-          - name: commons-lang
-            repo: apache/commons-lang
-            tag: rel/commons-lang-3.22.0
-            sha: 562de6e40e0742f471adefcf05bd4b273d995028
-            expected_files: "638"
-          - name: spring-boot-admin
-            repo: codecentric/spring-boot-admin
-            tag: 3.4.6
-            sha: d527f735dcf177ad30d53afb2938b975cb907470
-            expected_files: "361"
-            # CLI directory traversal excludes .mvn/wrapper/MavenWrapperDownloader.java.
-            cli_files: "360"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Checkout ${{ matrix.repo }} (${{ matrix.tag }})
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ matrix.repo }}
-          ref: ${{ matrix.sha }}
-          path: .corpus/input
-          fetch-depth: 1
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build jux binary
-        run: cargo build --locked --release -p jux_cli --bin jux
-      - name: Verify pinned checkout and run read-only corpus gates
-        env:
-          JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
-          JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
-        run: |
-          test "$(git -C .corpus/input rev-parse HEAD)" = "${{ matrix.sha }}"
-          cargo test --locked --release -p jux_syntax --test java_corpus pinned_external_corpus_round_trips -- --ignored --exact --nocapture
-          cargo test --locked --release -p jux_fmt --test corpus_idempotency pinned_external_corpus_idempotent_and_comment_lossless -- --ignored --exact --nocapture
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
-      - name: M1B read-only lint corpus throughput gate
-        env:
-          JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
-          JUX_EXPECTED_FILES: ${{ matrix.cli_files || matrix.expected_files }}
-        run: python3 -B .github/scripts/check_lint_corpus.py
-      - name: M3A semantic corpus gate
-        env:
-          JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
-          JUX_EXPECTED_FILES: ${{ matrix.cli_files || matrix.expected_files }}
-        run: python3 -B .github/scripts/check_sema_corpus.py
-      - name: Setup JDK 21 (Temurin) for Guava test toolchain
-        id: guava-java-21
-        if: matrix.name == 'guava'
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
-      - name: Setup JDK 24 (Temurin) for Guava Maven runtime
-        id: guava-java-24
-        if: matrix.name == 'guava'
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "24"
-          # The full suite installs reactor artifacts; do not cache them for smoke runs.
-          cache: ${{ env.JUX_NATIVE_GATE_SCOPE == 'smoke' && 'maven' || '' }}
-          cache-dependency-path: .corpus/input/**/pom.xml
-      - name: Configure Maven toolchains for Guava (JDK 21 + 24)
-        if: matrix.name == 'guava'
-        env:
-          JDK_21_HOME: ${{ steps.guava-java-21.outputs.path }}
-          JDK_24_HOME: ${{ steps.guava-java-24.outputs.path }}
-        run: |
-          mkdir -p "${HOME}/.m2"
-          cat > "${HOME}/.m2/toolchains.xml" <<EOF
-          <toolchains>
-            <toolchain>
-              <type>jdk</type>
-              <provides>
-                <version>21</version>
-                <vendor>temurin</vendor>
-              </provides>
-              <configuration>
-                <jdkHome>${JDK_21_HOME}</jdkHome>
-              </configuration>
-            </toolchain>
-            <toolchain>
-              <type>jdk</type>
-              <provides>
-                <version>24</version>
-                <vendor>temurin</vendor>
-              </provides>
-              <configuration>
-                <jdkHome>${JDK_24_HOME}</jdkHome>
-              </configuration>
-            </toolchain>
-          </toolchains>
-          EOF
-      - name: Setup JDK 21 (Liberica) additional toolchain for Spring Framework
-        if: matrix.name == 'spring-framework'
-        uses: actions/setup-java@v5
-        with:
-          distribution: liberica
-          java-version: "21"
-      - name: Setup JDK 17 (Liberica) for Spring Framework
-        if: matrix.name == 'spring-framework'
-        uses: actions/setup-java@v5
-        with:
-          distribution: liberica
-          java-version: "17"
-          cache: gradle
-          cache-dependency-path: |
-            .corpus/input/**/*.gradle*
-            .corpus/input/gradle/wrapper/gradle-wrapper.properties
-      - name: Setup JDK 17 (Temurin) for Apache Commons Lang
-        if: matrix.name == 'commons-lang'
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "17"
-      - name: Run M1A native corpus gate (${{ env.JUX_NATIVE_GATE_SCOPE }})
-        if: matrix.name != 'spring-boot-admin'
-        env:
-          PROJECT: ${{ matrix.name }}
-          JUX_CORPUS_DIR: ${{ github.workspace }}/.corpus/input
-          JUX_BIN: ${{ github.workspace }}/target/release/jux
-          PINNED_SHA: ${{ matrix.sha }}
-          JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
-        run: bash .github/scripts/m1a-native-gate.sh "$PROJECT" "$JUX_CORPUS_DIR" "$JUX_BIN" "$PINNED_SHA" "$JUX_EXPECTED_FILES"
-
-  msrv:
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
-    name: MSRV 1.88.0 (${{ matrix.os }})
+  perf-gates:
+    name: Release budgets (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Proxy startup overhead
+        run: >-
+          cargo test --locked --release -p jux_cli --test cli_proxy_and_jdk
+          release_proxy_overhead_within_platform_budget -- --exact --nocapture --test-threads=1
+      - name: Language server workload and latency
+        run: >-
+          cargo test --locked --release -p jux_lsp --test m3b_workload_and_latency_gate
+          -- --nocapture --test-threads=1
+
+  msrv:
+    name: MSRV 1.88.0 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
-      - name: Rust Version
-        run: rustc --version
-      - name: MSRV Check
-        run: cargo check --locked --workspace --all-targets --all-features
+      - run: cargo check --locked --workspace --all-targets --all-features
+
+  editors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NVIM_VERSION: v0.11.5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: editors/zed -> target
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - name: VS Code client
+        working-directory: editors/vscode
+        run: npm ci && npm run check && npm run compile && node --test test/verify.test.js
+      - name: Zed extension
+        run: cargo check --locked --manifest-path editors/zed/Cargo.toml
+      - uses: actions/cache@v4
+        id: neovim
+        with:
+          path: ${{ runner.temp }}/nvim-linux-x86_64.tar.gz
+          key: neovim-linux-x86_64-${{ env.NVIM_VERSION }}
+      - if: steps.neovim.outputs.cache-hit != 'true'
+        run: >-
+          curl -fsSL --retry 3 "https://github.com/neovim/neovim/releases/download/$NVIM_VERSION/nvim-linux-x86_64.tar.gz"
+          -o "$RUNNER_TEMP/nvim-linux-x86_64.tar.gz"
+      - name: Neovim client
+        run: |
+          tar -xzf "$RUNNER_TEMP/nvim-linux-x86_64.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l editors/neovim/tests/rename.lua
