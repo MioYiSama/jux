@@ -1,0 +1,10 @@
+id = "jux"
+name = "jux"
+version = "0.1.0"
+schema_version = 1
+authors = ["jux contributors"]
+description = "Java language support powered by jux"
+
+[language_servers.jux]
+name = "jux"
+languages = ["Java"]

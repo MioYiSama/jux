@@ -455,7 +455,8 @@ fn accessors(config: &LombokConfig, class: &mut AugmentedClass, original: &TypeD
             } else {
                 format!("{}{cap}", if boolean { "is" } else { "get" })
             };
-            class.add_method(
+            class.add_accessor(
+                index,
                 method(&getter_name, &field.ty, Vec::new(), &visibility),
                 anchor,
             );
@@ -472,7 +473,8 @@ fn accessors(config: &LombokConfig, class: &mut AugmentedClass, original: &TypeD
             } else {
                 format!("set{cap}")
             };
-            class.add_method(
+            class.add_accessor(
+                index,
                 method(
                     &name,
                     if chain { &original.name } else { "void" },
@@ -485,7 +487,8 @@ fn accessors(config: &LombokConfig, class: &mut AugmentedClass, original: &TypeD
         if let Some((anchor, text)) = with
             && let Some(visibility) = access(text, "public")
         {
-            class.add_method(
+            class.add_accessor(
+                index,
                 method(
                     &format!("with{cap}"),
                     &original.name,

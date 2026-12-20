@@ -150,7 +150,9 @@ impl AnalysisHost {
         config: String,
     ) -> FileId {
         let key = VfsPath::Real(path.clone());
-        if let Some(id) = self.vfs.file_id(&key) {
+        if let Some(id) = self.vfs.file_id(&key)
+            && self.sources.contains_key(&id)
+        {
             self.update_file(id, text);
             return id;
         }
@@ -178,6 +180,41 @@ impl AnalysisHost {
             file.set_text(db).to(text);
             file.set_content_digest(db).to(digest);
         }
+    }
+
+    /// Detaches a file from its compilation view and future snapshots.
+    pub fn remove_file(&mut self, id: FileId) {
+        let Some(file) = Arc::make_mut(&mut self.sources).remove(&id) else {
+            return;
+        };
+        let state = self.writer();
+        let module = file.view(&state.db);
+        if let Some(pending) = state.pending.get_mut(&module) {
+            pending.retain(|candidate| *candidate != file);
+        }
+        let mut files = module.files(&state.db).clone();
+        files.retain(|candidate| *candidate != file);
+        module.set_files(&mut state.db).to(files);
+        state.db.prepare_stubs(module);
+    }
+
+    /// Restores the current disk contents after closing an overlay, or removes a deleted file.
+    ///
+    /// # Errors
+    /// Returns an error when the disk snapshot cannot be read.
+    pub fn set_disk_or_overlay(&mut self, id: FileId) -> Result<(), jux_vfs::VfsError> {
+        self.vfs.clear_overlay(id)?;
+        if let (Some(text), Some(digest)) = (self.vfs.text(id).cloned(), self.vfs.digest(id)) {
+            let file = self.sources[&id];
+            let db = &mut self.writer().db;
+            if digest != file.content_digest(db) {
+                file.set_text(db).to(text);
+                file.set_content_digest(db).to(digest);
+            }
+        } else {
+            self.remove_file(id);
+        }
+        Ok(())
     }
 
     /// Captures one revision. Salsa cancels workers on a concurrent edit and

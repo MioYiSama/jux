@@ -41,6 +41,55 @@ pub enum NavigationTarget {
 }
 
 impl AnalysisSession<'_> {
+    /// Returns the signature of a selected source or synthesized method.
+    pub fn method_shape(&self, method: ResolvedMethod) -> &jux_stub::MethodDeclShape {
+        &augmented_class(&self.db, method.class(&self.db))
+            .declaration
+            .methods[method.index(&self.db) as usize]
+    }
+
+    /// Returns the generated accessor selected at a call and its backing field.
+    pub fn accessor_at(&self, file: FileId, range: Utf8Range) -> Option<NavigationTarget> {
+        let method = self.called_method(file, range)?;
+        let db = &self.db;
+        let class = method.class(db);
+        let (_, field) = augmented_class(db, class)
+            .accessors
+            .iter()
+            .find(|(idx, _)| *idx == method.index(db) as usize)?;
+        let source = class.file(db);
+        let span = file_source_map(db, source)
+            .field_spans
+            .get(class.index(db) as usize)?
+            .get(*field)?;
+        Some(NavigationTarget::Source {
+            file: source.file_id(db),
+            range: span.name_range,
+        })
+    }
+
+    /// Returns the selected overload when the range names a method call.
+    pub fn called_method(&self, file: FileId, range: Utf8Range) -> Option<ResolvedMethod> {
+        let (facts, base) = self.facts_at(*self.sources.get(&file)?, range)?;
+        let name = range.slice(self.text(file))?;
+        facts
+            .resolved_calls
+            .iter()
+            .filter_map(|(span, id)| {
+                let call = absolute(*span, base);
+                (call.contains_range(range)
+                    && self.method_shape(*id).name == name
+                    && self
+                        .text(file)
+                        .get(range.end().as_usize()..call.end().as_usize())?
+                        .trim_start()
+                        .starts_with('('))
+                .then_some((call.len(), *id))
+            })
+            .min_by_key(|(len, _)| *len)
+            .map(|(_, id)| id)
+    }
+
     fn facts_at(
         &self,
         file: SourceFile,
@@ -155,8 +204,8 @@ impl AnalysisSession<'_> {
 
     fn destination(&self, symbol: Symbol) -> Option<NavigationTarget> {
         let db = &self.db;
-        let (class, trigger) = match symbol {
-            Symbol::Class(class) => (class, TriggerDecl::Type),
+        let (class, trigger, annotation) = match symbol {
+            Symbol::Class(class) => (class, TriggerDecl::Type, None),
             Symbol::Method(id) => {
                 let class = id.class(db);
                 let index = id.index(db);
@@ -166,6 +215,7 @@ impl AnalysisSession<'_> {
                 (
                     class,
                     origin.map_or(TriggerDecl::Method(index), |o| o.trigger_decl),
+                    origin.and_then(|o| o.annotation_idx),
                 )
             }
             Symbol::Field(id) => {
@@ -177,6 +227,7 @@ impl AnalysisSession<'_> {
                 (
                     class,
                     origin.map_or(TriggerDecl::Field(index), |o| o.trigger_decl),
+                    origin.and_then(|o| o.annotation_idx),
                 )
             }
             Symbol::Bytecode(id) => {
@@ -196,10 +247,65 @@ impl AnalysisSession<'_> {
             TriggerDecl::Field(f) => map.field_spans.get(i)?.get(f as usize),
             TriggerDecl::Component(c) => map.component_spans.get(i)?.get(c as usize),
         }?;
+        let range = annotation
+            .and_then(|index| {
+                let root = expanded_file(db, file).syntax();
+                root.descendants()
+                    .filter(|node| {
+                        node.kind() == SyntaxKind::Annotation
+                            && span.declaration_range.contains_range(node.text_range())
+                    })
+                    .filter(|node| {
+                        !node
+                            .ancestors()
+                            .skip(1)
+                            .any(|parent| parent.kind() == SyntaxKind::Annotation)
+                    })
+                    .nth(index as usize)
+                    .map(|node| node.text_range())
+            })
+            .unwrap_or(span.name_range);
         Some(NavigationTarget::Source {
             file: file.file_id(db),
-            range: span.name_range,
+            range,
         })
+    }
+
+    pub(crate) fn inferred_target(
+        &self,
+        id: FileId,
+        token: &jux_syntax::SyntaxToken,
+    ) -> Option<NavigationTarget> {
+        let file = *self.sources.get(&id)?;
+        let (facts, base) = self.facts_at(file, token.text_range())?;
+        for node in token.parent().ancestors() {
+            let range = node.text_range();
+            let name = if node.kind() == SyntaxKind::CallExpr {
+                node.children()
+                    .next()
+                    .and_then(|callee| callee.last_token())
+            } else {
+                node.last_token()
+            };
+            if name.is_none_or(|name| name.text_range() != token.text_range()) {
+                continue;
+            }
+            if let Some((_, symbol)) = facts
+                .resolved_symbols
+                .iter()
+                .find(|(span, _)| absolute(*span, base) == range)
+            {
+                return self.destination(*symbol);
+            }
+            if let Some((_, method)) = facts
+                .resolved_calls
+                .iter()
+                .find(|(span, _)| absolute(*span, base) == range)
+            {
+                return self.destination(Symbol::Method(*method));
+            }
+        }
+        None
     }
 
     /// Looks up the identifier at the cursor and projects its target in this snapshot.
@@ -229,6 +335,15 @@ impl AnalysisSession<'_> {
             });
         let symbol = call
             .and_then(|call| self.resolve_path(id, call.syntax()))
+            .or_else(|| {
+                parent
+                    .ancestors()
+                    .find(|n| {
+                        n.kind() == SyntaxKind::ClassType
+                            && n.text_range().end() == token.text_range().end()
+                    })
+                    .and_then(|ty| self.resolve_path(id, &ty))
+            })
             .or_else(|| self.resolve_path(id, &parent));
         symbol
             .and_then(|s| self.destination(s))

@@ -31,6 +31,14 @@ jux metadata --format-version 0
 
 基本的格式检查和单文件 lint 不需要 JDK。运行完整测试及外部构建导出器对照则需要 JDK 21（`JAVA_HOME` 与 `PATH` 指向同一套 JDK）、Gradle 9.9.4 和 Maven。
 
+## 编辑器与语言服务
+
+将 `jux` 加入 `PATH`，按 [VS Code](editors/vscode/README.md)、[Zed](editors/zed/README.md) 或 [Neovim](editors/neovim/README.md) 的说明安装扩展。其他 LSP 客户端将 Java 启动命令设为 `jux lsp --stdio`，以工作区目录为根。也可以用 `--listen 127.0.0.1:9257` 或 `--connect 127.0.0.1:9257` 调试单个客户端；TCP 连接没有身份认证，只应在可信环境使用。
+
+服务端自动识别 `jux.toml`、Maven 和 Gradle 项目；用 `--project path/to/jux-project.json` 指定导出的模型，用 `--jdk` 选择工具链。默认只做静态发现。**仅在信任项目时**运行 `jux.syncProject` 或启用 `--auto-sync`，因为同步可以执行项目的构建脚本。构建文件变更会触发重载；重载失败时保留未保存的编辑，并暂停全局改写。
+
+语法诊断和大纲先可用，随后是类型检查、补全、悬停和跳转。全局索引完成后才可查找引用；重命名还要求项目模型完整。打开的文档按版本校验。涉及未打开文件时，客户端必须支持修改确认；VS Code 和 Neovim 还会校验磁盘内容的 SHA-256。校验和实际写入不是原子操作，确认预览期间请避免同时修改文件。Zed 扩展不能拦截写入进行摘要校验。
+
 ## 构建与依赖管理
 
 在项目根目录创建 `jux.toml`，例如以下不含外部依赖的配置：

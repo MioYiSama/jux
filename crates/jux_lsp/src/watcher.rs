@@ -1,0 +1,184 @@
+//! Debounced project discovery and off-thread construction of complete replacement hosts.
+use crate::{Module, ServerConfig, WorkspaceLayout, WorkspaceLoader, protocol::normalize};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use jux_base::FileId;
+use jux_sema::{AnalysisHost, CompilationViewInput};
+use notify::{RecursiveMode, Watcher};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+pub(crate) fn build_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some(
+            "jux.toml"
+                | "jux.lock"
+                | "jux-project.json"
+                | "pom.xml"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+                | ".java-version"
+                | ".sdkmanrc"
+                | "lombok.config"
+        )
+    )
+}
+
+pub(crate) struct Project {
+    pub(crate) host: AnalysisHost,
+    pub(crate) files: HashMap<PathBuf, FileId>,
+    pub(crate) archives: Arc<HashMap<PathBuf, PathBuf>>,
+    pub(crate) gaps: Arc<Vec<String>>,
+    roots: Vec<(PathBuf, CompilationViewInput)>,
+    fallback: CompilationViewInput,
+}
+impl Project {
+    pub(crate) fn empty() -> Self {
+        let mut host = AnalysisHost::default();
+        let fallback = host.add_module(jux_sema::CompilationView::default());
+        Self {
+            host,
+            files: HashMap::new(),
+            archives: Arc::default(),
+            gaps: Arc::default(),
+            roots: Vec::new(),
+            fallback,
+        }
+    }
+    fn mount(layout: WorkspaceLayout, cache: &Path) -> Result<Self, String> {
+        let mut host = AnalysisHost::new(Some(cache.join("stubs")));
+        let mut files = HashMap::new();
+        let mut roots = Vec::new();
+        let mut first = None;
+        let mut gaps = layout.gaps;
+        for Module {
+            view,
+            roots: paths,
+            files: sources,
+        } in layout.modules
+        {
+            if !view.complete && gaps.is_empty() {
+                gaps.push(format!("partial project model: {}", view.module_id));
+            }
+            let module = host.add_module(view);
+            first.get_or_insert(module);
+            roots.extend(paths.iter().map(|p| (normalize(p), module)));
+            for source in sources {
+                let path = normalize(&source);
+                let text =
+                    fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let id = host
+                    .try_add_file(module, path.clone(), text.into())
+                    .map_err(|e| e.to_string())?;
+                files.insert(path, id);
+            }
+        }
+        let fallback =
+            first.unwrap_or_else(|| host.add_module(jux_sema::CompilationView::default()));
+        drop(host.snapshot());
+        Ok(Self {
+            host,
+            files,
+            archives: Arc::new(layout.archives),
+            gaps: Arc::new(gaps),
+            roots,
+            fallback,
+        })
+    }
+    pub(crate) fn overlay(&mut self, path: &Path, text: Arc<str>) -> FileId {
+        if let Some(&file) = self.files.get(path) {
+            self.host.update_file(file, text);
+            return file;
+        }
+        let module = self
+            .roots
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .map_or(self.fallback, |(_, m)| *m);
+        let file = self.host.add_file(module, path.to_owned(), text);
+        self.files.insert(path.to_owned(), file);
+        file
+    }
+}
+
+pub(crate) struct Loaded {
+    pub(crate) sequence: u64,
+    pub(crate) project: Result<Project, String>,
+}
+pub(crate) struct Reload {
+    triggers: Sender<(u64, bool)>,
+    pub(crate) changes: Receiver<()>,
+    pub(crate) loaded: Receiver<Loaded>,
+    pub(crate) sequence: u64,
+    _watch: Option<notify::RecommendedWatcher>,
+}
+impl Reload {
+    pub(crate) fn new(config: &ServerConfig, loader: Arc<dyn WorkspaceLoader>) -> Self {
+        let (events, changes) = crossbeam_channel::bounded(1);
+        let watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if let Ok(event) = event
+                && !event.kind.is_access()
+                && event.paths.iter().any(|p| build_file(p))
+            {
+                let _ = events.try_send(());
+            }
+        })
+        .and_then(|mut w| {
+            w.watch(&config.root, RecursiveMode::Recursive)?;
+            Ok(w)
+        })
+        .ok();
+        let changes = if watch.is_some() {
+            changes
+        } else {
+            crossbeam_channel::never()
+        };
+        let (triggers, requests) = unbounded::<(u64, bool)>();
+        let (tx, results) = unbounded();
+        let config = config.clone();
+        thread::spawn(move || {
+            while let Ok((mut sequence, mut sync)) = requests.recv() {
+                if sequence > 1 && !sync {
+                    while let Ok((next, explicit)) =
+                        requests.recv_timeout(Duration::from_millis(200))
+                    {
+                        sequence = next;
+                        sync |= explicit;
+                        if sync {
+                            break;
+                        }
+                    }
+                }
+                let result = if sync || config.auto_sync {
+                    loader.sync(&config.root)
+                } else {
+                    loader.discover(&config.root)
+                };
+                let project = result.and_then(|layout| Project::mount(layout, &config.cache));
+                if tx.send(Loaded { sequence, project }).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            triggers,
+            changes,
+            loaded: results,
+            sequence: 0,
+            _watch: watch,
+        }
+    }
+    pub(crate) fn request(&mut self, sync: bool) {
+        self.sequence += 1;
+        let _ = self.triggers.send((self.sequence, sync));
+    }
+}

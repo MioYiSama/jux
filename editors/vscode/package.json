@@ -1,0 +1,13 @@
+{
+  "name": "jux", "displayName": "jux Java", "description": "Java language support powered by jux", "version": "0.1.0", "publisher": "jux", "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"], "main": "./out/extension.js",
+  "capabilities": { "untrustedWorkspaces": { "supported": false, "description": "Starting a workspace language server requires a trusted workspace." } },
+  "activationEvents": ["onLanguage:java", "workspaceContains:jux.toml", "workspaceContains:jux-project.json", "workspaceContains:pom.xml", "workspaceContains:build.gradle", "workspaceContains:build.gradle.kts"],
+  "contributes": {
+    "commands": [{"command":"jux.restartServer","title":"jux: Restart Server"},{"command":"jux.syncProject","title":"jux: Sync Project"},{"command":"jux.showOutput","title":"jux: Show Output"}],
+    "configuration": {"title":"jux", "properties":{"jux.server.path":{"type":"string","default":"","description":"Path to the jux executable."}}}
+  },
+  "scripts": {"compile":"tsc -p ./", "check":"tsc --noEmit -p ./"},
+  "dependencies": {"vscode-languageclient":"^9.0.0"},
+  "devDependencies": {"@types/node":"^20.0.0","@types/vscode":"^1.85.0","typescript":"^5.0.0"}
+}

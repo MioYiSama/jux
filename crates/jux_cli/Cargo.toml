@@ -27,6 +27,7 @@ jux_fmt.workspace = true
 jux_javacd.workspace = true
 jux_jdk.workspace = true
 jux_lint.workspace = true
+jux_lsp.workspace = true
 jux_manifest.workspace = true
 jux_maven.workspace = true
 jux_migrate.workspace = true
@@ -47,5 +48,6 @@ mimalloc.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 [dev-dependencies]
+url.workspace = true
 zip.workspace = true
 

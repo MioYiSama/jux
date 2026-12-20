@@ -52,6 +52,8 @@ pub struct AugmentedClass {
     pub field_origins: Vec<Option<SyntheticOrigin>>,
     /// Method origins indexed alongside `declaration.methods`.
     pub method_origins: Vec<Option<SyntheticOrigin>>,
+    /// Generated accessor method index paired with its backing source field index.
+    pub accessors: Vec<(usize, usize)>,
     /// Generated nested builder and constants declarations.
     pub nested_types: Vec<SyntheticType>,
 }
@@ -70,6 +72,19 @@ impl AugmentedClass {
         {
             self.declaration.fields.push(field);
             self.field_origins.push(Some(origin));
+        }
+    }
+
+    fn add_accessor(
+        &mut self,
+        field: usize,
+        method: jux_stub::MethodDeclShape,
+        origin: SyntheticOrigin,
+    ) {
+        let index = self.declaration.methods.len();
+        self.add_method(method, origin);
+        if self.declaration.methods.len() != index {
+            self.accessors.push((index, field));
         }
     }
 
@@ -100,6 +115,7 @@ pub fn augmented_class(db: &dyn SourceDatabase, class: ClassId) -> AugmentedClas
         field_origins: vec![None; declaration.fields.len()],
         method_origins: vec![None; declaration.methods.len()],
         declaration,
+        accessors: Vec::new(),
         nested_types: Vec::new(),
     };
     builtin::augment(&mut result);

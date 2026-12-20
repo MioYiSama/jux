@@ -181,16 +181,40 @@ jobs:
             --test member_resolution_gate --test declaration_flow_gate --test pattern_coverage_gate --test control_flow_gate \
             --test annotation_use_gate --test annotation_decl_gate --test enum_gate --test generic_declaration_gate
           cargo test --locked -p jux_cli --test cli_check_gate
-          for package in jux_sema jux_lint; do
+          for package in jux_sema jux_lint jux_ide jux_lsp; do
             cargo tree --locked -p "$package" > "${RUNNER_TEMP}/${package}-tree.txt"
             if grep -E '(^|[[:space:]├└│─])tokio v' "${RUNNER_TEMP}/${package}-tree.txt"; then
               echo "tokio crossed the semantic compilation firewall" >&2
               exit 1
             fi
           done
+      - name: M3B rewrite safety and unopened-file protection
+        run: cargo test --locked -p jux_lsp --test m3b_safety_and_toctou_gate
+      - name: M3B incremental workload and latency
+        run: cargo test --locked --release -p jux_lsp --test m3b_workload_and_latency_gate -- --nocapture --test-threads=1
+      - name: M3B batch and editor diagnostic parity
+        run: cargo test --locked -p jux_cli --test m3b_check_lsp_parity_gate
       - name: Doc
         if: matrix.os == 'ubuntu-latest'
         run: cargo doc --workspace --all-features --no-deps
+
+  m3b-editors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: VS Code client
+        working-directory: editors/vscode
+        run: npm ci && npm run check && npm run compile && node --test test/verify.test.js
+      - name: Zed extension
+        run: cargo check --manifest-path editors/zed/Cargo.toml
+      - name: Neovim client
+        run: |
+          curl -fsSL https://github.com/neovim/neovim/releases/download/v0.11.5/nvim-linux-x86_64.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l editors/neovim/tests/rename.lua
 
   m3a-langtools-conformance:
     if: github.event_name == 'push' || github.event_name == 'pull_request'

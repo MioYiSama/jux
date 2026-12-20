@@ -17,11 +17,9 @@ use jux_cache::JuxDirs;
 use jux_diagnostics::{Diagnostic, FileSpan};
 use jux_fmt::{FormatOptions, FormatSession};
 use jux_lint::LintEngine;
-use jux_project::model::{
-    BuildSystemKind, CompletenessStatus, ModuleModel, ProjectModel, SearchPathEntry, SourceRootKind,
-};
+use jux_project::model::{BuildSystemKind, CompletenessStatus, ModuleModel, ProjectModel};
 use jux_project::{discover, sync};
-use jux_sema::{AnalysisHost, CompilationView, SourceVisibility};
+use jux_sema::{AnalysisHost, CompilationView};
 
 use crate::file_io;
 use crate::lint_cmd::{self, CheckedFile, LintArgs};
@@ -72,107 +70,53 @@ struct InputFile {
     original: Option<Arc<str>>,
 }
 
-fn paths(entries: &[SearchPathEntry]) -> Vec<PathBuf> {
-    entries
-        .iter()
-        .filter_map(|entry| match entry {
-            SearchPathEntry::ExternalJar { jar, .. } => Some(jar.clone()),
-            SearchPathEntry::ModuleOutput { classes_dir, .. } => Some(classes_dir.clone()),
-            _ => None,
-        })
-        .collect()
-}
+use jux_project::workspace_layout::{ModuleOwners, paths};
 
 fn compilation_view(
     args: &CheckArgs,
     model: &ProjectModel,
     module: &ModuleModel,
 ) -> Result<CompilationView> {
-    let jdk = model
-        .jdks
-        .get(&module.jdk)
-        .context("module references an unknown JDK")?;
-    let mut view = CompilationView::default();
-    view.module_id.clone_from(&module.id);
-    view.jdk_home.clone_from(&jdk.home);
-    view.host_release = jdk.feature;
-    let release = if args.source.is_some() {
-        None
-    } else {
-        args.release.or(module.language_level.release)
-    };
-    let target = release
-        .or(args.target)
-        .or(module.language_level.target)
-        .or(args.source)
-        .or(module.language_level.source)
-        .or(jdk.feature)
-        .unwrap_or(ReleaseTarget::MAX_STABLE);
-    let source = args
-        .source
-        .or(release)
-        .or(module.language_level.source)
-        .unwrap_or(target);
-    view.source_level = source;
-    view.release = target;
-    view.mode = if let Some(release) = release {
-        if let Some(host) = jdk.feature {
-            PlatformApiMode::for_release(host, release)?
-        } else {
-            PlatformApiMode::CurrentRelease(release)
-        }
-    } else {
-        let mode = PlatformApiMode::for_source_target(source, target)?;
-        if let Some(host_jdk) = jdk.feature.filter(|&host| target > host) {
-            return Err(
-                jux_base::PlatformApiError::ReleaseExceedsHostJdk { host_jdk, target }.into(),
-            );
-        }
-        if module.language_level.boot_classpath.is_empty() {
-            mode
-        } else {
-            PlatformApiMode::ExplicitBootClasspath
-        }
-    };
-    view.spec_channel = if let Some(channel) = &args.experimental_channel {
+    let mut adjusted = module.clone();
+    if args.source.is_some() {
+        adjusted.language_level.release = None;
+    } else if args.release.is_some() {
+        adjusted.language_level.release = args.release;
+    }
+    if args.source.is_some() {
+        adjusted.language_level.source = args.source;
+    }
+    if args.target.is_some() {
+        adjusted.language_level.target = args.target;
+    }
+    let mut view = jux_project::workspace_layout::compilation_view(model, &adjusted)?;
+    if let Some(channel) = &args.experimental_channel {
         let (profile, build) = channel
             .split_once(':')
             .context("--experimental-channel expects PROFILE:BUILD")?;
-        SpecChannel::experimental(profile, build)?
-    } else {
-        SpecChannel::Stable
-    };
-    view.extra_add_modules
-        .clone_from(&module.language_level.extra_add_modules);
+        view.spec_channel = SpecChannel::experimental(profile, build)?;
+    }
     view.extra_add_modules
         .extend(args.add_modules.iter().cloned());
-    view.classpath = args.classpath.as_ref().map_or_else(
-        || paths(&module.ordered_classpath),
-        |value| env::split_paths(value).collect(),
-    );
-    if matches!(view.mode, PlatformApiMode::ExplicitBootClasspath) {
-        let mut boot = paths(&module.language_level.boot_classpath);
-        boot.append(&mut view.classpath);
-        view.classpath = boot;
+    if let Some(classpath) = &args.classpath {
+        view.classpath = env::split_paths(classpath).collect();
+        if matches!(view.mode, PlatformApiMode::ExplicitBootClasspath) {
+            let mut boot = paths(&module.language_level.boot_classpath);
+            boot.append(&mut view.classpath);
+            view.classpath = boot;
+        }
+        view.lombok = view
+            .classpath
+            .iter()
+            .chain(&view.processor_path)
+            .any(|path| {
+                path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("lombok")
+                })
+            });
     }
-    view.modulepath = paths(&module.ordered_modulepath);
-    view.upgrade_modulepath = paths(&module.ordered_upgrade_modulepath);
-    view.processor_path = paths(&module.ordered_processor_path);
-    view.lombok = view.classpath.iter().chain(&view.processor_path).any(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("lombok"))
-    });
-    view.complete = model.completeness.status == CompletenessStatus::Complete
-        && model.build_system != BuildSystemKind::Detached;
-    view.dependencies = module
-        .ordered_classpath
-        .iter()
-        .chain(&module.ordered_modulepath)
-        .filter_map(|entry| match entry {
-            SearchPathEntry::ModuleOutput { module_id, .. } => Some(module_id.clone()),
-            _ => None,
-        })
-        .collect();
     Ok(view)
 }
 
@@ -207,24 +151,7 @@ fn analyze(snapshot: &jux_sema::AnalysisSnapshot, file: &InputFile) -> CheckedFi
     let session = snapshot.session();
     let source = session.text(file.id);
     let report = session.check_file(file.id);
-    let mut diagnostics: Vec<Diagnostic> = report
-        .diagnostics
-        .iter()
-        .filter(|d| {
-            !jux_lint::rules().iter().any(|rule| {
-                rule.code == d.code.as_str() && rule.tier == jux_lint::RuleTier::Semantic
-            })
-        })
-        .cloned()
-        .collect();
-    diagnostics.extend(file.engine.lint_with_semantic(&report, source, file.id));
-    diagnostics.extend(jux_lint::lint_semantic(
-        &report,
-        source,
-        file.engine.config(),
-    ));
-    diagnostics
-        .sort_by(|a, b| (a.primary_span.range, &a.code).cmp(&(b.primary_span.range, &b.code)));
+    let diagnostics = jux_lint::check_file_diagnostics(&report, source, &file.engine);
     CheckedFile {
         original_id: Some(file.id),
         path: file.path.clone(),
@@ -257,60 +184,6 @@ fn normalize_path(path: &Path) -> Result<(PathBuf, PathBuf)> {
             }
             Err(error) => return Err(error.into()),
         }
-    }
-}
-
-struct ModuleOwners {
-    roots: Vec<(PathBuf, (u8, usize), usize)>,
-}
-
-impl ModuleOwners {
-    fn new(model: &ProjectModel) -> Result<Self> {
-        let mut roots = Vec::new();
-        for (index, module) in model.modules.iter().enumerate() {
-            for (kind, root) in module
-                .source_roots
-                .iter()
-                .map(|root| (1, &root.path))
-                .chain(std::iter::once((0, &module.root)))
-            {
-                let root = normalize_path(&model.workspace_root.join(root))?.0;
-                let score = (kind, root.components().count());
-                roots.push((root, score, index));
-            }
-        }
-        Ok(Self { roots })
-    }
-
-    fn owner(&self, model: &ProjectModel, path: &Path, selected: Option<&str>) -> Result<usize> {
-        let mut best: Option<((u8, usize), usize)> = None;
-        let mut ambiguous = false;
-        for (root, score, index) in &self.roots {
-            if path.starts_with(root) {
-                match best {
-                    Some((previous, other)) if previous == *score && other != *index => {
-                        ambiguous = true;
-                    }
-                    Some((previous, _)) if previous >= *score => {}
-                    _ => {
-                        best = Some((*score, *index));
-                        ambiguous = false;
-                    }
-                }
-            }
-        }
-        if ambiguous {
-            bail!("{} belongs to multiple project modules", path.display());
-        }
-        let index = match best {
-            Some((_, index)) => index,
-            None if model.modules.len() == 1 => 0,
-            None => bail!("{} has no unambiguous project module", path.display()),
-        };
-        if selected.is_some_and(|id| model.modules[index].id != id) {
-            bail!("{} does not belong to the selected module", path.display());
-        }
-        Ok(index)
     }
 }
 
@@ -561,102 +434,50 @@ fn add_module_views(
     args: &CheckArgs,
     model: &ProjectModel,
     module: &ModuleModel,
-    mut view: CompilationView,
+    view: CompilationView,
     script_graph: Option<&jux_resolver::ResolvedGraph>,
 ) -> Result<ModuleViews> {
-    let native = model.build_system == BuildSystemKind::Jux;
-    let has_test = native
-        && (module.test_compilation.is_some()
-            || module
-                .source_roots
-                .iter()
-                .any(|root| root.kind == SourceRootKind::Test));
-    let mut roots = Vec::new();
-    if has_test {
-        let generated_test = module.test_compilation.as_ref().map_or_else(
-            || vec![module.root.join("target/jux/generated-sources/apt/test")],
-            |test| test.generated_roots.clone(),
-        );
-        for root in &module.source_roots {
-            let is_test = root.kind == SourceRootKind::Test
-                || (root.kind == SourceRootKind::Generated && generated_test.contains(&root.path));
-            let path = normalize_path(&model.workspace_root.join(&root.path))?.0;
-            if roots
-                .iter()
-                .any(|(other, role)| *other == path && *role != is_test)
-            {
-                bail!(
-                    "ambiguous overlapping main and test source root {}",
-                    path.display()
-                );
-            }
-            roots.push((path, is_test));
-        }
-    }
-    let test_graph = module
-        .test_compilation
-        .as_ref()
-        .and_then(|test| test.ordered_classpath.as_ref());
-    if native && test_graph.is_some() {
-        view.source_visibility = SourceVisibility::Direct;
-    }
-    let test_view = if has_test {
-        let test_id = format!("{}#test", module.id);
-        if model.modules.iter().any(|other| other.id == test_id) {
-            bail!("internal test view id collision: {test_id}");
-        }
-        let mut test = view.clone();
-        test.module_id = test_id;
-        test.modulepath.clear();
-        test.upgrade_modulepath.clear();
-        if args.classpath.is_none() {
-            test.classpath = test_graph.map_or_else(Vec::new, |graph| paths(graph));
-            if matches!(test.mode, PlatformApiMode::ExplicitBootClasspath) {
-                let mut boot = paths(&module.language_level.boot_classpath);
-                boot.append(&mut test.classpath);
-                test.classpath = boot;
-            }
-            if let Some(graph) = script_graph {
+    let layout = jux_project::workspace_layout::module_layout(
+        model,
+        module,
+        view,
+        args.classpath.is_some(),
+    )?;
+    let test = if let Some(mut test) = layout.test {
+        if let Some(graph) = script_graph {
+            if args.classpath.is_none() {
                 test.classpath
                     .extend(graph.compile.iter().filter_map(|entry| match entry {
                         jux_resolver::ResolvedEntry::ExternalJar { path, .. } => Some(path.clone()),
                         jux_resolver::ResolvedEntry::ModuleOutput { .. } => None,
                     }));
             }
+            test.lombok |= graph.compile.iter().chain(&graph.processor).any(|entry| {
+                matches!(entry, jux_resolver::ResolvedEntry::ExternalJar { logical_filename, .. } if logical_filename.to_ascii_lowercase().contains("lombok"))
+            });
         }
-        if let Some(graph) = test_graph {
-            test.dependencies = graph
-                .iter()
-                .filter_map(|entry| match entry {
-                    SearchPathEntry::ModuleOutput { module_id, .. } => Some(module_id.clone()),
-                    _ => None,
-                })
-                .collect();
-            test.source_visibility = SourceVisibility::Direct;
-        } else {
-            test.dependencies = vec![module.id.clone()];
-            test.source_visibility = SourceVisibility::Transitive;
-            test.complete = false;
+        if !test.complete
+            && module
+                .test_compilation
+                .as_ref()
+                .and_then(|test| test.ordered_classpath.as_ref())
+                .is_none()
+        {
             writeln!(
                 io::stderr().lock(),
                 "note: partial test compilation for {}: test graph unavailable; run jux sync",
                 module.id
             )?;
         }
-        test.lombok = test.classpath.iter().chain(&test.processor_path).any(|path| {
-            path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().contains("lombok"))
-        }) || script_graph.is_some_and(|graph| graph.compile.iter().chain(&graph.processor).any(|entry| {
-            matches!(entry, jux_resolver::ResolvedEntry::ExternalJar { logical_filename, .. } if logical_filename.to_ascii_lowercase().contains("lombok"))
-        }));
         Some(host.add_module(test))
     } else {
         None
     };
-    let main = host.add_module(view);
+    let main = host.add_module(layout.main);
     Ok(ModuleViews {
         main,
-        test: test_view,
-        roots,
+        test,
+        roots: layout.roots,
     })
 }
 

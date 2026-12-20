@@ -1,0 +1,530 @@
+//! Fail-closed semantic rename planning.
+
+use std::path::PathBuf;
+
+use jux_base::{FileId, Utf8Offset, Utf8Range};
+use jux_sema::NavigationTarget;
+use jux_syntax::{SyntaxElement, SyntaxKind};
+use thiserror::Error;
+
+use crate::{Context, Edit, ReadinessStage, references};
+
+/// A file's snapshot-relative edits and optional public-type file move.
+#[derive(Debug, Clone)]
+pub struct FileRenamePlan {
+    /// Source file identity.
+    pub file_id: FileId,
+    /// SHA-256 of the snapshot text.
+    pub expected_sha256: jux_base::Sha256Digest,
+    /// Non-overlapping identifier edits.
+    pub edits: Vec<Edit>,
+    /// Destination for a public top-level type's source file.
+    pub rename_file_to: Option<PathBuf>,
+}
+
+/// A rename that passed the semantic and workspace safety checks.
+#[derive(Debug, Clone)]
+pub struct ValidatedWorkspaceEdit {
+    /// Affected files in deterministic path order.
+    pub files: Vec<FileRenamePlan>,
+}
+
+/// A rename cannot be performed without risking an incorrect rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum RewriteDenialReason {
+    /// The project model omits potentially affected sources or dependencies.
+    #[error("incomplete project model: {gaps:?}")]
+    IncompleteProjectModel {
+        /// Descriptions of missing model inputs.
+        gaps: Vec<String>,
+    },
+    /// The current revision has not finished global indexing.
+    #[error("global index is warming up")]
+    GlobalIndexWarmingUp,
+    /// An open document no longer has the expected version.
+    #[error("document version mismatch: {file:?}")]
+    DocumentVersionMismatch {
+        /// Changed document.
+        file: FileId,
+    },
+    /// The replacement cannot be used as a Java identifier.
+    #[error("invalid Java identifier: {new_name}")]
+    InvalidIdentifier {
+        /// Rejected replacement.
+        new_name: String,
+    },
+    /// A declaration or visible binding conflicts with the replacement.
+    #[error("name conflict at {file:?}:{range}: {detail}")]
+    NameConflict {
+        /// File containing the conflict.
+        file: FileId,
+        /// Conflicting location.
+        range: Utf8Range,
+        /// Human-readable reason.
+        detail: String,
+    },
+    /// The declaration belongs to a read-only dependency.
+    #[error("external target is read-only")]
+    ExternalTargetReadOnly,
+    /// The symbol cannot be rewritten with the available semantic evidence.
+    #[error("the selected symbol cannot be safely renamed")]
+    Unsupported,
+    /// A potentially relevant occurrence could not be resolved.
+    #[error("an occurrence could not be resolved safely")]
+    Unresolved,
+}
+
+fn conflict(file: FileId, range: Utf8Range, detail: &str) -> RewriteDenialReason {
+    RewriteDenialReason::NameConflict {
+        file,
+        range,
+        detail: detail.to_owned(),
+    }
+}
+
+/// Returns the selected identifier range when its declaration is writable.
+#[must_use]
+pub fn prepare_rename(ctx: &Context<'_>, offset: Utf8Offset) -> Option<Utf8Range> {
+    if references::local_references(ctx, offset).is_some() {
+        let parse = ctx.session.parse(ctx.file);
+        return parse
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| token.kind() == SyntaxKind::Ident && token.text_range().contains(offset))
+            .map(|token| token.text_range());
+    }
+    let symbol = ctx.session.symbol_at(ctx.file, offset)?;
+    match symbol.target {
+        NavigationTarget::Source { file, range } => {
+            let selected = ctx
+                .session
+                .text(ctx.file)
+                .get(symbol.range.start().as_usize()..symbol.range.end().as_usize())?;
+            let declaration = ctx
+                .session
+                .text(file)
+                .get(range.start().as_usize()..range.end().as_usize())?;
+            (selected == declaration).then_some(symbol.range)
+        }
+        NavigationTarget::Binary { .. } => None,
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first == '$' || unicode_ident::is_xid_start(first))
+        && chars.all(|c| c == '$' || unicode_ident::is_xid_continue(c))
+        && !matches!(
+            name,
+            "_" | "abstract"
+                | "assert"
+                | "boolean"
+                | "break"
+                | "byte"
+                | "case"
+                | "catch"
+                | "char"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "do"
+                | "double"
+                | "else"
+                | "enum"
+                | "extends"
+                | "final"
+                | "finally"
+                | "float"
+                | "for"
+                | "goto"
+                | "if"
+                | "implements"
+                | "import"
+                | "instanceof"
+                | "int"
+                | "interface"
+                | "long"
+                | "native"
+                | "new"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "return"
+                | "short"
+                | "static"
+                | "strictfp"
+                | "super"
+                | "switch"
+                | "synchronized"
+                | "this"
+                | "throw"
+                | "throws"
+                | "transient"
+                | "try"
+                | "void"
+                | "volatile"
+                | "while"
+                | "true"
+                | "false"
+                | "null"
+                | "var"
+                | "yield"
+                | "record"
+                | "sealed"
+                | "permits"
+                | "non-sealed"
+                | "module"
+                | "open"
+                | "opens"
+                | "exports"
+                | "requires"
+                | "transitive"
+                | "to"
+                | "uses"
+                | "provides"
+                | "with"
+                | "when"
+        )
+}
+
+/// Plans a rename against the immutable analysis snapshot.
+///
+/// # Errors
+/// Returns an error when the model, identifiers, or semantic evidence are insufficient.
+#[expect(
+    clippy::too_many_lines,
+    reason = "rename validates the complete workspace before producing any edits"
+)]
+pub fn rename(
+    ctx: &Context<'_>,
+    stage: ReadinessStage,
+    offset: Utf8Offset,
+    new_name: &str,
+    gaps: &[String],
+) -> Result<ValidatedWorkspaceEdit, RewriteDenialReason> {
+    if !gaps.is_empty() || ctx.session.files().any(|f| !ctx.session.view(f).complete) {
+        return Err(RewriteDenialReason::IncompleteProjectModel {
+            gaps: gaps.to_vec(),
+        });
+    }
+    if stage != ReadinessStage::GlobalIndexReady || ctx.index.is_none() {
+        return Err(RewriteDenialReason::GlobalIndexWarmingUp);
+    }
+    if !valid_name(new_name) {
+        return Err(RewriteDenialReason::InvalidIdentifier {
+            new_name: new_name.to_owned(),
+        });
+    }
+    if let Some((declaration, occurrences)) = references::local_references(ctx, offset) {
+        if ctx
+            .session
+            .text(ctx.file)
+            .get(declaration.start().as_usize()..declaration.end().as_usize())
+            == Some(new_name)
+        {
+            return Ok(ValidatedWorkspaceEdit { files: Vec::new() });
+        }
+        if let Some(range) = references::local_name_conflicts(ctx, declaration, new_name) {
+            return Err(conflict(
+                ctx.file,
+                range,
+                "identifier would collide within the local scope",
+            ));
+        }
+        let edits = occurrences
+            .into_iter()
+            .map(|range| Edit {
+                range,
+                text: new_name.to_owned(),
+            })
+            .collect();
+        return Ok(ValidatedWorkspaceEdit {
+            files: vec![FileRenamePlan {
+                file_id: ctx.file,
+                expected_sha256: jux_base::Sha256Digest::hash(
+                    ctx.session.text(ctx.file).as_bytes(),
+                ),
+                edits,
+                rename_file_to: None,
+            }],
+        });
+    }
+    let symbol = ctx
+        .session
+        .symbol_at(ctx.file, offset)
+        .ok_or(RewriteDenialReason::Unsupported)?;
+    let NavigationTarget::Source {
+        file: declaration_file,
+        range: declaration_range,
+    } = symbol.target
+    else {
+        return Err(RewriteDenialReason::ExternalTargetReadOnly);
+    };
+    let old_name = ctx
+        .session
+        .text(ctx.file)
+        .get(symbol.range.start().as_usize()..symbol.range.end().as_usize())
+        .ok_or(RewriteDenialReason::Unsupported)?;
+    if ctx
+        .session
+        .text(declaration_file)
+        .get(declaration_range.start().as_usize()..declaration_range.end().as_usize())
+        != Some(old_name)
+    {
+        return Err(RewriteDenialReason::Unsupported);
+    }
+    if old_name == new_name {
+        return Ok(ValidatedWorkspaceEdit { files: Vec::new() });
+    }
+    let shape = ctx.session.decl_shape(declaration_file);
+    let map = ctx.session.source_map(declaration_file);
+    let mut move_to = None;
+    let mut known = false;
+    for (i, ty) in shape.types.iter().enumerate() {
+        if map
+            .type_spans
+            .get(i)
+            .is_some_and(|span| span.name_range == declaration_range)
+        {
+            known = true;
+            for file in ctx.session.files() {
+                let other = ctx.session.decl_shape(file);
+                if other.package != shape.package
+                    || (ty.parent.is_some() && file != declaration_file)
+                {
+                    continue;
+                }
+                if let Some((index, _)) = other.types.iter().enumerate().find(|(_, candidate)| {
+                    candidate.parent == ty.parent && candidate.name == new_name
+                }) && let Some(span) = ctx.session.source_map(file).type_spans.get(index)
+                {
+                    return Err(conflict(
+                        file,
+                        span.name_range,
+                        "a type with this name already exists in the same scope",
+                    ));
+                }
+            }
+            if ty.parent.is_none() && ty.modifiers.split_whitespace().any(|m| m == "public") {
+                let path = ctx.session.path(declaration_file);
+                let dest = path.with_file_name(format!("{new_name}.java"));
+                if dest.exists() || ctx.session.files().any(|f| ctx.session.path(f) == dest) {
+                    return Err(conflict(
+                        ctx.file,
+                        Utf8Range::empty(offset),
+                        "the new name conflicts with an existing declaration or binding",
+                    ));
+                }
+                move_to = Some(dest);
+            }
+        }
+        if let Some(spans) = map.method_spans.get(i) {
+            for (method, span) in ty.methods.iter().zip(spans) {
+                if span.name_range == declaration_range {
+                    known = true;
+                    if method.constructor {
+                        let type_range = map
+                            .type_spans
+                            .get(i)
+                            .ok_or(RewriteDenialReason::Unsupported)?
+                            .name_range;
+                        let declaration_ctx = Context {
+                            session: ctx.session,
+                            file: declaration_file,
+                            index: ctx.index,
+                            archives: ctx.archives,
+                            cache: ctx.cache,
+                        };
+                        return rename(&declaration_ctx, stage, type_range.start(), new_name, gaps);
+                    }
+                    if !method
+                        .modifiers
+                        .split_whitespace()
+                        .any(|modifier| matches!(modifier, "private" | "static"))
+                    {
+                        let family = ctx
+                            .session
+                            .override_family(declaration_file, declaration_range)
+                            .ok_or(RewriteDenialReason::Unsupported)?;
+                        for (member_file, member_range) in family {
+                            let member_shape = ctx.session.decl_shape(member_file);
+                            let member_map = ctx.session.source_map(member_file);
+                            for (owner, candidate_type) in member_shape.types.iter().enumerate() {
+                                if member_map.method_spans.get(owner).is_some_and(|spans| {
+                                    spans.iter().any(|span| span.name_range == member_range)
+                                }) && candidate_type.methods.iter().any(|candidate| {
+                                    candidate.name == new_name
+                                        && candidate
+                                            .params
+                                            .iter()
+                                            .map(|param| &param.ty)
+                                            .eq(method.params.iter().map(|param| &param.ty))
+                                }) {
+                                    return Err(conflict(
+                                        ctx.file,
+                                        Utf8Range::empty(offset),
+                                        "the new name conflicts with an existing declaration or binding",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, conflict_span)) =
+                        ty.methods.iter().zip(spans).find(|(candidate, _)| {
+                            candidate.name == new_name
+                                && candidate
+                                    .params
+                                    .iter()
+                                    .map(|p| &p.ty)
+                                    .eq(method.params.iter().map(|p| &p.ty))
+                        })
+                    {
+                        return Err(conflict(
+                            declaration_file,
+                            conflict_span.name_range,
+                            "a method with this signature already exists",
+                        ));
+                    }
+                }
+            }
+        }
+        if map
+            .field_spans
+            .get(i)
+            .is_some_and(|spans| spans.iter().any(|s| s.name_range == declaration_range))
+        {
+            known = true;
+            if let Some((index, _)) = ty
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == new_name)
+                && let Some(span) = map.field_spans.get(i).and_then(|spans| spans.get(index))
+            {
+                return Err(conflict(
+                    declaration_file,
+                    span.name_range,
+                    "a field with this name already exists",
+                ));
+            }
+        }
+    }
+    if !known {
+        return Err(RewriteDenialReason::Unsupported);
+    }
+    for file in ctx.session.files() {
+        if ctx
+            .index
+            .and_then(|index| index.filters.get(&file))
+            .is_some_and(|filter| !filter.contains(old_name))
+        {
+            continue;
+        }
+        // Unicode escapes are processed before tokenization and can hide identifiers.
+        if ctx.session.text(file).contains("\\u") {
+            return Err(RewriteDenialReason::Unresolved);
+        }
+        let parse = ctx.session.parse(file);
+        if !parse.ok() {
+            return Err(RewriteDenialReason::Unresolved);
+        }
+        for token in parse
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+        {
+            if token.kind() != SyntaxKind::Ident {
+                continue;
+            }
+            if token.text() == old_name
+                && ctx
+                    .session
+                    .symbol_at(file, token.text_range().start())
+                    .is_none()
+            {
+                let other = Context {
+                    session: ctx.session,
+                    file,
+                    index: ctx.index,
+                    archives: ctx.archives,
+                    cache: ctx.cache,
+                };
+                if references::local_references(&other, token.text_range().start()).is_none() {
+                    return Err(RewriteDenialReason::Unresolved);
+                }
+            }
+        }
+    }
+    let occurrences = references::references(ctx, offset, true);
+    if occurrences.is_empty() {
+        return Err(RewriteDenialReason::Unsupported);
+    }
+    let mut files = Vec::new();
+    for file in ctx.session.files() {
+        let path = ctx.session.path(file);
+        if occurrences.iter().any(|target| {
+            target.path == path && target.range.slice(ctx.session.text(file)) != Some(old_name)
+        }) {
+            return Err(RewriteDenialReason::Unsupported);
+        }
+        if occurrences
+            .iter()
+            .filter(|target| target.path == path)
+            .any(|target| {
+                ctx.session
+                    .body_facts(file, target.range.start())
+                    .is_some_and(|facts| facts.locals.iter().any(|(name, _)| name == new_name))
+            })
+        {
+            return Err(conflict(
+                ctx.file,
+                Utf8Range::empty(offset),
+                "the new name conflicts with an existing declaration or binding",
+            ));
+        }
+        let edits: Vec<_> = occurrences
+            .iter()
+            .filter(|target| target.path == path)
+            .map(|target| Edit {
+                range: target.range,
+                text: new_name.to_owned(),
+            })
+            .collect();
+        if !edits.is_empty() {
+            files.push(FileRenamePlan {
+                file_id: file,
+                expected_sha256: jux_base::Sha256Digest::hash(ctx.session.text(file).as_bytes()),
+                edits,
+                rename_file_to: if file == declaration_file {
+                    move_to.clone()
+                } else {
+                    None
+                },
+            });
+        }
+    }
+    files.sort_by(|a, b| ctx.session.path(a.file_id).cmp(ctx.session.path(b.file_id)));
+    Ok(ValidatedWorkspaceEdit { files })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_name;
+
+    #[test]
+    fn rejects_keywords_and_malformed_names() {
+        for name in ["", "1x", "class", "record", "a-b", "_"] {
+            assert!(!valid_name(name), "{name}");
+        }
+        for name in ["alpha", "$value", "_value", "π"] {
+            assert!(valid_name(name), "{name}");
+        }
+    }
+}

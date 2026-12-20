@@ -35,6 +35,7 @@ fn record_synthesis_suppresses_explicit_accessor_and_constructor() {
         field_origins: Vec::new(),
         method_origins: vec![None; declaration.methods.len()],
         declaration,
+        accessors: Vec::new(),
         nested_types: Vec::new(),
     };
     builtin::augment(&mut class);

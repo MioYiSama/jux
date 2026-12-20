@@ -148,11 +148,19 @@ impl CtSymArchive {
 
     /// Enumerates module owners and internal class names without decompressing entries.
     pub fn classes_in_package(&self, release: u16, internal_package: &str) -> Vec<(&str, &str)> {
+        self.directory_classes(release, Some(internal_package))
+    }
+
+    pub(crate) fn directory_classes(
+        &self,
+        release: u16,
+        filter: Option<&str>,
+    ) -> Vec<(&str, &str)> {
         let bit = 1_u64.checked_shl(u32::from(release)).unwrap_or(0);
         let mut result = Vec::new();
         for (name, entries) in &self.entries {
             let (package, _) = name.rsplit_once('/').unwrap_or(("", name));
-            if package == internal_package {
+            if filter.is_none_or(|p| p == package) {
                 for entry in entries.iter().filter(|entry| entry.versions & bit != 0) {
                     result.push((entry.module.as_ref(), name.as_ref()));
                 }

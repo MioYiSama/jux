@@ -457,6 +457,13 @@ impl JimageArchive {
         &self,
         internal_package: &str,
     ) -> Result<Vec<(String, String)>, JimageError> {
+        self.directory_classes(Some(internal_package))
+    }
+
+    pub(crate) fn directory_classes(
+        &self,
+        package: Option<&str>,
+    ) -> Result<Vec<(String, String)>, JimageError> {
         let mut result = Vec::new();
         for slot in 0..self.table_len {
             let offset = u32_at(
@@ -468,7 +475,9 @@ impl JimageArchive {
                 continue;
             }
             let location = self.location(offset)?;
-            if self.string(location.parent)? != internal_package.as_bytes()
+            let internal_package = std::str::from_utf8(self.string(location.parent)?)
+                .map_err(|_| JimageError::Invalid("invalid package name"))?;
+            if package.is_some_and(|p| p != internal_package)
                 || self.string(location.extension)? != b"class"
             {
                 continue;

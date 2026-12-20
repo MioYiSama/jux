@@ -9,7 +9,7 @@ use jux_stub::{StubPack, StubStore};
 use std::collections::HashMap;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 pub use archive::PhysicalArchiveCache;
@@ -37,6 +37,9 @@ pub enum QueryEventKind {
 #[derive(Default)]
 struct Resources {
     archives: PhysicalArchiveCache,
+    class_entries: AtomicUsize,
+    class_bytes: AtomicU64,
+    inferred: papaya::HashMap<jux_base::FileId, AtomicUsize>,
     store: Option<StubStore>,
     counts: [AtomicUsize; QueryEventKind::InferBody as usize + 1],
 }
@@ -52,6 +55,10 @@ pub trait SourceDatabase: salsa::Database {
     fn stub_store(&self) -> Option<&StubStore>;
     /// Records an execution inside a tracked function.
     fn record_query_event(&self, kind: QueryEventKind);
+    /// Counts physical class reads, not hits on the semantic memo table.
+    fn record_class_load(&self, bytes: usize);
+    /// Attributes an inference execution to the source that owns the body.
+    fn record_inference(&self, file: jux_base::FileId);
 }
 
 /// Salsa storage with a thread-local query stack.
@@ -76,6 +83,19 @@ impl SourceDatabase for RootDatabase {
     }
     fn stub_store(&self) -> Option<&StubStore> {
         self.resources.store.as_ref()
+    }
+    fn record_class_load(&self, bytes: usize) {
+        self.resources.class_entries.fetch_add(1, Ordering::Relaxed);
+        self.resources
+            .class_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+    fn record_inference(&self, file: jux_base::FileId) {
+        self.resources
+            .inferred
+            .pin()
+            .get_or_insert_with(file, AtomicUsize::default)
+            .fetch_add(1, Ordering::Relaxed);
     }
     fn record_query_event(&self, kind: QueryEventKind) {
         self.resources.counts[kind as usize].fetch_add(1, Ordering::Relaxed);
@@ -146,5 +166,33 @@ impl DatabaseSnapshot {
             resources: Arc::clone(&self.resources),
             packs: Arc::clone(&self.packs),
         }
+    }
+}
+
+/// Physical classfile work for one database lifetime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkloadStats {
+    /// Number of classfiles read, including repeated reads.
+    pub class_entries_loaded: usize,
+    /// Uncompressed payload bytes.
+    pub class_bytes_loaded: u64,
+}
+
+impl RootDatabase {
+    /// Samples cumulative counters across all workers.
+    pub fn workload_stats(&self) -> WorkloadStats {
+        WorkloadStats {
+            class_entries_loaded: self.resources.class_entries.load(Ordering::Relaxed),
+            class_bytes_loaded: self.resources.class_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Number of body inference cache misses attributed to one source.
+    pub fn inferred_bodies(&self, file: jux_base::FileId) -> usize {
+        self.resources
+            .inferred
+            .pin()
+            .get(&file)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
     }
 }

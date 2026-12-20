@@ -91,6 +91,7 @@ fn bytecode_class_query(
                 .as_ref()
                 .is_none_or(|modules| modules.contains(&class.module))
         {
+            db.record_class_load(class.bytes.len());
             let decoded = decode_class(&class.bytes, &config.spec_channel)
                 .map_err(|error| error.to_string())?;
             return Ok(Some(Arc::new(convert_class(&decoded))));
@@ -109,6 +110,7 @@ fn bytecode_class_query(
             && let Ok(Some(class)) = catalog.host_class(&internal)
             && class.module == module
         {
+            db.record_class_load(class.bytes.len());
             let decoded = decode_class(&class.bytes, &config.spec_channel)
                 .map_err(|error| error.to_string())?;
             return Ok(Some(Arc::new(convert_class(&decoded))));
@@ -346,6 +348,7 @@ fn read_path(
         let Some(bytes) = reader.read_class(name).map_err(|error| error.to_string())? else {
             return Ok(None);
         };
+        db.record_class_load(bytes.len());
         bytes
     } else {
         let Ok(jar) = db.archive_cache().jar(path) else {
@@ -355,6 +358,7 @@ fn read_path(
             let descriptor = jar.select("module-info", config.release);
             if let Some(index) = descriptor.entry {
                 let bytes = jar.read_entry(index).map_err(|error| error.to_string())?;
+                db.record_class_load(bytes.len());
                 if !exports_package(&bytes, config, name, requester) {
                     return Ok(None);
                 }
@@ -364,6 +368,7 @@ fn read_path(
             return Ok(None);
         };
         let bytes = jar.read_entry(index).map_err(|error| error.to_string())?;
+        db.record_class_load(bytes.len());
         let class =
             decode_class(&bytes, &config.spec_channel).map_err(|error| error.to_string())?;
         return Ok((class.name == name).then(|| Arc::new(convert_class(&class))));
@@ -891,6 +896,7 @@ fn path_module(
     let jar = db.archive_cache().jar(path).ok()?;
     if let Some(index) = jar.select("module-info", config.release).entry {
         let bytes = jar.read_entry(index).ok()?;
+        db.record_class_load(bytes.len());
         let class = decode_class(&bytes, &config.spec_channel).ok()?;
         return class.attributes.module.as_ref().map(module_info);
     }
@@ -1264,6 +1270,7 @@ fn named_platform_class(
         {
             let archive = db.archive_cache().ct_sym(&home.join("lib/ct.sym")).ok()?;
             for (owner, bytes) in archive.lookup(release.feature(), internal).ok()? {
+                db.record_class_load(bytes.len());
                 if visible(owner)
                     && let Ok(class) = decode_class(&bytes, &config.spec_channel)
                 {
@@ -1280,6 +1287,7 @@ fn named_platform_class(
             if !visible(&class.module) {
                 return None;
             }
+            db.record_class_load(class.bytes.len());
             decode_class(&class.bytes, &config.spec_channel)
                 .ok()
                 .map(|class| Arc::new(convert_class(&class)))
@@ -1292,6 +1300,7 @@ fn named_platform_class(
             if !visible(&class.module) {
                 return None;
             }
+            db.record_class_load(class.bytes.len());
             decode_class(&class.bytes, &config.spec_channel)
                 .ok()
                 .map(|class| Arc::new(convert_class(&class)))

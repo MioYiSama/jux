@@ -1,0 +1,24 @@
+[package]
+name = "jux_ide"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jux_augment.workspace = true
+jux_base.workspace = true
+jux_classfile.workspace = true
+jux_diagnostics.workspace = true
+jux_fmt.workspace = true
+jux_lint.workspace = true
+jux_sema.workspace = true
+jux_stub.workspace = true
+jux_syntax.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+unicode-ident.workspace = true

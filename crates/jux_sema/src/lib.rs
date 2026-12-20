@@ -1,6 +1,8 @@
 //! Shared, read-only Java analysis for batch tooling and editor requests.
 
 mod checks;
+mod cursor;
+mod hierarchy;
 mod host;
 mod navigation;
 
@@ -11,6 +13,7 @@ use jux_hir::{BodyId, ImportFact};
 use jux_syntax::Parse;
 use rustc_hash::FxHashMap;
 
+pub use cursor::{BinaryClassLocation, BodyCursorContext, SymbolResolution};
 pub use host::{AnalysisHost, AnalysisSnapshot};
 pub use jux_db::{CompilationView, CompilationViewInput, QueryEventKind, SourceVisibility};
 pub use jux_types::Nullness;
@@ -120,5 +123,23 @@ impl AnalysisSession<'_> {
             imports,
             equals_hashcode_satisfied,
         }
+    }
+}
+
+impl AnalysisSession<'_> {
+    /// Physical bytecode work across all sessions on this host.
+    pub fn workload_stats(&self) -> jux_db::WorkloadStats {
+        self.db.workload_stats()
+    }
+
+    /// Real inference executions in this file across all revisions of the host.
+    pub fn inferred_bodies(&self, file: FileId) -> usize {
+        self.db.inferred_bodies(file)
+    }
+
+    /// Reuses central directories already opened by semantic queries.
+    pub fn archives(&self) -> &jux_db::PhysicalArchiveCache {
+        use jux_db::SourceDatabase as _;
+        self.db.archive_cache()
     }
 }

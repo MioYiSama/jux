@@ -117,12 +117,8 @@ impl LintEngine {
         diagnostics
     }
 
-    pub(crate) fn lint_parsed(
-        &self,
-        file_id: FileId,
-        source: &str,
-        parsed: &Parse,
-    ) -> Vec<Diagnostic> {
+    /// Runs syntax-only rules on an existing full parse without reparsing.
+    pub fn lint_parsed(&self, file_id: FileId, source: &str, parsed: &Parse) -> Vec<Diagnostic> {
         if self.active.is_empty() {
             return Vec::new();
         }

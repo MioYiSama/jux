@@ -1,0 +1,36 @@
+[package]
+name = "jux_lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jux_base.workspace = true
+jux_diagnostics.workspace = true
+jux_fmt.workspace = true
+jux_lint.workspace = true
+jux_sema.workspace = true
+jux_stub.workspace = true
+jux_ide.workspace = true
+crossbeam-channel.workspace = true
+dunce.workspace = true
+lsp-server.workspace = true
+lsp-types.workspace = true
+notify.workspace = true
+memory-stats.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+tikv-jemalloc-ctl.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip.workspace = true

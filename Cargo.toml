@@ -11,10 +11,12 @@ members = [
     "crates/jux_diagnostics",
     "crates/jux_fmt",
     "crates/jux_hir",
+    "crates/jux_ide",
     "crates/jux_javacd",
     "crates/jux_jdk",
     "crates/jux_lexer",
     "crates/jux_lint",
+    "crates/jux_lsp",
     "crates/jux_manifest",
     "crates/jux_maven",
     "crates/jux_migrate",
@@ -27,10 +29,10 @@ members = [
     "crates/jux_types",
     "crates/jux_vfs",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "editors/zed"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -46,10 +48,12 @@ jux_db = { path = "crates/jux_db" }
 jux_diagnostics = { path = "crates/jux_diagnostics" }
 jux_fmt = { path = "crates/jux_fmt" }
 jux_hir = { path = "crates/jux_hir" }
+jux_ide = { path = "crates/jux_ide" }
 jux_javacd = { path = "crates/jux_javacd" }
 jux_jdk = { path = "crates/jux_jdk" }
 jux_lexer = { path = "crates/jux_lexer" }
 jux_lint = { path = "crates/jux_lint" }
+jux_lsp = { path = "crates/jux_lsp" }
 jux_manifest = { path = "crates/jux_manifest" }
 jux_maven = { path = "crates/jux_maven" }
 jux_migrate = { path = "crates/jux_migrate" }
@@ -62,6 +66,13 @@ jux_types = { path = "crates/jux_types" }
 jux_vfs = { path = "crates/jux_vfs" }
 
 # External dependencies
+crossbeam-channel = "0.5"
+lsp-server = "0.7"
+lsp-types = "0.97"
+notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
+tikv-jemalloc-ctl = "0.6"
+unicode-ident = "1"
+url = "2.5"
 anyhow = "1.0"
 blake3 = "1.8"
 bumpalo = { version = "3.17", features = ["collections"] }
@@ -76,6 +87,7 @@ ignore = "0.4"
 indexmap = { version = "2.14", features = ["serde"] }
 libc = "0.2"
 memchr = "2.8"
+memory-stats = "1.2"
 memmap2 = "0.9"
 mimalloc = "0.1"
 papaya = "0.2"

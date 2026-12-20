@@ -1,6 +1,6 @@
 use crate::FileDeclShape;
 use jux_base::FileId;
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// Location of a source or binary class.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,15 +52,15 @@ pub struct PackageMember {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StubIndex {
     /// Candidates by simple name, in insertion order.
-    pub short_names: HashMap<String, Vec<SymbolCandidate>>,
+    pub short_names: BTreeMap<String, Vec<SymbolCandidate>>,
     /// Origins by fully qualified name, in search priority order.
-    pub fqns: HashMap<String, Vec<ClassOrigin>>,
+    pub fqns: BTreeMap<String, Vec<ClassOrigin>>,
     /// Source subtypes by declared supertype spelling.
-    pub supertypes: HashMap<String, Vec<(FileId, u32)>>,
+    pub supertypes: BTreeMap<String, Vec<(FileId, u32)>>,
     /// Source declarations by annotation spelling.
-    pub annotations: HashMap<String, Vec<AnnotatedTarget>>,
+    pub annotations: BTreeMap<String, Vec<AnnotatedTarget>>,
     /// Package members in insertion order.
-    pub packages: HashMap<String, Vec<PackageMember>>,
+    pub packages: BTreeMap<String, Vec<PackageMember>>,
 }
 impl StubIndex {
     /// Creates an empty index.
@@ -198,5 +198,42 @@ impl StubIndex {
                 }
             }
         }
+    }
+}
+
+/// Sorted, deduplicated identifier fingerprints. Collisions only add candidates;
+/// every occurrence is subsequently checked against its semantic destination.
+#[derive(Clone, Debug, Default)]
+pub struct IdentifierFilter(Box<[u64]>);
+
+impl IdentifierFilter {
+    fn fingerprint(name: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        name.hash(&mut hash);
+        hash.finish()
+    }
+
+    /// Scans without constructing a syntax tree or attributing method bodies.
+    pub fn new(text: &str) -> Self {
+        let mut at = 0;
+        let mut names = Vec::new();
+        for token in jux_lexer::tokenize(text) {
+            let end = at + token.len as usize;
+            if token.kind == jux_lexer::TokenKind::Ident {
+                names.push(Self::fingerprint(&jux_lexer::decode_unicode_escapes(
+                    &text[at..end],
+                )));
+            }
+            at = end;
+        }
+        names.sort_unstable();
+        names.dedup();
+        Self(names.into_boxed_slice())
+    }
+
+    /// False proves that the Java identifier is absent.
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.binary_search(&Self::fingerprint(name)).is_ok()
     }
 }

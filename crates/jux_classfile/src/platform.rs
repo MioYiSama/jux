@@ -555,3 +555,115 @@ fn module_visibility(
         qualified_targets: targets,
     }))
 }
+
+impl PlatformCatalog<'_> {
+    /// Enumerates accessible top-level names in a single directory pass. Only module
+    /// descriptors are decoded; attribution still resolves individual classes lazily.
+    ///
+    /// # Errors
+    /// Returns an error for invalid platform directories, descriptors or modes.
+    pub fn visible_class_names(
+        &self,
+        mode: PlatformApiMode,
+        extra: &[&str],
+    ) -> Result<Vec<String>, PlatformError> {
+        let (names, policy) = match mode {
+            PlatformApiMode::HistoricalRelease(release)
+                if release.feature() < self.host_release =>
+            {
+                let archive = self.signatures()?;
+                let names = archive
+                    .directory_classes(release.feature(), None)
+                    .into_iter()
+                    .map(|(m, n)| (m.to_owned(), n.to_owned()))
+                    .collect();
+                (
+                    names,
+                    if release.feature() < 9 {
+                        HostPolicy::Unrestricted
+                    } else {
+                        HostPolicy::RuntimeModules
+                    },
+                )
+            }
+            PlatformApiMode::CurrentRelease(release) if release.feature() == self.host_release => (
+                self.image.directory_classes(None)?,
+                if self.host_release >= 24 {
+                    HostPolicy::ReleaseSignatures
+                } else {
+                    HostPolicy::LegacyRelease
+                },
+            ),
+            PlatformApiMode::SourceTargetOnly { source, target }
+                if source <= target && target.feature() <= self.host_release =>
+            {
+                (
+                    self.image.directory_classes(None)?,
+                    if source.feature() < 9 {
+                        HostPolicy::Unrestricted
+                    } else {
+                        HostPolicy::RuntimeModules
+                    },
+                )
+            }
+            _ => return Err(PlatformError::InvalidMode),
+        };
+        let legacy = if matches!(policy, HostPolicy::LegacyRelease) {
+            self.signatures()
+                .ok()
+                .map(|a| a.system_modules(self.host_release))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let mut result = Vec::new();
+        let mut current = String::new();
+        let mut exported = std::collections::HashSet::new();
+        for (module, name) in names {
+            let Some((package, base)) = name.rsplit_once('/') else {
+                continue;
+            };
+            if base.contains('$') || base == "package-info" {
+                continue;
+            }
+            if !matches!(policy, HostPolicy::Unrestricted) && current != module {
+                current = module;
+                exported.clear();
+                if legacy
+                    .as_ref()
+                    .is_some_and(|modules| !modules.iter().any(|m| m.as_ref() == current))
+                {
+                    continue;
+                }
+                let bytes = if let PlatformApiMode::HistoricalRelease(release) = mode {
+                    self.signatures()?
+                        .module_info(release.feature(), &current)?
+                } else {
+                    self.image.read_class(&current, "module-info")?
+                };
+                if let Some(bytes) = bytes {
+                    let class = decode_class(&bytes, &SpecChannel::Stable)?;
+                    if (matches!(policy, HostPolicy::ReleaseSignatures)
+                        || class.attributes.module_resolution.unwrap_or_default() & 1 == 0
+                        || extra.contains(&current.as_str())
+                        || extra.contains(&"ALL-SYSTEM"))
+                        && let Some(descriptor) = class.attributes.module
+                    {
+                        exported.extend(
+                            descriptor
+                                .exports
+                                .into_iter()
+                                .filter(|e| e.targets.is_empty())
+                                .map(|e| e.package.into_owned()),
+                        );
+                    }
+                }
+            }
+            if matches!(policy, HostPolicy::Unrestricted) || exported.contains(package) {
+                result.push(name);
+            }
+        }
+        Ok(result)
+    }
+}

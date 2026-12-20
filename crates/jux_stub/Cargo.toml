@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 jux_base.workspace = true
+jux_lexer.workspace = true
 jux_classfile.workspace = true
 jux_syntax.workspace = true
 rkyv.workspace = true

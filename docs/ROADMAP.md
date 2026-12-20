@@ -237,15 +237,15 @@ flowchart LR
 - `jux_vfs`、`jux_stub`、`jux_db`、`jux_hir`、`jux_types`、`jux_augment`、`jux_sema`
 
 #### 任务拆解
-- [ ] **3A.1 持久化 `DeclShape` 索引与 Salsa 数据库**
+- [x] **3A.1 持久化 `DeclShape` 索引与 Salsa 数据库**
   - `jux_vfs`：统一磁盘文件与内存覆盖层。
   - `jux_stub`：紧凑二进制 `DeclShape`（无位置信息，基于 `rkyv` + `bytecheck` 校验持久化与自愈重建，按 `spec_channel` 隔离缓存，合并包 `mmap` / `< 64 KB` 零散文件 `fs::read`）+ 无锁 `StubIndex`（`ShortNameIndex`/`FqnIndex`/`SuperTypeIndex`/`AnnotationIndex`）。
   - `jux_db`：接入 `CompilationViewInput`（含 `PlatformApiMode` 与 `ModelCompleteness`）、`PhysicalArchiveInput`，完整落地 `file_decl_shape` / `file_source_map` 分离、快照一致性与抢占式取消。
-- [ ] **3A.2 统一符号层与 JLS 8–25 LTS 类型引擎**
+- [x] **3A.2 统一符号层与 JLS 8–25 LTS 类型引擎**
   - `jux_hir`：源码与字节码统一符号模型（安全 `u32` `Idx<T>` 句柄）、方法体 HIR 降级与 `SourceMap`。
   - `jux_types`：Interned `Type`（原生预留 `ClassFlavor` / `Nullness` 扩展槽）；JLS §18 泛型约束求解器、Poly Expressions、§15.12 三阶段重载决议、捕获转换、Sealed 穷举；统一空安全格（JSpecify + 存量注解）+ 方法内 CFG（空缩窄、Definite Assignment、`AutoCloseable` 资源跟踪、JEP 513 序言校验）；`TypeKind::Error` 静默吸收防错误雪崩。
   - 搭建 `tests/conformance/` 自动化基线：锁定具体 OpenJDK JDK 17 / 21 / 25 LTS build 标签、明确测试集分母清单、已知失败清单与每条跳过的明确理由。
-- [ ] **3A.3 虚拟成员合成与 `jux check`（Tier 2 Single-Pass）**
+- [x] **3A.3 虚拟成员合成与 `jux check`（Tier 2 Single-Pass）**
   - `jux_augment`：原生合成 `record` / `enum` / JEP 512 隐式类与 Lombok 核心注解（`@Data`/`@Value`/`@Getter`/`@Setter`/`@Builder`/`@SuperBuilder`/`@Slf4j`/构造器注解 + `lombok.config`）。
   - `jux_sema`：K2 风格只读 `AnalysisSession` 门面。
   - `jux_lint`（Tier 2）：单 Pass 叠加高价值 Error Prone / SpotBugs / 空安全规则，以及**具备完整语义证明的未使用 Import 清理 `CodeFix`**，接入 `jux check` / `jux check --fix`。
@@ -267,19 +267,19 @@ flowchart LR
 - `jux_ide`、`jux_lsp`（及薄编辑器扩展：VS Code / Zed / Neovim）
 
 #### 任务拆解
-- [ ] **3B.1 无锁并发主循环、分级就绪与全局改写安全闸门（`v0.6.0`）**
+- [x] **3B.1 无锁并发主循环、分级就绪与全局改写安全闸门（`v0.6.0`）**
   - `jux_lsp`：基于 `lsp-server` + `lsp-types`（纯 `crossbeam-channel`、零 Tokio 侵入）构建单线程 `MainLoop` 唯一写者 + 只读 `AnalysisSnapshot` Worker Pool + 双优先级队列 + 抢占式取消 + 边界 UTF-16/UTF-8 坐标转换；Unix 下调优 `tikv-jemallocator` 的 `dirty_decay_ms` 稳守 `< 200 MB` RSS 红线。
   - 三级渐进就绪（语法即刻 → 局部语义按需 → 全局反向索引后台预热）。
   - **全局改写（`Rename` / 跨文件重构）强制三重前置校验与未打开文件 TOCTOU 防护**：
     1. **相关项目模型完整（`ModelCompleteness::Complete`）**；
     2. **该快照的全局反向索引就绪**；
     3. **打开文档版本号精确匹配 + 未打开磁盘文件保守处理**：对客户端已打开文档使用 LSP `VersionedTextDocumentIdentifier` 保护；对未打开的磁盘文件，因服务端返回 edit 后到客户端落盘前仍存在磁盘被外部修改的 TOCTOU 窗口，无法保证原子校验时须明确标记需用户预览确认（`needsConfirmation`）或在落盘前失败拒绝，**绝不宣称无条件安全**。
-- [ ] **3B.2 完整语言智能与重构能力（`v0.7.0`–`v0.8.0`）**
+- [x] **3B.2 完整语言智能与重构能力（`v0.7.0`–`v0.8.0`）**
   - 补全（预期类型排序、Auto-Import、Lombok/Record 合成成员、Postfix 模板）。
   - 跳转（Definition / Implementation / Type Definition：源码 ↔ `-sources.jar` ↔ 反编译存根 ↔ Lombok 注解）。
   - Hover（完整泛型签名、空安全状态、Markdown Javadoc）。
   - `Find Usages` 与安全 `Rename`、Semantic Tokens、Inlay Hints（`var` + 字节码 `MethodParameters`）、Code Actions（复用全部 `CodeFix` + Extract Local/Method + Organize Imports）。
-- [ ] **3B.3 存量工程接入与编辑器发布（`v0.9.0`）**
+- [x] **3B.3 存量工程接入与编辑器发布（`v0.9.0`）**
   - 监听外部构建变更重载 `CompilationView`；发布 VS Code、Zed、Neovim 官方薄适配扩展。
 
 #### Go/No-Go 验收门禁

@@ -388,6 +388,7 @@ pub struct MrJarSelection {
 #[derive(Debug)]
 pub struct JarArchive {
     backing: ImmutableMmap,
+    digest: std::sync::OnceLock<jux_base::Digest>,
     index: ZipIndex,
     manifest: Manifest,
     classes: BTreeMap<String, ClassEntries>,
@@ -450,6 +451,7 @@ impl JarArchive {
         }
         Ok(Self {
             backing,
+            digest: std::sync::OnceLock::new(),
             index,
             manifest: manifest_value,
             classes,
@@ -457,6 +459,17 @@ impl JarArchive {
         })
     }
 
+    /// Stable cache key computed once from this immutable archive snapshot.
+    pub fn digest(&self) -> jux_base::Digest {
+        *self
+            .digest
+            .get_or_init(|| jux_base::Digest::hash(self.backing.as_bytes()))
+    }
+
+    /// Iterates over source or resource paths without inflating their contents.
+    pub fn entries(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.index.entries()
+    }
     /// Returns the parsed main manifest section.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest

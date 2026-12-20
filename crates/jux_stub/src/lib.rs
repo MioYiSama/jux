@@ -5,7 +5,9 @@ mod mmap_pack;
 mod store;
 
 pub use extract::extract;
-pub use index::{AnnotatedTarget, ClassOrigin, PackageMember, StubIndex, SymbolCandidate};
+pub use index::{
+    AnnotatedTarget, ClassOrigin, IdentifierFilter, PackageMember, StubIndex, SymbolCandidate,
+};
 pub use mmap_pack::{StubPack, pack_key};
 pub use store::StubStore;
 

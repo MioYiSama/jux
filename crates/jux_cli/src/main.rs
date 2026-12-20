@@ -9,6 +9,7 @@ mod file_io;
 mod fmt_cmd;
 mod jdk_cmd;
 mod lint_cmd;
+mod lsp_cmd;
 mod metadata_cmd;
 mod migrate_cmd;
 mod pkg_cmd;
@@ -70,6 +71,8 @@ enum Commands {
     Check(check_cmd::CheckArgs),
     /// Check Java source files with syntax and single-file rules.
     Lint(lint_cmd::LintArgs),
+    /// Serve editor requests using the Language Server Protocol.
+    Lsp(lsp_cmd::LspArgs),
     /// Convert existing Java tooling configuration.
     Migrate(migrate_cmd::MigrateArgs),
     /// Install and switch Java toolchains.
@@ -99,6 +102,7 @@ fn main() -> ExitCode {
         Commands::Fmt(args) => fmt_cmd::run(args),
         Commands::Check(args) => check_cmd::run(args),
         Commands::Lint(args) => lint_cmd::run(args),
+        Commands::Lsp(args) => lsp_cmd::run(args),
         Commands::Migrate(args) => migrate_cmd::run(args),
         Commands::Jdk(args) => jdk_cmd::run(args),
         Commands::Metadata(args) => metadata_cmd::run(args),
