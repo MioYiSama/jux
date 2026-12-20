@@ -397,16 +397,11 @@ fn clean_parity_removed_inner_class() {
     );
 }
 
-#[test]
-fn clean_parity_stopped_apt_output() {
-    let incremental = tempfile::tempdir().expect("incremental workspace");
-    let clean = tempfile::tempdir().expect("clean workspace");
-    let jdk = jdk();
-    let setup = |root: &Path, enabled: &str| {
-        let processor = root.join("processor");
-        fs::create_dir_all(&processor).expect("processor directory");
-        let source = processor.join("Generate.java");
-        fs::write(&source, r#"import java.io.*; import java.nio.file.*; import java.util.*; import javax.annotation.processing.*; import javax.lang.model.*; import javax.lang.model.element.*;
+fn processor_plan(jdk: &InstalledJdk, root: &Path, enabled: &str) -> BuildPlan {
+    let processor = root.join("processor");
+    fs::create_dir_all(&processor).expect("processor directory");
+    let source = processor.join("Generate.java");
+    fs::write(&source, r#"import java.io.*; import java.nio.file.*; import java.util.*; import javax.annotation.processing.*; import javax.lang.model.*; import javax.lang.model.element.*;
 @SupportedAnnotationTypes("*") public class Generate extends AbstractProcessor {
   boolean done; public SourceVersion getSupportedSourceVersion(){ return SourceVersion.latestSupported(); }
   public boolean process(Set<? extends TypeElement> a, RoundEnvironment r) {
@@ -415,50 +410,56 @@ fn clean_parity_stopped_apt_output() {
     }} catch(IOException e) { throw new RuntimeException(e); } } return false;
   }
 }"#).expect("processor source");
-        let bin = |name: &str| {
-            jdk.home.join("bin").join(if cfg!(windows) {
-                format!("{name}.exe")
-            } else {
-                name.to_owned()
-            })
-        };
-        assert!(
-            std::process::Command::new(bin("javac"))
-                .arg("-d")
-                .arg(&processor)
-                .arg(&source)
-                .status()
-                .expect("compile processor")
-                .success()
-        );
-        let jar = root.join("processor.jar");
-        assert!(
-            std::process::Command::new(bin("jar"))
-                .arg("cf")
-                .arg(&jar)
-                .arg("-C")
-                .arg(&processor)
-                .arg("Generate.class")
-                .status()
-                .expect("package processor")
-                .success()
-        );
-        let mut plan = fixture(root, "class A {}", None);
-        fs::write(root.join("processor.txt"), enabled).expect("processor config");
-        plan.modules[0]
-            .processor_path
-            .push(jux_build::PathEntry::Jar {
-                path: jar,
-                digest: "fixture".into(),
-                logical_filename: "processor.jar".into(),
-            });
-        plan.modules[0].cache_policy = CachePolicy::UncacheableByDefault;
-        plan.modules[0].options = vec!["-processor".into(), "Generate".into()];
-        plan
+    let bin = |name: &str| {
+        jdk.home.join("bin").join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        })
     };
+    assert!(
+        std::process::Command::new(bin("javac"))
+            .arg("-d")
+            .arg(&processor)
+            .arg(&source)
+            .status()
+            .expect("compile processor")
+            .success()
+    );
+    let jar = root.join("processor.jar");
+    assert!(
+        std::process::Command::new(bin("jar"))
+            .arg("cf")
+            .arg(&jar)
+            .arg("-C")
+            .arg(&processor)
+            .arg("Generate.class")
+            .status()
+            .expect("package processor")
+            .success()
+    );
+    let mut plan = fixture(root, "class A {}", None);
+    fs::write(root.join("processor.txt"), enabled).expect("processor config");
+    plan.modules[0]
+        .processor_path
+        .push(jux_build::PathEntry::Jar {
+            path: jar,
+            digest: "fixture".into(),
+            logical_filename: "processor.jar".into(),
+        });
+    plan.modules[0].cache_policy = CachePolicy::UncacheableByDefault;
+    plan.modules[0].options = vec!["-processor".into(), "Generate".into()];
+    plan
+}
+
+#[test]
+fn clean_parity_stopped_apt_output() {
+    let incremental = tempfile::tempdir().expect("incremental workspace");
+    let clean = tempfile::tempdir().expect("clean workspace");
+    let jdk = jdk();
     let root = incremental.path();
-    let plan = setup(root, "yes");
-    let clean_plan = setup(clean.path(), "no");
+    let plan = processor_plan(&jdk, root, "yes");
+    let clean_plan = processor_plan(&jdk, clean.path(), "no");
     let dirs = JuxDirs::from_root(root.join("jux-home")).expect("incremental dirs");
     let clean_dirs = JuxDirs::from_root(clean.path().join("jux-home")).expect("clean dirs");
     build(&plan, &jdk, None, &dirs).expect("initial build");
@@ -609,61 +610,17 @@ fn unknown_processor_is_reexecuted_and_stopped_generation_is_pruned() {
     let dir = tempfile::tempdir().expect("workspace");
     let root = dir.path();
     let jdk = jdk();
-    let processor = root.join("processor");
-    fs::create_dir_all(&processor).expect("processor directory");
-    let source = processor.join("Generate.java");
-    fs::write(&source, r#"import java.io.*; import java.nio.file.*; import java.util.*; import javax.annotation.processing.*; import javax.lang.model.*; import javax.lang.model.element.*;
-@SupportedAnnotationTypes("*") public class Generate extends AbstractProcessor {
-  boolean done; public SourceVersion getSupportedSourceVersion(){ return SourceVersion.latestSupported(); }
-  public boolean process(Set<? extends TypeElement> a, RoundEnvironment r) {
-    if (!done) { done=true; try { if (Files.readString(Path.of("processor.txt")).trim().equals("yes")) {
-      try (Writer w=processingEnv.getFiler().createSourceFile("GeneratedHelper").openWriter()) { w.write("public class GeneratedHelper {} "); }
-    }} catch(IOException e) { throw new RuntimeException(e); } } return false;
-  }
-}"#).expect("processor source");
-    let bin = |name: &str| {
-        jdk.home.join("bin").join(if cfg!(windows) {
-            format!("{name}.exe")
-        } else {
-            name.to_owned()
-        })
-    };
-    assert!(
-        std::process::Command::new(bin("javac"))
-            .arg("-d")
-            .arg(&processor)
-            .arg(&source)
-            .status()
-            .expect("javac")
-            .success()
-    );
-    let jar = root.join("processor.jar");
-    assert!(
-        std::process::Command::new(bin("jar"))
-            .arg("cf")
-            .arg(&jar)
-            .arg("-C")
-            .arg(&processor)
-            .arg("Generate.class")
-            .status()
-            .expect("jar")
-            .success()
-    );
-    fs::create_dir(root.join("src")).expect("source directory");
-    fs::write(root.join("src/A.java"), "class A {}").expect("source");
-    fs::write(root.join("processor.txt"), "yes").expect("config");
     let dirs = JuxDirs::from_root(root.join("home")).expect("dirs");
-    let mut plan = plan(root);
-    plan.modules[0]
-        .processor_path
-        .push(jux_build::PathEntry::Jar {
-            path: jar,
-            digest: "fixture".into(),
-            logical_filename: "processor.jar".into(),
-        });
-    plan.modules[0].cache_policy = CachePolicy::UncacheableByDefault;
-    plan.modules[0].options = vec!["-processor".into(), "Generate".into()];
-    build(&plan, &jdk, None, &dirs).expect("generated build");
+    let plan = processor_plan(&jdk, root, "yes");
+    for _ in 0..2 {
+        assert_eq!(
+            build(&plan, &jdk, None, &dirs)
+                .expect("uncached processor")
+                .stats
+                .javac_modules_invoked,
+            1
+        );
+    }
     assert!(root.join("target/classes/GeneratedHelper.class").exists());
     assert!(
         root.join("target/jux/generated-sources/apt/main/GeneratedHelper.java")
@@ -682,5 +639,82 @@ fn unknown_processor_is_reexecuted_and_stopped_generation_is_pruned() {
         !root
             .join("target/jux/generated-sources/apt/main/GeneratedHelper.java")
             .exists()
+    );
+}
+
+#[test]
+fn declared_processor_inputs_control_reuse_and_must_remain_readable() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let root = dir.path();
+    let dirs = JuxDirs::from_root(root.join("home")).expect("dirs");
+    let jdk = jdk();
+    let mut plan = processor_plan(&jdk, root, "yes");
+    let config = root.join("processor.txt");
+    let generated = root.join("target/classes/GeneratedHelper.class");
+    plan.modules[0].cache_policy = CachePolicy::CacheableWithDeclaredInputs;
+    plan.modules[0].declared_inputs = vec!["processor.txt".into(), "settings".into()];
+    fs::create_dir(root.join("settings")).expect("input directory");
+    let compile = |plan: &BuildPlan| {
+        build(plan, &jdk, None, &dirs)
+            .expect("build")
+            .stats
+            .javac_modules_invoked
+    };
+    assert_eq!(compile(&plan), 1);
+    assert!(generated.is_file());
+    assert_eq!(compile(&plan), 0);
+    plan.modules[0].declared_inputs.reverse();
+    assert_eq!(compile(&plan), 1, "ordered input list changed");
+    fs::write(root.join("settings/extra"), "changed").expect("directory input");
+    assert_eq!(compile(&plan), 1);
+    fs::write(&config, "no").expect("disable generation");
+    assert_eq!(compile(&plan), 1);
+    assert!(!generated.exists());
+    fs::write(&config, "yes").expect("restore config");
+    assert_eq!(compile(&plan), 0, "restore previous compilation from cache");
+    assert!(generated.is_file());
+    fs::remove_file(config).expect("delete config");
+    let error = build(&plan, &jdk, None, &dirs).expect_err("missing declared input");
+    assert!(
+        matches!(&error, jux_build::BuildError::Invalid(reason) if reason.contains("processor.txt")),
+        "{error}"
+    );
+    assert!(
+        !generated.exists(),
+        "stale processor output must not survive"
+    );
+}
+
+#[test]
+fn conflicting_processor_cache_policies_are_not_executable() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let root = dir.path();
+    let dirs = JuxDirs::from_root(root.join("home")).expect("dirs");
+    let jdk = jdk();
+    let mut plan = fixture(root, "class A {}", None);
+    plan.modules[0]
+        .declared_inputs
+        .push("resources/stable.txt".into());
+    for policy in [
+        CachePolicy::CacheablePure,
+        CachePolicy::UncacheableByDefault,
+        CachePolicy::OptInPureOnly,
+    ] {
+        plan.modules[0].cache_policy = policy;
+        assert!(
+            matches!(build(&plan, &jdk, None, &dirs), Err(jux_build::BuildError::Invalid(reason)) if reason.contains("declared processor inputs"))
+        );
+    }
+    plan.modules[0].cache_policy = CachePolicy::CacheablePure;
+    plan.modules[0].declared_inputs.clear();
+    plan.modules[0]
+        .processor_path
+        .push(jux_build::PathEntry::Jar {
+            path: root.join("processor.jar"),
+            digest: "fixture".into(),
+            logical_filename: "processor.jar".into(),
+        });
+    assert!(
+        matches!(build(&plan, &jdk, None, &dirs), Err(jux_build::BuildError::Invalid(reason)) if reason.contains("processor path"))
     );
 }

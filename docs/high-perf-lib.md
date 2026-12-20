@@ -56,7 +56,7 @@
 - **解压后端首选 `flate2`（`zlib-rs` 后端），暂不引入 `libdeflater`**：
   - `zlib-rs` 是 100% 纯 Rust + SIMD（AVX2/NEON），无 C 编译器依赖且内存安全（`Cargo.lock` 中已通过 `zip` 间接引入，零额外工具链负担）；
   - `libdeflater` 虽有 ~1.2–1.5x 理论峰值，但引入 C 构建与不安全 FFI，仅留待 M4 火焰图证实解压成为真实瓶颈时再做对照评估。
-- **保留 `zip` Crate 的定位**：继续用于**写入/打包**场景（`jux_spikes` 测试夹具、`jux pack` 打 JAR）。
+- **保留 `zip` Crate 的定位**：继续用于**写入/打包**场景（`jux_project` 测试夹具、`jux pack` 打 JAR）。
 - **补全 `jimage` 压缩资源支持**：OpenJDK `jlink --compress` 产出的自定义 JDK 映像中 `lib/modules` 资源可含压缩头（`ZIP` / `STRINGS` 压缩器），M2A 的 `jux_classfile` 需在只读 `mmap` 上一并兼容压缩与未压缩 `jimage` 条目。
 
 ---

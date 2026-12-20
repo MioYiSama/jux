@@ -3,7 +3,7 @@
 > **为什么单独置顶本篇？**
 > 架构中有些决策（Crate 拆分、内存分配器、插件 ABI）可以随真实负载演进；但以下**四份核心契约**一旦写进锁文件、构建缓存或持久化索引，事后纠错代价极高，且出错会导致最危险的失败形态——**工具跑得飞快，却给出错误的编译产物、漏掉的诊断或错位的跳转**。
 >
-> 在编写任何大规模子系统代码之前，Phase 0 必须先用代码原型（Spike A / Spike B）与自动化测试钉死这四份契约。
+> Phase 0 通过 Spike A 和 Spike B 验证了这四份契约。原型已退役，以下验收标准适用于正式实现。
 
 ---
 
@@ -103,7 +103,7 @@ ActionKey(Action) = BLAKE3(
 | **未知/任意第三方 APT** | `UncacheableByDefault` | **否**（除非用户在 `jux.toml` 显式声明 `cache = "unsafe-allow"` 与 `extra-inputs`） | **严禁** | APT 可读取任意配置文件、classpath 资源或环境变量 |
 | **测试执行（`jux test`）** | `OptInPureOnly` | **默认否**（仅对显式标记为纯单元测试且环境隔离的套件启用 `--cache`） | 仅纯单元测试 | 防止依赖数据库/时钟/外部状态的集成测试出现“假绿” |
 
-### 强制验收标准（Spike B）
+### 强制验收标准（原 Spike B）
 
 1. **同名类顺序敏感**：交换两个含同名类但不同常量值的 JAR 顺序，缓存必须失效，输出与干净 `javac` 一致。
 2. **公开常量内联传播**：修改上游模块 `public static final int VERSION = 1` 为 `2`，下游引用模块必须重新编译并观测到新值。
@@ -126,7 +126,7 @@ flowchart LR
     Map -. "仅表现层按需查询, 绝不进入语义查询依赖图" .-> UI["Go to Definition / Diagnostics 渲染 / Rename Edits"]
 ```
 
-### 强制不变量与验收标准（Spike A）
+### 强制不变量与验收标准（原 Spike A）
 
 1. **严格类型隔离**：`DeclShape` 内部不得出现 `Utf8Offset`、`Utf8Range`、`LineCol` 或任何文本位置字段；所有成员仅用稳定局部序号 `DeclIdx` 标识。`DeclShape` 使用编译器生成的标准 `#[derive(PartialEq, Eq, Hash)]`。
 2. **表现层延迟取位**：所有需要源码位置的路径（跳转目标、错误波浪线、重命名编辑、Hover 锚点）在最后一跳按 `(FileId, DeclIdx)` 查询当前 Revision 的 `file_source_map(file)`，绝不从历史早停缓存里读取旧偏移。

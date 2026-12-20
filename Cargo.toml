@@ -23,7 +23,6 @@ members = [
     "crates/jux_project",
     "crates/jux_resolver",
     "crates/jux_sema",
-    "crates/jux_spikes",
     "crates/jux_stub",
     "crates/jux_syntax",
     "crates/jux_types",

@@ -5,8 +5,11 @@ use jux_sema::{AnalysisHost, CompilationView, NavigationTarget, QueryEventKind};
 use jux_syntax::ast::{AstNode, CallExpr, Expr};
 use std::sync::{Arc, Barrier};
 
-const A: &str =
-    "class A { int first() { return 1; } public static int second(int x) { return x; } }";
+const A: &str = concat!(
+    "class A { int first() { return 1; } ",
+    "public static long second(String x) { return 0L; } ",
+    "public static int second(int x) { return x; } }",
+);
 const B: &str = "class B { int caller() { return A.second(42); } }";
 
 fn workspace() -> (AnalysisHost, FileId, FileId) {
@@ -40,8 +43,11 @@ fn body_only_edits_stop_before_other_methods_and_other_files() {
         assert_eq!(session.type_of_expr(b, &expr).as_deref(), Some("int"));
         session.executions(QueryEventKind::InferBody)
     };
-    assert_eq!(first, 3);
-    let shifted = A.replace("return 1;", "// 中文 🚀\nreturn 12345;");
+    assert_eq!(first, 4);
+    let shifted = A.replace(
+        "return 1;",
+        &format!("{}return 12345;", "// 中文 🚀\n".repeat(500)),
+    );
     host.update_file(a, Arc::from(shifted.as_str()));
     {
         let snapshot = host.snapshot();
@@ -64,6 +70,10 @@ fn body_only_edits_stop_before_other_methods_and_other_files() {
             panic!("source target expected, got {jump:?}")
         };
         assert_eq!(*file, a);
+        assert_eq!(
+            range.start().as_usize(),
+            shifted.find("second(int").expect("selected overload")
+        );
         assert_eq!(range.slice(&shifted), Some("second"));
     }
     host.update_file(a, Arc::from(shifted.replace("int second", "long second")));
@@ -101,10 +111,19 @@ fn concurrent_edit_observes_old_target_or_cancellation() {
     if let Ok(target) = worker.join().expect("snapshot worker") {
         assert_eq!(target, old);
     }
-    let current = host.snapshot().session().goto_definition(b, cursor());
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    let current = session.goto_definition(b, cursor());
+    let [NavigationTarget::Source { file, range }] = current.as_slice() else {
+        panic!("expected source target: {current:?}")
+    };
+    assert_eq!(*file, a);
     assert_ne!(current, old);
-    assert!(matches!(
-        current.as_slice(),
-        [NavigationTarget::Source { .. }]
-    ));
+    assert_eq!(
+        range.start().as_usize(),
+        session
+            .text(a)
+            .find("second(int")
+            .expect("shifted overload")
+    );
 }

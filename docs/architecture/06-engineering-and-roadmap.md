@@ -114,11 +114,11 @@ flowchart LR
 
 > **目标**：不急于造全套 Stub 持久化、POM 求解器或完整字节码体系，先以最小代码量验证最脆弱的两大架构契约，并建立稳定可用的 Java 8–25 LTS 容错语法前端。
 
-- **交付 Crate**：`jux_base`（含 `Utf8Offset`/`Utf16Offset`/`LineIndex`）、`jux_diagnostics`、`jux_lexer`、`jux_syntax`（Red-Green CST + Chameleon 块），以及两个独立验证原型（Spike）：
+- **交付 Crate**：`jux_base`（含 `Utf8Offset`/`Utf16Offset`/`LineIndex`）、`jux_diagnostics`、`jux_lexer`、`jux_syntax`（Red-Green CST + Chameleon 块）。两个初期验证原型已退役，契约由正式实现的集成测试接管：
   - **Spike A（早停与位置契约原型）**：用极简 Salsa 原型验证 `DeclShape` vs `DeclSourceMap` 分离——在文件第一个方法体插入 500 行后，断言跨文件 `infer_body` 重算 **0 次** 且跳转到第二个方法精准落在最新行号。
   - **Spike B（有序缓存与构建一致性原型）**：用最小 `CompilationView` + `ActionKey` + `javac` 原型验证四件事：交换含同名类 JAR 顺序必失效、改 `public static final` 公开常量必重编下游、改 APT 外部配置文件必重新生成、JDK 21 `--release 8` 与 MR-JAR 视图与干净 `javac` 完全一致。
 - **验收标准（DoD）**：
-  - Spike A 与 Spike B 全部自动化验收用例通过，四份核心契约（[00-core-contracts.md](./00-core-contracts.md)）冻结为代码类型约束；
+  - `jux_stub`、`jux_sema`、`jux_project`、`jux_classfile` 和 `jux_build` 的对应契约测试通过，四份核心契约（[00-core-contracts.md](./00-core-contracts.md)）冻结为代码类型约束；
   - `jux_syntax` 在真实开源语料（Guava / Spring / Commons Lang）与 Java 8–25 LTS 测试集上 100% 零 Panic、满足 `to_full_string() == src`。
 
 ### Phase 1：零侵入单点爆款（让团队明天就能在现有 Maven/Gradle 仓库用起来）

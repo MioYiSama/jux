@@ -8,7 +8,7 @@
 
 ## 1. 路线图执行哲学
 
-1. **窄实验真正先行（Spikes First, Full Frontend Second）**：Workspace 就绪后**立即并行跑通 Spike A 与 Spike B**，不等待完整 Java 8–25 解析器完工；同时通过“故意破坏契约测试必须变红”的负例检验，确保验证驱动不是自欺欺人的空壳。
+1. **先验证契约，再实现完整前端**：M0 用 Spike A 与 Spike B 验证了增量分析和构建缓存契约。原型已退役，CI 直接测试正式实现。
 2. **垂直切片，尽早交付真实价值（Vertical Slices）**：第一条产品线直奔**无项目模型、零 JVM、零侵入的 `jux fmt --check` / `jux fmt`**（且不被 Spike B 阻塞），让团队在现有 Maven/Gradle 仓库中立刻受益。
 3. **先读懂现有构建，再替代现有构建**：M2A 先消费 Maven/Gradle 导出的权威有序视图交付 `jux explain`，不等重写完整个 Maven 求解器就有真实用户；独立 Rust 求解器与增量构建引擎在 M2B 完整交付。
 4. **门禁必须有反例（Anti-Vacuous Gates）**：拒绝“什么都不做的空实现也能全绿”的弱标准；每个里程碑同时校验**正例（正确接受/真正干活）**与**反例（正确拒绝/删除产物消失/语义值不变）**。
@@ -59,7 +59,7 @@ flowchart LR
 **阶段目标**：按“**最小代码先排雷 → 再完善前端**”顺序执行，先用 CI 显式测试 Target 钉死最脆弱的四份契约（见 [00-core-contracts.md](./architecture/00-core-contracts.md)），同时完成 Java 8–25 LTS 容错语法前端。
 
 #### 新建 Crate
-- `jux_base`、`jux_diagnostics`、`jux_spikes`（显式 Workspace 成员 Crate，确保 `cargo test --workspace` 自动发现并由 CI 指定运行）、`jux_lexer`、`jux_syntax`
+- `jux_base`、`jux_diagnostics`、`jux_lexer`、`jux_syntax`。M0 的两个原型仅用于初期验证，不再作为独立 Crate 维护。
 
 #### 严格执行顺序与任务拆解
 - [x] **0.1 Workspace 骨架与核心契约原语（最小启动）**
@@ -90,7 +90,7 @@ flowchart LR
 - ❌ 不把 Java 29 / Valhalla 草案位编码冻结进稳定通道
 
 #### Go/No-Go 验收门禁
-1. Spike A / Spike B 全部正例、对照例与“破坏即红”自检作为显式 CI Cargo test target 全部通过。
+1. 正式 CI 门禁覆盖原型契约：`extraction`、`incremental_navigation_gate`、`project_v0_gates`、`platform_jep247_gate`、`mr_jar_jep238_gate`、`incremental_workload_and_contracts_gate` 和 `stale_output_pruning_gate`。
 2. **Parser 真识别（反空壳门禁）**：
    - 固定一组覆盖 Java 8–25 语法的合法语料，要求 **0 个 `ERROR` 节点 / 0 恢复错误**，且结构断言命中预期的类、方法、泛型与表达式节点；
    - 固定一组损坏语料，要求语法错误之后的下一个合法成员仍能被完整识别；
@@ -315,7 +315,7 @@ flowchart LR
 
 | 里程碑 | 新增 Crate | 累计产品 Crate 数 |
 | :--- | :--- | :---: |
-| **M0** | `jux_base`, `jux_diagnostics`, `jux_lexer`, `jux_syntax` *(+ `jux_spikes` 验证驱动)* | 4 |
+| **M0** | `jux_base`, `jux_diagnostics`, `jux_lexer`, `jux_syntax` | 4 |
 | **M1A** | `jux_fmt`, `jux_cli` | 6 |
 | **M1B** | `jux_lint` (Tier 1), `jux_migrate` (Checkstyle), `jux_cache`, `jux_jdk` | 10 |
 | **M2A** | `jux_classfile`, `jux_project` | 12 |
@@ -323,7 +323,7 @@ flowchart LR
 | **M3A** | `jux_vfs`, `jux_stub`, `jux_db`, `jux_hir`, `jux_types`, `jux_augment`, `jux_sema` | 24 |
 | **M3B** | `jux_ide`, `jux_lsp` | 26* |
 
-*\*注：`runtime/javacd/` 为内嵌极简无依赖 Java 源码、`jux_spikes` 为测试验证 Crate，不计入 26 个产品 Rust Crate。*
+*\*注：`runtime/javacd/` 为内嵌极简无依赖 Java 源码，两个早期原型已退役，不计入 26 个产品 Rust Crate。*
 
 ---
 
@@ -341,10 +341,10 @@ flowchart LR
 
 ---
 
-## 6. 立即行动项（最小可执行闭环）
+## 6. 早期实施顺序（历史记录）
 
-下一步**不急于细拆 26 个 Crate**，而是直奔三条最短、最硬的可执行路径：
+早期开发分三步完成最小可执行闭环：
 
-1. 初始化根 Workspace（`jux_base`、`jux_diagnostics`、`jux_spikes`），把 **Spike A**（最小前端早停 + 快照一致性 + 公开签名失效 + 破坏即红）与 **Spike B**（固定 `javac` 异构保序 + 常量内联 + APT 外部配置 + `--release 8` vs `-source 8 -target 8` + 破坏即红）作为**真实 CI Cargo test target** 跑绿；
+1. 初始化根 Workspace（`jux_base`、`jux_diagnostics`），把 **Spike A**（最小前端早停 + 快照一致性 + 公开签名失效 + 破坏即红）与 **Spike B**（固定 `javac` 异构保序 + 常量内联 + APT 外部配置 + `--release 8` vs `-source 8 -target 8` + 破坏即红）作为**真实 CI Cargo test target** 跑绿；
 2. 同步推进 `jux_lexer` + `jux_syntax`（通过合法语料 0 `ERROR` + 损坏恢复 + 可逆性门禁）；
 3. 落地最小 `jux_fmt` + `jux_cli`，让一个真实未排版 Java 文件（含 Text Block、注释与中文/Emoji）完整走通 **`jux fmt --check` 失败（不改盘）→ `jux fmt` 改写（匹配审定输出且 Text Block 值不变）→ `jux fmt --check` 成功**！

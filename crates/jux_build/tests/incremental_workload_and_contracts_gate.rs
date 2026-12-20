@@ -436,3 +436,74 @@ fn sibling_scaling_reports_the_scan_without_recompiling_or_rehashing() {
         "reported enumeration must include unrelated sibling scans"
     );
 }
+
+#[test]
+fn changing_jar_order_invalidates_inlined_classpath_winner() {
+    let tmp = tempfile::tempdir().expect("workspace");
+    let root = tmp.path();
+    let dirs = JuxDirs::from_root(root.join("home")).expect("dirs");
+    let jdk = jdk();
+    let tool = |name: &str| {
+        jdk.home
+            .join("bin")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    let library = |value: i32| {
+        let source = root.join("Library.java");
+        fs::write(
+            &source,
+            format!("public class Library {{ public static final int VALUE = {value}; }}"),
+        )
+        .expect("library");
+        let name = format!("library-{value}.jar");
+        let path = root.join(&name);
+        assert!(
+            std::process::Command::new(tool("javac"))
+                .arg("-d")
+                .arg(root)
+                .arg(&source)
+                .status()
+                .expect("compile library")
+                .success()
+        );
+        assert!(
+            std::process::Command::new(tool("jar"))
+                .arg("cf")
+                .arg(&path)
+                .arg("-C")
+                .arg(root)
+                .arg("Library.class")
+                .status()
+                .expect("package library")
+                .success()
+        );
+        let digest = jux_base::Sha256Digest::hash(&fs::read(&path).expect("jar bytes")).to_hex();
+        PathEntry::Jar {
+            path,
+            digest,
+            logical_filename: name,
+        }
+    };
+    let mut plan = BuildPlan {
+        modules: vec![module("app", root, vec![library(11), library(22)])],
+    };
+    fs::create_dir(root.join("src")).expect("source directory");
+    fs::write(root.join("src/Client.java"),"class Client { public static void main(String[] args) { System.out.print(Library.VALUE); } }").expect("client");
+    for (expected, invocations) in [("11", 1), ("22", 1), ("11", 0)] {
+        let result = build(&plan, &jdk, None, &dirs).expect("build consumer");
+        assert_eq!(result.stats.javac_modules_invoked, invocations);
+        let output = std::process::Command::new(tool("java"))
+            .arg("-cp")
+            .arg(&result.outputs["app"])
+            .arg("Client")
+            .output()
+            .expect("run consumer without libraries");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected.as_bytes());
+        plan.modules[0].classpath.reverse();
+    }
+}

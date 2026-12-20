@@ -96,3 +96,25 @@ fn declaration_shape_ignores_signature_trivia() {
         extract(&parse(b, ParseMode::Chameleon).syntax(), b).0
     );
 }
+
+#[test]
+fn overload_shapes_ignore_body_edits_but_name_ranges_follow_utf8_offsets() {
+    let source = "// café\nclass A { int first() { return 1; } int second(int x) { return x; } long second(String x) { return 2; } }";
+    let edited = source.replace("return 1;", "// 中文 🚀\nreturn 42;");
+    let baseline = extract(&parse(source, ParseMode::Full).syntax(), source).0;
+    for mode in [ParseMode::Full, ParseMode::Chameleon] {
+        let (shape, map, _) = extract(&parse(&edited, mode).syntax(), &edited);
+        assert_eq!(shape, baseline);
+        for (index, parameter) in [(1, "int"), (2, "String")] {
+            assert_eq!(shape.types[0].methods[index].params[0].ty, parameter);
+            let name = map.method_spans[0][index].name_range;
+            assert_eq!(name.slice(&edited), Some("second"));
+            assert_eq!(
+                name.start().as_usize(),
+                edited
+                    .find(&format!("second({parameter}"))
+                    .expect("overload")
+            );
+        }
+    }
+}

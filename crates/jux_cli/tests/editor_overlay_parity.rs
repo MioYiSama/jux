@@ -1,4 +1,4 @@
-//! Transport-free experiment; all document changes are in-memory overlays.
+//! Editor position, snapshot and CLI diagnostic parity; all document changes are in-memory overlays.
 
 use std::{
     collections::BTreeMap,

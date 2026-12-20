@@ -248,9 +248,18 @@ fn collect(
     stats: &mut BuildWorkloadStats,
     files: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
+    collect_tree(root, stats, files, false)
+}
+
+fn collect_tree(
+    root: &Path,
+    stats: &mut BuildWorkloadStats,
+    files: &mut Vec<PathBuf>,
+    required: bool,
+) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(root) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if !required && e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     if metadata.file_type().is_symlink() {
@@ -267,7 +276,7 @@ fn collect(
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             stats.enumerated_paths += 1;
-            collect(&entry.path(), stats, files)?;
+            collect_tree(&entry.path(), stats, files, required)?;
         }
     }
     Ok(())
@@ -839,6 +848,16 @@ fn build_module(
     dependencies: &BuildResult,
 ) -> Result<BuildResult, BuildError> {
     let mut result = BuildResult::default();
+    if module.cache_policy == CachePolicy::CacheablePure && !module.processor_path.is_empty() {
+        return Err(invalid("pure compilation cannot have a processor path"));
+    }
+    if module.cache_policy != CachePolicy::CacheableWithDeclaredInputs
+        && !module.declared_inputs.is_empty()
+    {
+        return Err(invalid(
+            "declared processor inputs require the declared-input cache policy",
+        ));
+    }
     let id = target_id(module);
     let root = fs::canonicalize(&module.root)?;
     let managed = root.join("target");
@@ -920,6 +939,16 @@ fn build_module(
         false,
         &mut h,
     )?;
+    let output = output_dir(module);
+    let generated = module
+        .root
+        .join("target/jux/generated-sources/apt")
+        .join(if module.test { "test" } else { "main" });
+    let invalidate_outputs = || -> io::Result<()> {
+        remove_tree(&output)?;
+        remove_tree(&generated)?;
+        remove_tree(&state_path)
+    };
     let mut java = Vec::new();
     for (kind, roots) in [
         ("source", &module.sources),
@@ -931,7 +960,15 @@ fn build_module(
             let root = joined(&module.root, root);
             feed(&mut h, path_text(&root)?);
             let mut files = Vec::new();
-            collect(&root, &mut result.stats, &mut files)?;
+            if let Err(error) =
+                collect_tree(&root, &mut result.stats, &mut files, kind == "declared")
+            {
+                invalidate_outputs()?;
+                return Err(invalid(format!(
+                    "cannot read {kind} input {}: {error}",
+                    root.display()
+                )));
+            }
             files.sort();
             for path in files {
                 feed(&mut h, path_text(&path)?);
@@ -946,11 +983,6 @@ fn build_module(
         }
     }
     next.key = h.finalize().to_hex().to_string();
-    let output = output_dir(module);
-    let generated = module
-        .root
-        .join("target/jux/generated-sources/apt")
-        .join(if module.test { "test" } else { "main" });
     let current = tree_metadata(&output, &mut result.stats)?;
     let current_generated = tree_metadata(&generated, &mut result.stats)?;
     if module.cache_policy != CachePolicy::UncacheableByDefault
@@ -1059,17 +1091,13 @@ fn build_module(
         let outcome = match compile(&job) {
             Ok(outcome) => outcome,
             Err(error) => {
-                remove_tree(&output)?;
-                remove_tree(&generated)?;
-                remove_tree(&state_path)?;
+                invalidate_outputs()?;
                 return Err(error.into());
             }
         };
         if !outcome.success {
             // No stale bytecode may survive a failed clean compilation.
-            remove_tree(&output)?;
-            remove_tree(&generated)?;
-            remove_tree(&state_path)?;
+            invalidate_outputs()?;
             let mut output = outcome.output;
             for diagnostic in &outcome.diagnostics {
                 write!(output, "\n{}: {}", diagnostic.code, diagnostic.message)
