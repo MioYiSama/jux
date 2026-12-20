@@ -21,6 +21,7 @@ ordinal!(ClassId,file:SourceFile,"Class ordinal within a source file.");
 ordinal!(BodyId,file:SourceFile,"Executable body ordinal within a source file.");
 ordinal!(MethodId,class:ClassId,"Method ordinal in the declared and synthesized member table.");
 ordinal!(FieldId,class:ClassId,"Field ordinal in the declared and synthesized member table.");
+ordinal!(EnumConstantId,class:ClassId,"Enum constant ordinal in declaration order.");
 ordinal!(TypeParamId,owner:Symbol,"Type parameter on a class or generic method.");
 
 /// A binary type or member interpreted through a specific compilation view.
@@ -44,6 +45,8 @@ pub enum Symbol {
     Method(MethodId),
     /// Declared or generated field.
     Field(FieldId),
+    /// Declared enum constant.
+    EnumConstant(EnumConstantId),
     /// Generic type variable.
     TypeParameter(TypeParamId),
     /// Signature from a class file.

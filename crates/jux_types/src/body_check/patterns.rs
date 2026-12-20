@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use jux_db::{SourceDatabase, SourceFile};
 use jux_diagnostics::Severity;
-use jux_hir::ClassId;
+use jux_hir::{BytecodeId, ClassId, EnumConstantId, Symbol};
 use jux_syntax::{SyntaxKind, SyntaxNode};
 
 use super::{
@@ -503,6 +503,49 @@ fn yield_exprs(node: &SyntaxNode, out: &mut Vec<SyntaxNode>) {
 }
 
 impl Checker<'_> {
+    fn record_enum_constant_label(
+        &mut self,
+        expr: &SyntaxNode,
+        text: &str,
+        selector_class: Option<ClassId>,
+        selector_ty: &str,
+    ) {
+        let db = self.db;
+        let file = self.body.file(db);
+        let (qualifier, member) = text
+            .rsplit_once('.')
+            .map_or((None, text), |(qualifier, member)| {
+                (Some(qualifier), member)
+            });
+        let source = qualifier.map_or(selector_class, |qualifier| {
+            super::scoped_class(db, file, Some(self.class), qualifier)
+        });
+        if let Some(class) = source {
+            let shape = jux_augment::class_members(db, class);
+            if let Some(index) = shape.enum_constants.iter().position(|name| name == member) {
+                let ordinal = u32::try_from(index).expect("enum constant ordinal fits u32");
+                self.result.resolved_symbols.push((
+                    expr.text_range(),
+                    Symbol::EnumConstant(EnumConstantId::new(db, class, ordinal)),
+                ));
+                return;
+            }
+        }
+        let owner = qualifier.map_or_else(|| erased_class_name(selector_ty), str::to_owned);
+        if let Some((fqn, shape)) = super::binary_type(db, file, &owner)
+            && shape.enum_constants.iter().any(|name| name == member)
+        {
+            self.result.resolved_symbols.push((
+                expr.text_range(),
+                Symbol::Bytecode(BytecodeId::new(
+                    db,
+                    file.view(db),
+                    fqn,
+                    Some(member.to_owned()),
+                )),
+            ));
+        }
+    }
     #[expect(
         clippy::too_many_lines,
         reason = "coverage, dominance and branch flow share the switch labels"
@@ -681,6 +724,16 @@ impl Checker<'_> {
                         continue;
                     }
                     let pattern = elem.children().find(is_pattern);
+                    if pattern.is_none()
+                        && !matches!(text.as_str(), "default" | "null")
+                        && let Some(expr) = elem.children().find(expression)
+                        && matches!(
+                            expr.kind(),
+                            SyntaxKind::NameExpr | SyntaxKind::FieldAccessExpr
+                        )
+                    {
+                        self.record_enum_constant_label(&expr, &text, class, &selector_ty);
+                    }
                     if pattern.is_none()
                         && text
                             .split_once('.')

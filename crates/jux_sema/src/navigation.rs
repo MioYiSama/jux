@@ -5,8 +5,8 @@ use jux_augment::{TriggerDecl, augmented_class, class_members};
 use jux_base::{FileId, Utf8Offset, Utf8Range};
 use jux_db::{SourceFile, file_decl_shape, file_source_map};
 use jux_hir::{
-    BodyId, BytecodeId, ClassId, FieldId, MethodId, Symbol, bytecode_class_data, expanded_file,
-    resolve_class_at,
+    BodyId, BytecodeId, ClassId, EnumConstantId, FieldId, MethodId, Symbol, TypeParamId,
+    binary_declaration, expanded_file, resolve_class, resolve_class_at,
 };
 use jux_syntax::{
     SyntaxKind, SyntaxNode,
@@ -157,7 +157,12 @@ impl AnalysisSession<'_> {
         if let Some(class) = resolve_class_at(db, file, node) {
             return Some(Symbol::Class(class));
         }
-        let name = node.text_range().slice(file.text(db))?;
+        let name = match node.kind() {
+            SyntaxKind::ClassType | SyntaxKind::ClassTypeSegment | SyntaxKind::QualifiedName => {
+                qualified_name_text(node)?
+            }
+            _ => node.text_range().slice(file.text(db))?.to_owned(),
+        };
         let map = file_source_map(db, file);
         for (i, span) in map.type_spans.iter().enumerate().rev() {
             if span.full_range.contains_range(node.text_range()) {
@@ -175,6 +180,30 @@ impl AnalysisSession<'_> {
                 }
             }
         }
+        self.resolve_named_class(id, &name)
+    }
+
+    fn resolve_named_class(&self, id: FileId, name: &str) -> Option<ResolvedSymbol> {
+        let db = &self.db;
+        let file = *self.sources.get(&id)?;
+        if name.contains('.') {
+            if let Some(class) = resolve_class(db, file, name) {
+                return Some(Symbol::Class(class));
+            }
+            let view = file.view(db);
+            if let Some((binary, _)) = binary_declaration(db, view, name) {
+                return Some(Symbol::Bytecode(BytecodeId::new(
+                    db,
+                    view,
+                    binary,
+                    None::<String>,
+                )));
+            }
+            return None;
+        }
+        if let Some(class) = resolve_class(db, file, name) {
+            return Some(Symbol::Class(class));
+        }
         let shape = file_decl_shape(db, file);
         let view = file.view(db);
         for path in shape
@@ -190,16 +219,104 @@ impl AnalysisSession<'_> {
             })
             .chain([format!("java.lang.{name}"), name.to_owned()])
         {
-            if bytecode_class_data(db, view, &path).is_some() {
+            if let Some((binary, _)) = binary_declaration(db, view, &path) {
                 return Some(Symbol::Bytecode(BytecodeId::new(
                     db,
                     view,
-                    path,
+                    binary,
                     None::<String>,
                 )));
             }
         }
         None
+    }
+
+    fn name_segment_symbol(&self, id: FileId, token: &jux_syntax::SyntaxToken) -> NameSegment {
+        let Some(&file) = self.sources.get(&id) else {
+            return NameSegment::Unresolved;
+        };
+        let parent = token.parent();
+        match parent.kind() {
+            SyntaxKind::QualifiedName => {
+                if parent
+                    .parent()
+                    .is_some_and(|container| container.kind() == SyntaxKind::PackageDecl)
+                {
+                    return NameSegment::Unresolved;
+                }
+                let mut prefix = String::new();
+                let mut selected = false;
+                for child in parent.child_tokens() {
+                    if child.kind() == SyntaxKind::Ident {
+                        if !prefix.is_empty() {
+                            prefix.push('.');
+                        }
+                        prefix.push_str(child.text());
+                        if child.text_range() == token.text_range() {
+                            selected = true;
+                            break;
+                        }
+                    }
+                }
+                if !selected || prefix.is_empty() {
+                    return NameSegment::Unresolved;
+                }
+                let whole = parent
+                    .child_tokens()
+                    .filter(|child| child.kind() == SyntaxKind::Ident)
+                    .last()
+                    .is_some_and(|last| last.text_range() == token.text_range());
+                let scoped = whole
+                    .then(|| resolve_class_at(&self.db, file, &parent))
+                    .flatten()
+                    .map(Symbol::Class);
+                match scoped.or_else(|| self.resolve_named_class(id, &prefix)) {
+                    Some(symbol) => NameSegment::Symbol(symbol),
+                    None => NameSegment::Unresolved,
+                }
+            }
+            SyntaxKind::ClassTypeSegment => {
+                let Some(class_type) = parent
+                    .ancestors()
+                    .find(|node| node.kind() == SyntaxKind::ClassType)
+                else {
+                    return NameSegment::Unresolved;
+                };
+                let mut prefix = String::new();
+                let mut selected = false;
+                for segment in class_type
+                    .children()
+                    .filter(|node| node.kind() == SyntaxKind::ClassTypeSegment)
+                {
+                    let Some(ident) = segment
+                        .child_tokens()
+                        .find(|child| child.kind() == SyntaxKind::Ident)
+                    else {
+                        continue;
+                    };
+                    if !prefix.is_empty() {
+                        prefix.push('.');
+                    }
+                    prefix.push_str(ident.text());
+                    if segment == parent {
+                        selected = true;
+                        break;
+                    }
+                }
+                if !selected || prefix.is_empty() {
+                    return NameSegment::Unresolved;
+                }
+                let scoped = (!prefix.contains('.'))
+                    .then(|| resolve_class_at(&self.db, file, &parent))
+                    .flatten()
+                    .map(Symbol::Class);
+                match scoped.or_else(|| self.resolve_named_class(id, &prefix)) {
+                    Some(symbol) => NameSegment::Symbol(symbol),
+                    None => NameSegment::Unresolved,
+                }
+            }
+            _ => NameSegment::NotSegment,
+        }
     }
 
     fn destination(&self, symbol: Symbol) -> Option<NavigationTarget> {
@@ -230,13 +347,25 @@ impl AnalysisSession<'_> {
                     origin.and_then(|o| o.annotation_idx),
                 )
             }
+            Symbol::EnumConstant(id) => {
+                let class = id.class(db);
+                let file = class.file(db);
+                let map = file_source_map(db, file);
+                let i = class.index(db) as usize;
+                let ordinal = usize::try_from(id.index(db)).ok()?;
+                let span = map.enum_constant_spans.get(i)?.get(ordinal)?;
+                return Some(NavigationTarget::Source {
+                    file: file.file_id(db),
+                    range: span.name_range,
+                });
+            }
             Symbol::Bytecode(id) => {
                 return Some(NavigationTarget::Binary {
                     class_name: id.class_name(db).to_owned(),
                     signature: id.signature(db).clone(),
                 });
             }
-            Symbol::TypeParameter(id) => return self.destination(id.owner(db)),
+            Symbol::TypeParameter(id) => return self.type_parameter_destination(id),
         };
         let file = class.file(db);
         let i = class.index(db) as usize;
@@ -269,6 +398,335 @@ impl AnalysisSession<'_> {
             file: file.file_id(db),
             range,
         })
+    }
+
+    fn type_parameter_destination(&self, id: TypeParamId) -> Option<NavigationTarget> {
+        let db = &self.db;
+        let owner = id.owner(db);
+        let index = usize::try_from(id.index(db)).ok()?;
+        let class = match owner {
+            Symbol::Class(class) => class,
+            Symbol::Method(method) => method.class(db),
+            _ => return self.destination(owner),
+        };
+        let file = class.file(db);
+        let map = file_source_map(db, file);
+        let type_index = class.index(db) as usize;
+        let span = match owner {
+            Symbol::Class(_) => map.type_param_spans.get(type_index)?.get(index)?,
+            Symbol::Method(method) => {
+                let method_index = method.index(db) as usize;
+                map.method_type_param_spans
+                    .get(type_index)?
+                    .get(method_index)?
+                    .get(index)?
+            }
+            _ => return self.destination(owner),
+        };
+        Some(NavigationTarget::Source {
+            file: file.file_id(db),
+            range: span.name_range,
+        })
+    }
+
+    fn binary_type_in_scope(
+        &self,
+        file: SourceFile,
+        name: &str,
+    ) -> Option<(String, std::sync::Arc<jux_stub::TypeDeclShape>)> {
+        let db = &self.db;
+        let view = file.view(db);
+        if let Some(found) = binary_declaration(db, view, name) {
+            return Some(found);
+        }
+        if let Some((outer, member)) = name.split_once('.') {
+            let (base, _) = self.binary_type_in_scope(file, outer)?;
+            return binary_declaration(db, view, &format!("{base}.{member}"));
+        }
+        let shape = file_decl_shape(db, file);
+        for import in shape
+            .imports
+            .iter()
+            .filter(|import| !import.is_module && !import.is_static)
+        {
+            let fqn = if import.wildcard {
+                format!("{}.{}", import.path, name)
+            } else if import.path.rsplit('.').next() == Some(name) {
+                import.path.clone()
+            } else {
+                continue;
+            };
+            if let Some(found) = binary_declaration(db, view, &fqn) {
+                return Some(found);
+            }
+        }
+        let package = shape.package.as_deref().unwrap_or("");
+        if !package.is_empty()
+            && let Some(found) = binary_declaration(db, view, &format!("{package}.{name}"))
+        {
+            return Some(found);
+        }
+        binary_declaration(db, view, &format!("java.lang.{name}"))
+    }
+
+    fn qualified_enum_constant(
+        &self,
+        file: SourceFile,
+        qualifier: &str,
+        member: &str,
+    ) -> Option<ResolvedSymbol> {
+        let db = &self.db;
+        if let Some(class) = resolve_class(db, file, qualifier) {
+            let shape = class_members(db, class);
+            let index = shape
+                .enum_constants
+                .iter()
+                .position(|constant| constant == member)?;
+            let ordinal = u32::try_from(index).ok()?;
+            return Some(Symbol::EnumConstant(EnumConstantId::new(
+                db, class, ordinal,
+            )));
+        }
+        let (fqn, shape) = self.binary_type_in_scope(file, qualifier)?;
+        if !shape
+            .enum_constants
+            .iter()
+            .any(|constant| constant == member)
+        {
+            return None;
+        }
+        Some(Symbol::Bytecode(BytecodeId::new(
+            db,
+            file.view(db),
+            fqn,
+            Some(member.to_owned()),
+        )))
+    }
+
+    fn unqualified_annotation_constant(
+        &self,
+        file: SourceFile,
+        expr: &SyntaxNode,
+        key: &str,
+    ) -> Option<ResolvedSymbol> {
+        let db = &self.db;
+        let shape = file_decl_shape(db, file);
+        for import in shape.imports.iter().filter(|import| import.is_static) {
+            let owner = if import.wildcard {
+                import.path.clone()
+            } else if import.path.rsplit('.').next() == Some(key) {
+                let (owner, _) = import.path.rsplit_once('.')?;
+                owner.to_owned()
+            } else {
+                continue;
+            };
+            if let Some(symbol) = self.qualified_enum_constant(file, &owner, key) {
+                return Some(symbol);
+            }
+        }
+        let map = file_source_map(db, file);
+        let mut enclosing: Vec<_> = map
+            .type_spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.declaration_range.contains_range(expr.text_range()))
+            .collect();
+        enclosing.sort_by_key(|(_, span)| span.declaration_range.len());
+        for (index, _) in enclosing {
+            let ordinal = u32::try_from(index).ok()?;
+            let class = ClassId::new(db, file, ordinal);
+            let enum_shape = class_members(db, class);
+            if let Some(position) = enum_shape
+                .enum_constants
+                .iter()
+                .position(|constant| constant == key)
+            {
+                let constant = u32::try_from(position).ok()?;
+                return Some(Symbol::EnumConstant(EnumConstantId::new(
+                    db, class, constant,
+                )));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn type_parameter_target(
+        &self,
+        id: FileId,
+        token: &jux_syntax::SyntaxToken,
+    ) -> Option<NavigationTarget> {
+        self.type_parameter_symbol(id, token)
+            .and_then(|symbol| self.destination(symbol))
+    }
+
+    fn type_parameter_symbol(
+        &self,
+        id: FileId,
+        token: &jux_syntax::SyntaxToken,
+    ) -> Option<ResolvedSymbol> {
+        if token.parent().kind() != SyntaxKind::ClassTypeSegment {
+            return None;
+        }
+        if token.parent().children().any(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::TypeArgList | SyntaxKind::Annotation
+            )
+        }) && token.parent().last_token().is_none_or(|last| {
+            last.text_range() != token.text_range() || last.kind() != SyntaxKind::Ident
+        }) {
+            return None;
+        }
+        let db = &self.db;
+        let file = *self.sources.get(&id)?;
+        let shape = file_decl_shape(db, file);
+        let map = file_source_map(db, file);
+        let range = token.text_range();
+        let name = token.text();
+        let method = map
+            .method_spans
+            .iter()
+            .enumerate()
+            .flat_map(|(type_index, methods)| {
+                methods
+                    .iter()
+                    .enumerate()
+                    .map(move |(method_index, span)| (type_index, method_index, span))
+            })
+            .filter(|(_, _, span)| span.declaration_range.contains_range(range))
+            .min_by_key(|(_, _, span)| span.declaration_range.len());
+        if let Some((type_index, method_index, _)) = method {
+            let type_shape = shape.types.get(type_index)?;
+            let method_shape = type_shape.methods.get(method_index)?;
+            if let Some(index) = method_shape
+                .type_params
+                .iter()
+                .position(|parameter| type_param_name(parameter) == name)
+            {
+                let ordinal = u32::try_from(index).ok()?;
+                let class = ClassId::new(db, file, u32::try_from(type_index).ok()?);
+                let method = MethodId::new(db, class, u32::try_from(method_index).ok()?);
+                return Some(Symbol::TypeParameter(TypeParamId::new(
+                    db,
+                    Symbol::Method(method),
+                    ordinal,
+                )));
+            }
+        }
+        let mut enclosing: Vec<_> = map
+            .type_spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.declaration_range.contains_range(range))
+            .collect();
+        enclosing.sort_by_key(|(_, span)| span.declaration_range.len());
+        for (type_index, _) in enclosing {
+            let type_shape = shape.types.get(type_index)?;
+            if let Some(index) = type_shape
+                .type_params
+                .iter()
+                .position(|parameter| type_param_name(parameter) == name)
+            {
+                let ordinal = u32::try_from(index).ok()?;
+                let class = ClassId::new(db, file, u32::try_from(type_index).ok()?);
+                return Some(Symbol::TypeParameter(TypeParamId::new(
+                    db,
+                    Symbol::Class(class),
+                    ordinal,
+                )));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn annotation_target(
+        &self,
+        id: FileId,
+        token: &jux_syntax::SyntaxToken,
+    ) -> Option<NavigationTarget> {
+        self.annotation_argument_symbol(id, token)
+            .and_then(|symbol| self.destination(symbol))
+    }
+
+    fn annotation_argument_symbol(
+        &self,
+        id: FileId,
+        token: &jux_syntax::SyntaxToken,
+    ) -> Option<ResolvedSymbol> {
+        let db = &self.db;
+        let file = *self.sources.get(&id)?;
+        let mut in_arguments = false;
+        for ancestor in token.parent().ancestors() {
+            match ancestor.kind() {
+                SyntaxKind::AnnotationArgList => {
+                    in_arguments = true;
+                    break;
+                }
+                SyntaxKind::Annotation => return None,
+                _ => {}
+            }
+        }
+        if !in_arguments {
+            return None;
+        }
+        let expr = token.parent().ancestors().find(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::NameExpr | SyntaxKind::FieldAccessExpr
+            ) && node.parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    SyntaxKind::AnnotationArgList
+                        | SyntaxKind::AnnotationElemPair
+                        | SyntaxKind::AnnotationArrayInit
+                )
+            })
+        })?;
+        let text = expr.text_range().slice(file.text(db))?.trim();
+        let is_member = expr
+            .last_token()
+            .is_some_and(|last| last.text_range() == token.text_range());
+        if expr.kind() == SyntaxKind::FieldAccessExpr && is_member {
+            let (qualifier, member) = text.rsplit_once('.')?;
+            let member = member.trim();
+            if member != token.text() {
+                return None;
+            }
+            return self.qualified_enum_constant(file, qualifier.trim(), member);
+        }
+        if is_member {
+            return self.unqualified_annotation_constant(file, &expr, text);
+        }
+        let mut prefix = String::new();
+        let mut selected = false;
+        for candidate in expr
+            .descendants_with_tokens()
+            .filter_map(jux_syntax::SyntaxElement::into_token)
+        {
+            if candidate.kind() == SyntaxKind::Ident {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(candidate.text());
+                if candidate.text_range() == token.text_range() {
+                    selected = true;
+                    break;
+                }
+            }
+        }
+        if !selected || prefix.is_empty() {
+            return None;
+        }
+        if let Some(class) = resolve_class(db, file, &prefix) {
+            return Some(Symbol::Class(class));
+        }
+        let (binary, _) = self.binary_type_in_scope(file, &prefix)?;
+        Some(Symbol::Bytecode(BytecodeId::new(
+            db,
+            file.view(db),
+            binary,
+            None::<String>,
+        )))
     }
 
     pub(crate) fn inferred_target(
@@ -321,33 +779,70 @@ impl AnalysisSession<'_> {
         else {
             return Vec::new();
         };
+        if let Some(target) = self
+            .type_parameter_target(id, &token)
+            .or_else(|| self.annotation_target(id, &token))
+        {
+            return vec![target];
+        }
         let parent = token.parent();
-        let call = parent
-            .ancestors()
-            .take_while(|n| n.kind() != SyntaxKind::ArgList)
-            .find_map(CallExpr::cast)
-            .filter(|call| {
-                call.syntax()
-                    .children()
-                    .next()
-                    .and_then(|c| c.last_token())
-                    .is_some_and(|t| t.text_range() == token.text_range())
-            });
-        let symbol = call
-            .and_then(|call| self.resolve_path(id, call.syntax()))
-            .or_else(|| {
-                parent
+        let symbol = match self.name_segment_symbol(id, &token) {
+            NameSegment::Symbol(symbol) => Some(symbol),
+            NameSegment::Unresolved => None,
+            NameSegment::NotSegment => {
+                let call = parent
                     .ancestors()
-                    .find(|n| {
-                        n.kind() == SyntaxKind::ClassType
-                            && n.text_range().end() == token.text_range().end()
+                    .take_while(|n| n.kind() != SyntaxKind::ArgList)
+                    .find_map(CallExpr::cast)
+                    .filter(|call| {
+                        call.syntax()
+                            .children()
+                            .next()
+                            .and_then(|c| c.last_token())
+                            .is_some_and(|t| t.text_range() == token.text_range())
+                    });
+                call.and_then(|call| self.resolve_path(id, call.syntax()))
+                    .or_else(|| {
+                        parent
+                            .ancestors()
+                            .find(|n| {
+                                n.kind() == SyntaxKind::ClassType
+                                    && n.text_range().end() == token.text_range().end()
+                            })
+                            .and_then(|ty| self.resolve_path(id, &ty))
                     })
-                    .and_then(|ty| self.resolve_path(id, &ty))
-            })
-            .or_else(|| self.resolve_path(id, &parent));
+                    .or_else(|| self.resolve_path(id, &parent))
+            }
+        };
         symbol
             .and_then(|s| self.destination(s))
             .into_iter()
             .collect()
     }
+}
+
+enum NameSegment {
+    NotSegment,
+    Unresolved,
+    Symbol(ResolvedSymbol),
+}
+
+fn type_param_name(raw: &str) -> &str {
+    raw.split_whitespace().next().unwrap_or(raw)
+}
+
+fn qualified_name_text(node: &SyntaxNode) -> Option<String> {
+    let mut name = String::new();
+    for token in node
+        .descendants_with_tokens()
+        .filter_map(jux_syntax::SyntaxElement::into_token)
+    {
+        match token.kind() {
+            SyntaxKind::Ident => name.push_str(token.identifier_text()?.as_ref()),
+            SyntaxKind::Dot => name.push('.'),
+            SyntaxKind::Lt => break,
+            _ => {}
+        }
+    }
+    (!name.is_empty()).then_some(name)
 }

@@ -2,7 +2,7 @@
 
 use jux_augment::class_members;
 use jux_db::{SourceDatabase, file_decl_shape};
-use jux_hir::{ClassId, bytecode_class_data, resolve_in_class};
+use jux_hir::{ClassId, resolve_in_class};
 use jux_stub::{MethodDeclShape, TypeDeclShape, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
@@ -140,8 +140,7 @@ impl<'a> Relations<'a> {
     fn binary(&self, name: &str) -> Option<(String, Arc<TypeDeclShape>)> {
         let file = self.scope.file(self.db);
         let view = file.view(self.db);
-        let load =
-            |name: String| bytecode_class_data(self.db, view, &name).map(|shape| (name, shape));
+        let load = |name: String| jux_hir::binary_declaration(self.db, view, &name);
         if name.contains('.') {
             return load(name.to_owned());
         }

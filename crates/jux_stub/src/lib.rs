@@ -213,6 +213,12 @@ pub struct DeclSourceMap {
     pub method_spans: Vec<Vec<DeclSpan>>,
     /// Record component spans per type.
     pub component_spans: Vec<Vec<DeclSpan>>,
+    /// Enum constant spans per type.
+    pub enum_constant_spans: Vec<Vec<DeclSpan>>,
+    /// Class type parameter spans per type.
+    pub type_param_spans: Vec<Vec<DeclSpan>>,
+    /// Method type parameter spans per type and method.
+    pub method_type_param_spans: Vec<Vec<Vec<DeclSpan>>>,
     /// Import declaration spans.
     pub import_spans: Vec<DeclSpan>,
     /// Body positions in the same order as extracted green nodes.
@@ -226,6 +232,9 @@ impl Default for DeclSourceMap {
             field_spans: Vec::new(),
             method_spans: Vec::new(),
             component_spans: Vec::new(),
+            enum_constant_spans: Vec::new(),
+            type_param_spans: Vec::new(),
+            method_type_param_spans: Vec::new(),
             import_spans: Vec::new(),
             body_anchors: Vec::new(),
         }

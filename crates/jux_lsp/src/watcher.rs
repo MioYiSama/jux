@@ -2,7 +2,7 @@
 use crate::{Module, ServerConfig, WorkspaceLayout, WorkspaceLoader, protocol::normalize};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jux_base::FileId;
-use jux_sema::{AnalysisHost, CompilationViewInput};
+use jux_sema::{AnalysisHost, CompilationView, CompilationViewInput};
 use notify::{RecursiveMode, Watcher};
 use std::{
     collections::{HashMap, HashSet},
@@ -43,11 +43,20 @@ pub(crate) struct Project {
     pub(crate) gaps: Arc<Vec<String>>,
     roots: Vec<(PathBuf, CompilationViewInput)>,
     fallback: CompilationViewInput,
+    external: CompilationViewInput,
+    external_root: PathBuf,
+}
+fn external_source_view(mut view: CompilationView) -> CompilationView {
+    view.module_id = "jux-lsp-sources".into();
+    view.complete = false;
+    view.dependencies.clear();
+    view
 }
 impl Project {
-    pub(crate) fn empty() -> Self {
+    pub(crate) fn empty(cache: &Path) -> Self {
         let mut host = AnalysisHost::default();
-        let fallback = host.add_module(jux_sema::CompilationView::default());
+        let fallback = host.add_module(CompilationView::default());
+        let external = host.add_module(external_source_view(CompilationView::default()));
         Self {
             host,
             files: HashMap::new(),
@@ -55,6 +64,8 @@ impl Project {
             gaps: Arc::default(),
             roots: Vec::new(),
             fallback,
+            external,
+            external_root: normalize(&cache.join("lsp-sources")),
         }
     }
     fn mount(layout: WorkspaceLayout, cache: &Path) -> Result<Self, String> {
@@ -62,6 +73,7 @@ impl Project {
         let mut files = HashMap::new();
         let mut roots = Vec::new();
         let mut first = None;
+        let mut external_view = CompilationView::default();
         let mut gaps = layout.gaps;
         for Module {
             view,
@@ -71,6 +83,9 @@ impl Project {
         {
             if !view.complete && gaps.is_empty() {
                 gaps.push(format!("partial project model: {}", view.module_id));
+            }
+            if first.is_none() {
+                external_view = view.clone();
             }
             let module = host.add_module(view);
             first.get_or_insert(module);
@@ -85,8 +100,8 @@ impl Project {
                 files.insert(path, id);
             }
         }
-        let fallback =
-            first.unwrap_or_else(|| host.add_module(jux_sema::CompilationView::default()));
+        let fallback = first.unwrap_or_else(|| host.add_module(CompilationView::default()));
+        let external = host.add_module(external_source_view(external_view));
         drop(host.snapshot());
         Ok(Self {
             host,
@@ -95,6 +110,8 @@ impl Project {
             gaps: Arc::new(gaps),
             roots,
             fallback,
+            external,
+            external_root: normalize(&cache.join("lsp-sources")),
         })
     }
     pub(crate) fn overlay(&mut self, path: &Path, text: Arc<str>) -> FileId {
@@ -102,12 +119,15 @@ impl Project {
             self.host.update_file(file, text);
             return file;
         }
-        let module = self
-            .roots
-            .iter()
-            .filter(|(root, _)| path.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count())
-            .map_or(self.fallback, |(_, m)| *m);
+        let module = if path.starts_with(&self.external_root) {
+            self.external
+        } else {
+            self.roots
+                .iter()
+                .filter(|(root, _)| path.starts_with(root))
+                .max_by_key(|(root, _)| root.components().count())
+                .map_or(self.fallback, |(_, m)| *m)
+        };
         let file = self.host.add_file(module, path.to_owned(), text);
         self.files.insert(path.to_owned(), file);
         file
@@ -261,5 +281,45 @@ impl Reload {
     pub(crate) fn request(&mut self, sync: bool) {
         self.sequence += 1;
         let _ = self.triggers.send((self.sequence, sync));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_source_overlays_use_dedicated_module() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let root = dir.path().join("workspace");
+        fs::create_dir_all(&root).expect("workspace root");
+        let source = root.join("A.java");
+        fs::write(&source, "class A {}").expect("workspace source");
+        let cache = dir.path().join("cache");
+        let layout = WorkspaceLayout {
+            modules: vec![Module {
+                view: CompilationView {
+                    module_id: "app".into(),
+                    complete: true,
+                    ..CompilationView::default()
+                },
+                roots: vec![root],
+                files: vec![source.clone()],
+            }],
+            archives: HashMap::new(),
+            gaps: Vec::new(),
+        };
+        let mut project = Project::mount(layout, &cache).expect("project mounts");
+        let workspace = project.files[&normalize(&source)];
+        let external = cache.join("lsp-sources/stubs/digest/Ext.java");
+        fs::create_dir_all(external.parent().expect("external parent"))
+            .expect("external cache directory");
+        fs::write(&external, "class Ext {}").expect("external source");
+        let external_path = normalize(&external);
+        let external = project.overlay(&external_path, Arc::from("class Ext {}"));
+        let snapshot = project.host.snapshot();
+        let session = snapshot.session();
+        assert_eq!(session.view(workspace).module_id, "app");
+        assert_eq!(session.view(external).module_id, "jux-lsp-sources");
     }
 }

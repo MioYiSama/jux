@@ -12,6 +12,15 @@ use crate::classfile::{ClassfileError, decode_class};
 use crate::ct_sym::{CtSymArchive, CtSymError};
 use crate::jimage::{JimageArchive, JimageError};
 
+/// Returns whether an internal package path belongs to the `jdk.*` or `sun.*` namespace.
+#[must_use]
+pub fn is_jdk_or_sun_package(internal_package: &str) -> bool {
+    internal_package == "jdk"
+        || internal_package.starts_with("jdk/")
+        || internal_package == "sun"
+        || internal_package.starts_with("sun/")
+}
+
 /// The physical source of a platform class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformBackend {
@@ -257,7 +266,47 @@ impl<'a> PlatformCatalog<'a> {
         }
     }
 
-    /// Lists visible package classes without decompressing their classfiles.
+    /// Resolves a platform class in the selected view without module-export filtering.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid mode or unreadable archive or module descriptor.
+    pub fn lookup_class_unrestricted(
+        &self,
+        mode: PlatformApiMode,
+        internal_name: &str,
+    ) -> Result<Option<PlatformClass<'_>>, PlatformError> {
+        match mode {
+            PlatformApiMode::HistoricalRelease(release)
+                if release.feature() < self.host_release =>
+            {
+                let number = release.feature();
+                let archive = self.signatures()?;
+                if !archive.supports_release(number) {
+                    return Err(PlatformError::UnsupportedRelease(number));
+                }
+                Ok(archive
+                    .lookup(number, internal_name)?
+                    .into_iter()
+                    .next()
+                    .map(|(module, bytes)| PlatformClass {
+                        module: module.to_owned(),
+                        bytes,
+                        backend: PlatformBackend::CtSym,
+                    }))
+            }
+            PlatformApiMode::CurrentRelease(release) if release.feature() == self.host_release => {
+                self.host_class(internal_name)
+            }
+            PlatformApiMode::SourceTargetOnly { source, target }
+                if source <= target && target.feature() <= self.host_release =>
+            {
+                self.host_class(internal_name)
+            }
+            _ => Err(PlatformError::InvalidMode),
+        }
+    }
+
+    /// Lists visible package classes without decompressing classfiles.
     ///
     /// # Errors
     /// Returns an error for an invalid mode or malformed directory or module descriptor.
@@ -567,6 +616,27 @@ impl PlatformCatalog<'_> {
         mode: PlatformApiMode,
         extra: &[&str],
     ) -> Result<Vec<String>, PlatformError> {
+        self.visible_class_names_inner(mode, extra, false)
+    }
+
+    /// Enumerates accessible names plus non-exported `jdk.*` and `sun.*` classes for editors.
+    ///
+    /// # Errors
+    /// Returns an error for invalid platform directories, descriptors or modes.
+    pub fn visible_class_names_including_internal(
+        &self,
+        mode: PlatformApiMode,
+        extra: &[&str],
+    ) -> Result<Vec<String>, PlatformError> {
+        self.visible_class_names_inner(mode, extra, true)
+    }
+
+    fn visible_class_names_inner(
+        &self,
+        mode: PlatformApiMode,
+        extra: &[&str],
+        include_jdk_internal: bool,
+    ) -> Result<Vec<String>, PlatformError> {
         let (names, policy) = match mode {
             PlatformApiMode::HistoricalRelease(release)
                 if release.feature() < self.host_release =>
@@ -636,34 +706,49 @@ impl PlatformCatalog<'_> {
                 {
                     continue;
                 }
-                let bytes = if let PlatformApiMode::HistoricalRelease(release) = mode {
-                    self.signatures()?
-                        .module_info(release.feature(), &current)?
-                } else {
-                    self.image.read_class(&current, "module-info")?
-                };
-                if let Some(bytes) = bytes {
-                    let class = decode_class(&bytes, &SpecChannel::Stable)?;
-                    if (matches!(policy, HostPolicy::ReleaseSignatures)
-                        || class.attributes.module_resolution.unwrap_or_default() & 1 == 0
-                        || extra.contains(&current.as_str())
-                        || extra.contains(&"ALL-SYSTEM"))
-                        && let Some(descriptor) = class.attributes.module
-                    {
-                        exported.extend(
-                            descriptor
-                                .exports
-                                .into_iter()
-                                .filter(|e| e.targets.is_empty())
-                                .map(|e| e.package.into_owned()),
-                        );
-                    }
-                }
+                exported.extend(self.module_exported_packages(mode, policy, &current, extra)?);
             }
-            if matches!(policy, HostPolicy::Unrestricted) || exported.contains(package) {
+            if matches!(policy, HostPolicy::Unrestricted)
+                || exported.contains(package)
+                || (include_jdk_internal && is_jdk_or_sun_package(package))
+            {
                 result.push(name);
             }
         }
         Ok(result)
+    }
+
+    fn module_exported_packages(
+        &self,
+        mode: PlatformApiMode,
+        policy: HostPolicy,
+        module: &str,
+        extra: &[&str],
+    ) -> Result<Vec<String>, PlatformError> {
+        let bytes = if let PlatformApiMode::HistoricalRelease(release) = mode {
+            self.signatures()?.module_info(release.feature(), module)?
+        } else {
+            self.image.read_class(module, "module-info")?
+        };
+        let Some(bytes) = bytes else {
+            return Ok(Vec::new());
+        };
+        let class = decode_class(&bytes, &SpecChannel::Stable)?;
+        if !(matches!(policy, HostPolicy::ReleaseSignatures)
+            || class.attributes.module_resolution.unwrap_or_default() & 1 == 0
+            || extra.contains(&module)
+            || extra.contains(&"ALL-SYSTEM"))
+        {
+            return Ok(Vec::new());
+        }
+        let Some(descriptor) = class.attributes.module else {
+            return Ok(Vec::new());
+        };
+        Ok(descriptor
+            .exports
+            .into_iter()
+            .filter(|export| export.targets.is_empty())
+            .map(|export| export.package.into_owned())
+            .collect())
     }
 }

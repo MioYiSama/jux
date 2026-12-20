@@ -80,7 +80,8 @@ impl Index {
                 )
             {
                 let extra: Vec<_> = view.extra_add_modules.iter().map(String::as_str).collect();
-                if let Ok(names) = catalog.visible_class_names(view.mode, &extra) {
+                if let Ok(names) = catalog.visible_class_names_including_internal(view.mode, &extra)
+                {
                     for name in names {
                         stubs.insert_class(
                             &name.replace('/', "."),

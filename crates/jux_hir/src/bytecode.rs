@@ -7,7 +7,9 @@ use std::sync::Arc;
 use jux_classfile::attributes::{Annotation, Attributes, ConstantValue, ElementValue};
 use jux_classfile::classfile::{BytecodeClassDef, ClassFlavor, Member, decode_class};
 use jux_classfile::dir::ClassDirReader;
-use jux_classfile::platform::{InvisibilityReason, PlatformCatalog, PlatformLookup};
+use jux_classfile::platform::{
+    InvisibilityReason, PlatformCatalog, PlatformLookup, is_jdk_or_sun_package,
+};
 use jux_classfile::signature::{SignatureKind, TypeArgument, TypeParameter, TypeSignature};
 use jux_db::{CompilationView, CompilationViewInput, SourceDatabase};
 use jux_stub::{
@@ -119,6 +121,14 @@ fn bytecode_class_query(
                 .map_err(|error| error.to_string())?;
             return Ok(Some(Arc::new(convert_class(&decoded))));
         }
+        if is_jdk_or_sun_package(&internal)
+            && let Ok(Some(class)) = catalog.lookup_class_unrestricted(config.mode, &internal)
+        {
+            db.record_class_load(class.bytes.len());
+            let decoded = decode_class(&class.bytes, &config.spec_channel)
+                .map_err(|error| error.to_string())?;
+            return Ok(Some(Arc::new(convert_class(&decoded))));
+        }
     }
     if let (Some(readable), Some(requester)) = (readable.as_ref(), requester)
         && let Some(shape) = named_platform_class(db, view, &internal, requester, &readable.modules)
@@ -185,6 +195,9 @@ fn platform_package_exists(
     let (Some(home), Some(host)) = (&config.jdk_home, config.host_release) else {
         return false;
     };
+    if is_jdk_or_sun_package(internal) && jdk_package_in_host(db, home, package) {
+        return true;
+    }
     if let (Some(readable), Some(requester)) = (readable.as_ref(), requester) {
         return readable.modules.iter().any(|module| {
             find_module(db, view, module.clone())
@@ -1302,6 +1315,14 @@ fn module_import_query(
     result
 }
 
+fn jdk_package_in_host(db: &dyn SourceDatabase, home: &Path, package: &str) -> bool {
+    db.archive_cache()
+        .jimage(&home.join("lib/modules"))
+        .ok()
+        .and_then(|image| image.modules_for_package(package).ok())
+        .is_some_and(|modules| !modules.is_empty())
+}
+
 fn named_platform_class(
     db: &dyn SourceDatabase,
     view: CompilationViewInput,
@@ -1497,50 +1518,53 @@ mod tests {
             return;
         };
         let mut db = RootDatabase::default();
-        let class = "sun.security.util.Debug";
-        let package = "sun.security.util";
+        let class = "com.sun.crypto.provider.SunJCE";
+        let package = "com.sun.crypto.provider";
         let cases: &[(&[&str], Option<&str>, bool)] = &[
             (&[], None, false),
             (
-                &["--add-exports=java.base/sun.security.util=ALL-UNNAMED"],
+                &["--add-exports=java.base/com.sun.crypto.provider=ALL-UNNAMED"],
                 None,
                 true,
             ),
             (
                 &[
                     "--add-exports",
-                    "java.base/sun.security.util=other,ALL-UNNAMED",
+                    "java.base/com.sun.crypto.provider=other,ALL-UNNAMED",
                 ],
                 None,
                 true,
             ),
             (
-                &["--add-exports=java.sql/sun.security.util=ALL-UNNAMED"],
+                &["--add-exports=java.sql/com.sun.crypto.provider=ALL-UNNAMED"],
                 None,
                 false,
             ),
             (
-                &["--add-exports=java.base/sun.security.util.extra=ALL-UNNAMED"],
+                &["--add-exports=java.base/com.sun.crypto.provider.extra=ALL-UNNAMED"],
                 None,
                 false,
             ),
             (
-                &["--add-exports=java.base/sun.security.util=other"],
+                &["--add-exports=java.base/com.sun.crypto.provider=other"],
                 None,
                 false,
             ),
             (
-                &["--add-opens=java.base/sun.security.util=ALL-UNNAMED"],
+                &["--add-opens=java.base/com.sun.crypto.provider=ALL-UNNAMED"],
                 None,
                 false,
             ),
             (
-                &["--add-exports=java.base/sun.security.util=ALL-UNNAMED"],
+                &["--add-exports=java.base/com.sun.crypto.provider=ALL-UNNAMED"],
                 Some("module client {}"),
                 false,
             ),
             (
-                &["--add-exports", "java.base/sun.security.util=other,client"],
+                &[
+                    "--add-exports",
+                    "java.base/com.sun.crypto.provider=other,client",
+                ],
                 Some("module client {}"),
                 true,
             ),
@@ -1563,7 +1587,7 @@ mod tests {
         let mut config = base_config;
         config
             .compiler_options
-            .push("--add-exports=java.base/sun.security.util=ALL-UNNAMED".into());
+            .push("--add-exports=java.base/com.sun.crypto.provider=ALL-UNNAMED".into());
         config.mode = PlatformApiMode::CurrentRelease(config.release);
         let current = view(&mut db, config.clone(), None);
         assert!(bytecode_class_data(&db, current, class).is_none());
@@ -1575,6 +1599,43 @@ mod tests {
             let historical = view(&mut db, config, None);
             assert!(bytecode_class_data(&db, historical, class).is_none());
             assert!(!binary_package_exists(&db, historical, package));
+        }
+    }
+
+    #[test]
+    fn jdk_internal_platform_classes_are_resolvable() {
+        let Some(base_config) = platform_config(&[]) else {
+            return;
+        };
+        let mut db = RootDatabase::default();
+        let classes = [
+            (
+                "jdk.internal.vm.annotation.IntrinsicCandidate",
+                "jdk.internal.vm.annotation",
+            ),
+            ("sun.security.util.Debug", "sun.security.util"),
+        ];
+        let host = base_config.release;
+        for mode in [
+            PlatformApiMode::SourceTargetOnly {
+                source: host,
+                target: host,
+            },
+            PlatformApiMode::CurrentRelease(host),
+        ] {
+            let mut config = base_config.clone();
+            config.mode = mode;
+            let view = view(&mut db, config, None);
+            for (class, package) in classes {
+                assert!(
+                    bytecode_class_data(&db, view, class).is_some(),
+                    "{mode:?} {class}"
+                );
+                assert!(
+                    binary_package_exists(&db, view, package),
+                    "{mode:?} {package}"
+                );
+            }
         }
     }
 

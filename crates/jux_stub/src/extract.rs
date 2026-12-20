@@ -164,6 +164,14 @@ impl Extraction {
         self.map.field_spans.push(Vec::new());
         self.map.method_spans.push(Vec::new());
         self.map.component_spans.push(Vec::new());
+        self.map.enum_constant_spans.push(Vec::new());
+        self.map.type_param_spans.push(Vec::new());
+        self.map.method_type_param_spans.push(Vec::new());
+        if let Some(list) = child(n, K::TypeParamList) {
+            for parameter in list.children().filter(|x| x.kind() == K::TypeParam) {
+                self.map.type_param_spans[i as usize].push(span(&parameter, name(&parameter)));
+            }
+        }
         if let Some(header) = child(n, K::RecordHeader) {
             for c in header.children().filter(|x| x.kind() == K::RecordComponent) {
                 let p = param(&c);
@@ -201,6 +209,7 @@ impl Extraction {
                             self.shape.types[i as usize]
                                 .enum_constants
                                 .push(t.text().to_owned());
+                            self.map.enum_constant_spans[i as usize].push(span(&member, Some(t)));
                         }
                     }
                     K::FieldDecl => self.fields(&member, i),
@@ -325,6 +334,13 @@ impl Extraction {
         };
         self.shape.types[owner as usize].methods.push(m);
         self.map.method_spans[owner as usize].push(span(n, name(n)));
+        let mut parameter_spans = Vec::new();
+        if let Some(list) = child(n, K::TypeParamList) {
+            for parameter in list.children().filter(|x| x.kind() == K::TypeParam) {
+                parameter_spans.push(span(&parameter, name(&parameter)));
+            }
+        }
+        self.map.method_type_param_spans[owner as usize].push(parameter_spans);
     }
 }
 /// Extracts a position-independent declaration shape and corresponding body nodes.

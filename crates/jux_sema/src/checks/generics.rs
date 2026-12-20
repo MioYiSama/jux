@@ -1879,15 +1879,17 @@ impl Check<'_> {
         let db = self.db;
         let view = self.file.view(db);
         let shape = file_decl_shape(db, self.file);
+        let binary =
+            |name: &str| jux_hir::binary_declaration(db, view, name).map(|(_, shape)| shape);
         if name.contains('.') {
-            return bytecode_class_data(db, view, name);
+            return binary(name);
         }
         if let Some(import) = shape
             .imports
             .iter()
             .find(|i| !i.wildcard && !i.is_module && i.path.rsplit('.').next() == Some(name))
         {
-            return bytecode_class_data(db, view, &import.path);
+            return binary(&import.path);
         }
         if let Some(package) = &shape.package
             && let Some(decl) = bytecode_class_data(db, view, &format!("{package}.{name}"))

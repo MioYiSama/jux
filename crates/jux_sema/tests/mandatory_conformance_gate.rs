@@ -376,6 +376,19 @@ fn direct_source_visibility_does_not_follow_dependency_edges() {
 }
 
 #[test]
+fn array_initializers_require_a_target_array_type() {
+    pass("class Example { void f() { int[] values = {1, 2}; } }");
+    error(
+        "class Example { void f() { var y = «{}»; } }",
+        "type/missing-target",
+    );
+    error(
+        "class Example { void f() { int y = «{1}»; } }",
+        "type/incompatible-assignment",
+    );
+}
+
+#[test]
 fn strict_and_incomplete_compilation_views() {
     let text = "import third.party.Widget; class Example { Widget widget; }";
     pass(text);

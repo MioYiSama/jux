@@ -124,3 +124,195 @@ fn closing_overlay_restores_disk_content() {
     let snapshot = host.snapshot();
     assert_eq!(snapshot.session().decl_shape(file).types[0].name, "Disk");
 }
+
+#[test]
+fn enum_constants_resolve_at_declarations_and_references() {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let text = "enum Color { RED, GREEN }\nclass Example {\n    Color c = Color.RED;\n    int f() {\n        switch (c) {\n            case RED: return 1;\n            case Color.GREEN: return 2;\n            default: return 0;\n        }\n    }\n}\n";
+    let file = host.add_file(module, "Color.java".into(), Arc::from(text));
+    {
+        let snapshot = host.snapshot();
+        let session = snapshot.session();
+        let declaration = text.find("RED").expect("enum declaration");
+        let usage = text.find("Color.RED").expect("qualified usage") + "Color.".len();
+        let case_red = text.find("case RED").expect("unqualified case") + "case ".len();
+        let case_green =
+            text.find("case Color.GREEN").expect("qualified case") + "case Color.".len();
+        for offset in [declaration, usage, case_red, case_green] {
+            let offset = Utf8Offset::try_from_usize(offset + 1).expect("offset");
+            let resolution = session
+                .symbol_at(file, offset)
+                .expect("enum constant resolves");
+            let NavigationTarget::Source { range, .. } = resolution.target else {
+                panic!("expected source enum constant")
+            };
+            let expected = if offset.as_usize() == case_green + 1 {
+                text.find("GREEN").expect("GREEN declaration")
+            } else {
+                declaration
+            };
+            assert_eq!(range.start().as_usize(), expected);
+        }
+    }
+
+    let unqualified = "enum Direction { NORTH, SOUTH; Direction self() { return NORTH; } }";
+    let file = host.add_file(module, "Direction.java".into(), Arc::from(unqualified));
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    let usage = Utf8Offset::try_from_usize(
+        unqualified.find("return NORTH").expect("unqualified use") + "return ".len() + 1,
+    )
+    .expect("offset");
+    let resolution = session
+        .symbol_at(file, usage)
+        .expect("unqualified enum constant resolves");
+    let NavigationTarget::Source { range, .. } = resolution.target else {
+        panic!("expected source enum constant")
+    };
+    assert_eq!(
+        range.start().as_usize(),
+        unqualified.find("NORTH").expect("enum declaration")
+    );
+}
+
+#[test]
+fn source_enum_constants_resolve_through_static_imports() {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    host.add_file(
+        module,
+        "Mode.java".into(),
+        Arc::from("package p; public enum Mode { ON, OFF }"),
+    );
+    let text = "package p; import static p.Mode.ON; class Use { Mode m = ON; }";
+    let file = host.add_file(module, "Use.java".into(), Arc::from(text));
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    let offset = Utf8Offset::try_from_usize(
+        text.find("= ON").expect("static import usage") + "= ".len() + 1,
+    )
+    .expect("offset");
+    let resolution = session
+        .symbol_at(file, offset)
+        .expect("static-imported enum constant resolves");
+    let NavigationTarget::Source { file: target, .. } = resolution.target else {
+        panic!("expected source enum constant");
+    };
+    assert_ne!(target, file);
+}
+
+#[test]
+fn annotation_arguments_resolve_source_enum_constants() {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let text = "enum Level { LOW, HIGH }\n@interface Pick { Level value(); }\nclass Example {\n    @Pick(Level.HIGH) Level field;\n    void f() {\n        @Pick(Level.LOW) Level local = Level.LOW;\n    }\n}\n";
+    let file = host.add_file(module, "Level.java".into(), Arc::from(text));
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    for (marker, declaration) in [("@Pick(Level.HIGH)", "HIGH"), ("@Pick(Level.LOW)", "LOW")] {
+        let start = text.find(marker).expect("annotation fixture");
+        let offset = Utf8Offset::try_from_usize(
+            start + text[start..].rfind(declaration).expect("enum constant"),
+        )
+        .expect("offset");
+        let resolution = session
+            .symbol_at(file, offset)
+            .expect("annotation enum constant resolves");
+        let NavigationTarget::Source { range, .. } = resolution.target else {
+            panic!("expected source enum constant");
+        };
+        assert_eq!(
+            range.start().as_usize(),
+            text.find(declaration).expect("enum declaration")
+        );
+    }
+}
+
+#[test]
+fn type_parameters_resolve_declarations_and_uses() {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let text = "class Box<T> {\n    T value;\n    <U> U id(U input) { return input; }\n}\nclass Bounded<T extends Comparable<T>> {}\nclass Ctor { <V> Ctor(V input) {} }\n";
+    let file = host.add_file(module, "Box.java".into(), Arc::from(text));
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    let t_decl = text.find("Box<T>").expect("class parameter") + "Box<".len();
+    let t_field = text.find("T value").expect("field type");
+    let u_decl = text.find("<U>").expect("method parameter") + 1;
+    let u_return = text.find("U id").expect("method return type");
+    let u_param = text.find("(U input)").expect("method parameter type") + 1;
+    let bound_decl = text.find("T extends").expect("bounded parameter");
+    let bound_use = text.find("Comparable<T>").expect("parameter bound") + "Comparable<".len();
+    let ctor_decl = text.find("<V>").expect("constructor parameter") + 1;
+    let ctor_use = text.find("(V input)").expect("constructor parameter type") + 1;
+    for (offset, expected, label) in [
+        (t_decl, t_decl, "class declaration"),
+        (t_field, t_decl, "field type"),
+        (u_decl, u_decl, "method declaration"),
+        (u_return, u_decl, "method return type"),
+        (u_param, u_decl, "method parameter type"),
+        (bound_decl, bound_decl, "bounded declaration"),
+        (bound_use, bound_decl, "bound reference"),
+        (ctor_decl, ctor_decl, "constructor declaration"),
+        (ctor_use, ctor_decl, "constructor parameter type"),
+    ] {
+        let offset = Utf8Offset::try_from_usize(offset).expect("offset");
+        let resolution = session
+            .symbol_at(file, offset)
+            .unwrap_or_else(|| panic!("{label} resolves"));
+        let NavigationTarget::Source { range, .. } = resolution.target else {
+            panic!("expected source type parameter for {label}");
+        };
+        assert_eq!(range.start().as_usize(), expected, "{label}");
+    }
+}
+
+#[test]
+fn static_method_qualifiers_resolve_to_their_class_declarations() {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let text = "package p; class Helper { static int value() { return 1; } } class Example { int f() { return Helper.value() + p.Helper.value(); } }";
+    let file = host.add_file(module, "Example.java".into(), Arc::from(text));
+    {
+        let snapshot = host.snapshot();
+        let session = snapshot.session();
+        let use_offset =
+            Utf8Offset::try_from_usize(text.rfind("Helper").expect("static qualifier"))
+                .expect("offset");
+        let resolution = session
+            .symbol_at(file, use_offset)
+            .expect("static qualifier resolves");
+        let NavigationTarget::Source { range, .. } = resolution.target else {
+            panic!("expected source class")
+        };
+        assert_eq!(
+            range.start().as_usize(),
+            text.find("Helper").expect("class declaration")
+        );
+    }
+
+    let nested = "class Outer { static class Inner { static void run() {} } } class Use { void f() { Outer.Inner.run(); } }";
+    let file = host.add_file(module, "Nested.java".into(), Arc::from(nested));
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    for (needle, declaration) in [("Outer.Inner", "class Outer"), ("Inner.run", "class Inner")] {
+        let offset = Utf8Offset::try_from_usize(nested.find(needle).expect("nested static call"))
+            .expect("offset");
+        let offset = if needle == "Inner.run" {
+            Utf8Offset::new(offset.as_u32() + 1)
+        } else {
+            offset
+        };
+        let resolution = session
+            .symbol_at(file, offset)
+            .expect("nested qualifier resolves");
+        let NavigationTarget::Source { range, .. } = resolution.target else {
+            panic!("expected source class for {needle}")
+        };
+        assert_eq!(
+            range.start().as_usize(),
+            nested.find(declaration).expect("class declaration") + "class ".len()
+        );
+    }
+}

@@ -72,11 +72,13 @@ pub(crate) fn run(
         .initialize_finish(id, capabilities(encoding))
         .map_err(io::Error::other)?;
     let reload = Reload::new(&config, loader.clone());
+    let cache = Arc::new(config.cache);
+    let project = Project::empty(&cache);
     let mut state = MainLoop {
         connection,
         loader,
-        cache: Arc::new(config.cache),
-        project: Project::empty(),
+        cache,
+        project,
         reload,
         pool: Pool::new(),
         stamp: Stamp {

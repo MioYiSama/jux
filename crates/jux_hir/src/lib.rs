@@ -22,4 +22,6 @@ pub use nameres::{
     ImportFact, binary_declaration, declaration_diagnostics, header_type, import_usage,
     package_exists, resolve_class, resolve_class_at, resolve_in_class,
 };
-pub use symbol::{BodyId, BytecodeId, ClassId, FieldId, MethodId, Symbol, TypeParamId};
+pub use symbol::{
+    BodyId, BytecodeId, ClassId, EnumConstantId, FieldId, MethodId, Symbol, TypeParamId,
+};

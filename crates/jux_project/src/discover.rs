@@ -485,13 +485,114 @@ fn configure_maven_module(module: &mut ModuleModel, project: &XmlNode, root: &Pa
                     .value("target")
                     .and_then(parse_release)
                     .or(module.language_level.target);
+                let mut args: Vec<String> = config
+                    .child("compilerArgs")
+                    .into_iter()
+                    .flat_map(|compiler_args| &compiler_args.children)
+                    .filter(|arg| arg.name == "arg")
+                    .map(|arg| arg.text.trim().to_owned())
+                    .filter(|arg| !arg.is_empty())
+                    .collect();
+                if let Some(argument) = config.value("compilerArgument") {
+                    args.push(argument.to_owned());
+                }
+                apply_compiler_args(&mut module.language_level, args);
             }
+        }
+    }
+}
+
+fn next_option_value(
+    inline: Option<&str>,
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+) -> Option<String> {
+    inline.map(str::to_owned).or_else(|| iter.next())
+}
+
+fn apply_compiler_args(level: &mut LanguageLevel, args: Vec<String>) {
+    let mut iter = args.into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        let (option, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(option, value)| {
+                (option, Some(value))
+            });
+        match option {
+            "--release" | "-source" | "--source" | "-target" | "--target" => {
+                if let Some(value) = next_option_value(inline, &mut iter)
+                    && let Ok(release) = value.parse()
+                {
+                    match option {
+                        "--release" => level.release = Some(release),
+                        "-source" | "--source" => level.source = Some(release),
+                        _ => level.target = Some(release),
+                    }
+                }
+            }
+            "--add-modules" => {
+                if let Some(value) = next_option_value(inline, &mut iter) {
+                    level.extra_add_modules.extend(
+                        value
+                            .split(',')
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned),
+                    );
+                }
+            }
+            "-classpath"
+            | "-cp"
+            | "--class-path"
+            | "-p"
+            | "--module-path"
+            | "--upgrade-module-path"
+            | "-bootclasspath"
+            | "--boot-class-path"
+            | "-processorpath"
+            | "--processor-path"
+            | "--processor-module-path"
+            | "-d"
+            | "-s" => {
+                let _ = next_option_value(inline, &mut iter);
+            }
+            _ => level.compiler_options.push(arg),
         }
     }
 }
 
 fn parse_release(value: &str) -> Option<ReleaseTarget> {
     value.trim().trim_matches(['\'', '"']).parse().ok()
+}
+
+fn gradle_compiler_args(line: &str) -> Vec<String> {
+    let Some(start) = line
+        .find("compilerArgs")
+        .or_else(|| line.find("compilerArgument"))
+    else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    let mut chars = line[start..].chars();
+    while let Some(quote) = chars.next() {
+        if !matches!(quote, '\'' | '"') {
+            continue;
+        }
+        let mut value = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    value.push(escaped);
+                }
+            } else if ch == quote {
+                break;
+            } else {
+                value.push(ch);
+            }
+        }
+        if !value.is_empty() {
+            args.push(value);
+        }
+    }
+    args
 }
 
 fn discover_gradle(model: &mut ProjectModel, root: &Path) -> Result<(), ProjectError> {
@@ -557,6 +658,7 @@ fn discover_gradle(model: &mut ProjectModel, root: &Path) -> Result<(), ProjectE
                         .into(),
                 });
             }
+            let mut compiler_args = Vec::new();
             for line in text.lines().map(str::trim) {
                 let literal = |key: &str| -> Option<ReleaseTarget> {
                     let rest = line
@@ -582,7 +684,11 @@ fn discover_gradle(model: &mut ProjectModel, root: &Path) -> Result<(), ProjectE
                 if let Some(value) = literal("options.release.set") {
                     module.language_level.release = Some(value);
                 }
+                if !line.starts_with("//") && !line.starts_with('*') && !line.starts_with("/*") {
+                    compiler_args.extend(gradle_compiler_args(line));
+                }
             }
+            apply_compiler_args(&mut module.language_level, compiler_args);
         }
         model.modules.push(module);
     }

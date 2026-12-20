@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{Check, has};
 use jux_augment::class_members;
 use jux_db::{SourceDatabase, SourceFile, file_decl_shape, file_source_map};
-use jux_hir::{ClassId, bytecode_class_data, resolve_class, resolve_in_class};
+use jux_hir::{ClassId, binary_declaration, bytecode_class_data, resolve_class, resolve_in_class};
 use jux_stub::{TypeDeclShape, TypeKind};
 use jux_syntax::{SyntaxKind as K, SyntaxNode};
 use rustc_hash::FxHashSet;
@@ -44,8 +44,8 @@ impl Lookup<'_> {
             return Some(Owner::Source(id));
         }
         let view = self.file.view(self.db);
-        if bytecode_class_data(self.db, view, name).is_some() {
-            return Some(Owner::Binary(name.to_owned()));
+        if let Some((binary, _)) = binary_declaration(self.db, view, name) {
+            return Some(Owner::Binary(binary));
         }
         let shape = file_decl_shape(self.db, file);
         let package = shape.package.as_deref().unwrap_or("");
@@ -54,8 +54,8 @@ impl Lookup<'_> {
         } else {
             format!("{package}.{name}")
         };
-        if bytecode_class_data(self.db, view, &local).is_some() {
-            return Some(Owner::Binary(local));
+        if let Some((binary, _)) = binary_declaration(self.db, view, &local) {
+            return Some(Owner::Binary(binary));
         }
         for import in &shape.imports {
             let candidate = if import.wildcard {
@@ -65,16 +65,16 @@ impl Lookup<'_> {
             } else {
                 continue;
             };
-            if bytecode_class_data(self.db, view, &candidate).is_some() {
-                return Some(Owner::Binary(candidate));
+            if let Some((binary, _)) = binary_declaration(self.db, view, &candidate) {
+                return Some(Owner::Binary(binary));
             }
         }
         let lang = format!("java.lang.{name}");
-        bytecode_class_data(self.db, view, &lang).map(|_| Owner::Binary(lang))
+        binary_declaration(self.db, view, &lang).map(|(binary, _)| Owner::Binary(binary))
     }
 
     fn exact_type(&self, name: &str) -> bool {
-        if bytecode_class_data(self.db, self.file.view(self.db), name).is_some() {
+        if binary_declaration(self.db, self.file.view(self.db), name).is_some() {
             return true;
         }
         let Some(class) = resolve_class(self.db, self.file, name) else {

@@ -74,6 +74,12 @@ fn select(
                 })
         })?;
         Some(map.method_spans.get(i)?.get(pos)?.name_range)
+    } else if let Some(pos) = ty
+        .enum_constants
+        .iter()
+        .position(|constant| constant == name)
+    {
+        Some(map.enum_constant_spans.get(i)?.get(pos)?.name_range)
     } else {
         let pos = ty.fields.iter().position(|f| f.name == name)?;
         Some(map.field_spans.get(i)?.get(pos)?.name_range)
@@ -253,6 +259,31 @@ pub fn resolve(ctx: &Context<'_>, class: &str, signature: Option<&str>) -> Optio
 mod tests {
     use super::{materialize, parse_select, render};
     use jux_stub::{MethodDeclShape, ParamShape, TypeDeclShape};
+
+    #[test]
+    fn selects_an_enum_constant_before_a_same_named_synthetic_field() {
+        let shape = TypeDeclShape {
+            name: "E".into(),
+            kind: jux_stub::TypeKind::Enum,
+            enum_constants: vec!["A".into()],
+            fields: vec![jux_stub::FieldDeclShape {
+                name: "A".into(),
+                ty: "p.E".into(),
+                ..jux_stub::FieldDeclShape::default()
+            }],
+            ..TypeDeclShape::default()
+        };
+        let text = render("p.E", &shape);
+        let selected = parse_select(&text, "p.E", Some("A")).expect("enum constant is present");
+        assert_eq!(
+            &text[selected.start().as_usize()..selected.end().as_usize()],
+            "A"
+        );
+        assert_eq!(
+            selected.start().as_usize(),
+            text.find('A').expect("enum constant line")
+        );
+    }
 
     #[test]
     fn selects_the_requested_overload_from_source() {

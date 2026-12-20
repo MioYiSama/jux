@@ -678,8 +678,10 @@ impl Check<'_> {
 
     fn binary_lint_class(&self, ty: &str) -> Option<std::sync::Arc<jux_stub::TypeDeclShape>> {
         let view = self.file.view(self.db);
+        let binary =
+            |name: &str| jux_hir::binary_declaration(self.db, view, name).map(|(_, shape)| shape);
         if ty.contains('.') {
-            return jux_hir::bytecode_class_data(self.db, view, ty);
+            return binary(ty);
         }
         let shape = file_decl_shape(self.db, self.file);
         if let Some(import) = shape
@@ -687,16 +689,14 @@ impl Check<'_> {
             .iter()
             .find(|i| !i.is_static && !i.wildcard && i.path.rsplit('.').next() == Some(ty))
         {
-            return jux_hir::bytecode_class_data(self.db, view, &import.path);
+            return binary(&import.path);
         }
-        jux_hir::bytecode_class_data(self.db, view, &format!("java.lang.{ty}")).or_else(|| {
+        binary(&format!("java.lang.{ty}")).or_else(|| {
             shape
                 .imports
                 .iter()
                 .filter(|i| !i.is_static && i.wildcard)
-                .find_map(|i| {
-                    jux_hir::bytecode_class_data(self.db, view, &format!("{}.{ty}", i.path))
-                })
+                .find_map(|i| binary(&format!("{}.{ty}", i.path)))
         })
     }
 

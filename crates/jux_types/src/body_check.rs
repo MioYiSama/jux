@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use jux_base::Utf8Range;
 use jux_db::{QueryEventKind, SourceDatabase};
 use jux_diagnostics::Severity;
-use jux_hir::{BodyId, ClassId, MethodId};
+use jux_hir::{BodyId, BytecodeId, ClassId, EnumConstantId, MethodId, Symbol};
 use jux_syntax::{SyntaxKind, SyntaxNode};
 
 use crate::{overload, relation, ty::Ty};
@@ -1033,18 +1033,86 @@ impl Checker<'_> {
     }
     fn expression_name(&mut self, node: &SyntaxNode) -> (String, Nullness) {
         let key = name(node);
+        let db = self.db;
+        let file = self.body.file(db);
         if let Some(v) = self.vars.get(&key) {
             (v.ty.clone(), v.nullness)
         } else if let Some(value) = self.field(node, None, &key) {
             value
-        } else if scoped_class(self.db, self.body.file(self.db), Some(self.class), &key).is_some()
-            || binary_type(self.db, self.body.file(self.db), &key).is_some()
-        {
+        } else if let Some(value) = self.enum_constant_name(node, &key) {
+            value
+        } else if let Some(class) = scoped_class(db, file, Some(self.class), &key) {
+            self.result
+                .resolved_symbols
+                .push((node.text_range(), Symbol::Class(class)));
+            (key, Nullness::NonNull)
+        } else if let Some((fqn, _)) = binary_type(db, file, &key) {
+            self.result.resolved_symbols.push((
+                node.text_range(),
+                Symbol::Bytecode(BytecodeId::new(db, file.view(db), fqn, None::<String>)),
+            ));
             (key, Nullness::NonNull)
         } else {
             self.unresolved_expression_name(node, &key);
             (String::new(), Nullness::Unspecified)
         }
+    }
+    fn enum_constant_name(&mut self, node: &SyntaxNode, key: &str) -> Option<(String, Nullness)> {
+        let db = self.db;
+        let file = self.body.file(db);
+        let mut current = Some(self.class);
+        while let Some(class) = current {
+            let shape = jux_augment::class_members(db, class);
+            if let Some(index) = shape.enum_constants.iter().position(|name| name == key) {
+                let ordinal = u32::try_from(index).expect("enum constant ordinal fits u32");
+                self.result.resolved_symbols.push((
+                    node.text_range(),
+                    Symbol::EnumConstant(EnumConstantId::new(db, class, ordinal)),
+                ));
+                return Some((shape.name.clone(), Nullness::NonNull));
+            }
+            current = shape.parent.map(|parent| ClassId::new(db, file, parent));
+        }
+        let shape = jux_db::file_decl_shape(db, file);
+        for import in shape.imports.iter().filter(|import| import.is_static) {
+            let owner = if import.wildcard {
+                import.path.clone()
+            } else if import.path.rsplit('.').next() == Some(key) {
+                let (owner, _) = import.path.rsplit_once('.')?;
+                owner.to_owned()
+            } else {
+                continue;
+            };
+            if let Some(class) = jux_hir::resolve_class(db, file, &owner) {
+                let enum_shape = jux_augment::class_members(db, class);
+                if let Some(index) = enum_shape
+                    .enum_constants
+                    .iter()
+                    .position(|name| name == key)
+                {
+                    let ordinal = u32::try_from(index).expect("enum constant ordinal fits u32");
+                    self.result.resolved_symbols.push((
+                        node.text_range(),
+                        Symbol::EnumConstant(EnumConstantId::new(db, class, ordinal)),
+                    ));
+                    return Some((enum_shape.name.clone(), Nullness::NonNull));
+                }
+            } else if let Some((fqn, enum_shape)) = binary_type(db, file, &owner)
+                && enum_shape.enum_constants.iter().any(|name| name == key)
+            {
+                self.result.resolved_symbols.push((
+                    node.text_range(),
+                    Symbol::Bytecode(BytecodeId::new(
+                        db,
+                        file.view(db),
+                        fqn.clone(),
+                        Some(key.to_owned()),
+                    )),
+                ));
+                return Some((fqn, Nullness::NonNull));
+            }
+        }
+        None
     }
     fn assign_expression(&mut self, node: &SyntaxNode) -> (String, Nullness) {
         let children: Vec<_> = node.children().filter(expression).collect();
@@ -1187,11 +1255,37 @@ impl Checker<'_> {
             let value = self.target_expr(&inner, target);
             return self.record_type(node, value);
         }
-        if node.kind() == SyntaxKind::ArrayInit
-            && let Some(array) = target
-        {
-            self.array_initializer(node, array);
-            return self.record_type(node, (array.into(), Nullness::NonNull));
+        if node.kind() == SyntaxKind::ArrayInit {
+            match target {
+                Some(array) if array.ends_with("[]") => {
+                    self.array_initializer(node, array);
+                    return self.record_type(node, (array.into(), Nullness::NonNull));
+                }
+                Some(array) => {
+                    self.report(
+                        "type/incompatible-assignment",
+                        format!("illegal initializer for {array}"),
+                        node,
+                        Severity::Error,
+                    );
+                    for child in node.children().filter(expression) {
+                        self.expr(&child);
+                    }
+                    return self.record_type(node, (array.into(), Nullness::NonNull));
+                }
+                None => {
+                    self.report(
+                        "type/missing-target",
+                        "an array initializer requires a target type",
+                        node,
+                        Severity::Error,
+                    );
+                    for child in node.children().filter(expression) {
+                        self.expr(&child);
+                    }
+                    return self.record_type(node, (String::new(), Nullness::Unspecified));
+                }
+            }
         }
         if node.kind() == SyntaxKind::NewExpr {
             let value = self.construct(node, target);

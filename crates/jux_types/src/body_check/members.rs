@@ -9,7 +9,7 @@ use crate::ty::{Bound, Ty};
 use jux_augment::{SyntheticType, TriggerDecl, augmented_class, class_members};
 use jux_db::{SourceDatabase, SourceFile, file_decl_shape};
 use jux_diagnostics::Severity;
-use jux_hir::{BytecodeId, ClassId, FieldId, MethodId, Symbol};
+use jux_hir::{BytecodeId, ClassId, EnumConstantId, FieldId, MethodId, Symbol};
 use jux_stub::{MethodDeclShape, TypeDeclShape, TypeKind};
 use jux_syntax::{SyntaxKind, SyntaxNode};
 use std::collections::HashMap;
@@ -1183,11 +1183,16 @@ impl Checker<'_> {
                 Some(self.class),
                 raw_type(&ty),
             )
-            && class_members(self.db, id)
+            && let Some(index) = class_members(self.db, id)
                 .enum_constants
                 .iter()
-                .any(|v| v == token.text())
+                .position(|v| v == token.text())
         {
+            let ordinal = u32::try_from(index).expect("enum constant ordinal fits u32");
+            self.result.resolved_symbols.push((
+                node.text_range(),
+                Symbol::EnumConstant(EnumConstantId::new(self.db, id, ordinal)),
+            ));
             return (ty, Nullness::NonNull);
         }
         if let Some(id) = node
@@ -1200,11 +1205,29 @@ impl Checker<'_> {
         }
         let path = super::name(node);
         let file = self.body.file(self.db);
-        if !path.is_empty()
-            && (scoped_class(self.db, file, Some(self.class), raw_type(&path)).is_some()
-                || (!path.contains('(') && binary_type(self.db, file, &path).is_some()))
-        {
-            return (path, Nullness::NonNull);
+        if !path.is_empty() {
+            if let Some(class) = scoped_class(self.db, file, Some(self.class), raw_type(&path))
+                .or_else(|| scoped_class(self.db, file, None, raw_type(&path)))
+            {
+                self.result
+                    .resolved_symbols
+                    .push((node.text_range(), Symbol::Class(class)));
+                return (path, Nullness::NonNull);
+            }
+            if !path.contains('(')
+                && let Some((fqn, _)) = binary_type(self.db, file, &path)
+            {
+                self.result.resolved_symbols.push((
+                    node.text_range(),
+                    Symbol::Bytecode(BytecodeId::new(
+                        self.db,
+                        file.view(self.db),
+                        fqn,
+                        None::<String>,
+                    )),
+                ));
+                return (path, Nullness::NonNull);
+            }
         }
         (String::new(), Nullness::Unspecified)
     }

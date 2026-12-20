@@ -324,6 +324,9 @@ impl AnalysisSession<'_> {
             .type_spans
             .iter()
             .chain(map.field_spans.iter().flatten())
+            .chain(map.enum_constant_spans.iter().flatten())
+            .chain(map.type_param_spans.iter().flatten())
+            .chain(map.method_type_param_spans.iter().flatten().flatten())
             .chain(map.method_spans.iter().flatten())
             .chain(map.component_spans.iter().flatten())
             .find(|span| span.name_range == range)
@@ -332,6 +335,8 @@ impl AnalysisSession<'_> {
                 range: span.name_range,
             })
             .or_else(|| self.inferred_target(file, &token))
+            .or_else(|| self.type_parameter_target(file, &token))
+            .or_else(|| self.annotation_target(file, &token))
             .or_else(|| {
                 if parent.kind() == SyntaxKind::ClassTypeSegment
                     || self.body_facts(file, offset).is_none()
@@ -403,10 +408,16 @@ impl AnalysisSession<'_> {
                 .iter()
                 .map(String::as_str)
                 .collect();
-            let PlatformLookup::Found(class) =
-                catalog.lookup_class(config.mode, &internal, &extra).ok()?
-            else {
-                return None;
+            let class = match catalog.lookup_class(config.mode, &internal, &extra).ok()? {
+                PlatformLookup::Found(class) => class,
+                PlatformLookup::Missing(_)
+                    if jux_classfile::platform::is_jdk_or_sun_package(&internal) =>
+                {
+                    catalog
+                        .lookup_class_unrestricted(config.mode, &internal)
+                        .ok()??
+                }
+                PlatformLookup::Missing(_) => return None,
             };
             let archive = match class.backend {
                 PlatformBackend::CtSym => home.join("lib/ct.sym"),
