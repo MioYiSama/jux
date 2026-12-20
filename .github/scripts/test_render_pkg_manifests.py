@@ -311,6 +311,26 @@ class InstallScriptTest(unittest.TestCase):
         self.assertEqual(existing.read_text(encoding="utf-8"), "old binary")
         self.assertEqual(sorted(p.name for p in install_dir.iterdir()), ["jux"])
 
+    def test_missing_latest_stable_release_reports_download_failure(self):
+        (self.serve_root / "latest" / "download" / "SHA256SUMS.txt").unlink()
+        install_dir = self.root / "bin"
+        result = self.run_installer("latest", install_dir)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed to download", output)
+        self.assertIn("no stable GitHub release found", output)
+        self.assertNotIn("awk:", output)
+        self.assertEqual(sorted(p.name for p in install_dir.iterdir()), [])
+
+    def test_missing_versioned_asset_reports_download_failure(self):
+        install_dir = self.root / "bin"
+        result = self.run_installer("7.7.7", install_dir)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed to download", output)
+        self.assertNotIn("awk:", output)
+        self.assertEqual(sorted(p.name for p in install_dir.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

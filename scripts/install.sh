@@ -27,10 +27,23 @@ fi
 download_file() {
   dl_url="$1"
   dl_dest="$2"
+  rm -f "$dl_dest"
   if [ "$downloader" = "curl" ]; then
-    curl -fsSL --retry 3 --retry-delay 1 -o "$dl_dest" "$dl_url"
+    # Some curl versions return 0 from `--retry -f` on HTTP 404, so verify
+    # that a non-empty file was actually written.
+    if ! curl -fsSL --retry 3 --retry-delay 1 -o "$dl_dest" "$dl_url"; then
+      rm -f "$dl_dest"
+      return 1
+    fi
   else
-    wget -q -O "$dl_dest" "$dl_url"
+    if ! wget -q -O "$dl_dest" "$dl_url"; then
+      rm -f "$dl_dest"
+      return 1
+    fi
+  fi
+  if [ ! -s "$dl_dest" ]; then
+    rm -f "$dl_dest"
+    return 1
   fi
 }
 
@@ -96,6 +109,9 @@ fi
 if [ -z "$version" ]; then
   sums_path="$stage/SHA256SUMS.txt"
   if ! download_file "$release_url/SHA256SUMS.txt" "$sums_path"; then
+    if [ "$requested_version" = "latest" ]; then
+      fail "failed to download $release_url/SHA256SUMS.txt (no stable GitHub release found; set JUX_VERSION to install a pre-release)"
+    fi
     fail "failed to download $release_url/SHA256SUMS.txt"
   fi
   asset="$(awk -v target="$target" '
