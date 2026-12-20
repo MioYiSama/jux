@@ -55,7 +55,7 @@ fn fresh_empty_lock_is_complete_and_manifest_change_invalidates_it() {
 #[test]
 fn fresh_lock_restores_interleaved_module_outputs_in_order() {
     let dir = tempfile::tempdir().expect("workspace");
-    let canonical_root = fs::canonicalize(dir.path()).expect("workspace path");
+    let canonical_root = dunce::canonicalize(dir.path()).expect("workspace path");
     let root = canonical_root.as_path();
     fs::write(
         root.join("jux.toml"),

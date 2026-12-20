@@ -51,7 +51,7 @@ fn native_manifest_has_priority_and_missing_lock_is_partial() {
     assert!(test.ordered_classpath.is_none());
     assert_eq!(
         test.generated_roots,
-        [fs::canonicalize(dir.path())
+        [dunce::canonicalize(dir.path())
             .expect("workspace path")
             .join("target/jux/generated-sources/apt/test")]
     );
