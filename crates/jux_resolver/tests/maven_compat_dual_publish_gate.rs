@@ -236,6 +236,7 @@ fn maven_compat_uses_pom_and_matches_maven_classpath_order() {
     }
     assert!(!names(&maven.graph.runtime).contains(&"provided-1.jar".into()));
     let lock = Lockfile {
+        manifest_hash: format!("sha256:{}", "a".repeat(64)),
         resolver: ResolutionProfile::MavenCompat,
         package: maven.packages.clone(),
         module: vec![maven.module.clone()],

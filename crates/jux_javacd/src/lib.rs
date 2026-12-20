@@ -75,6 +75,7 @@ pub type CompileError = std::io::Error;
 /// # Errors
 /// Returns an I/O error if the fallback compiler cannot be executed.
 pub fn compile(job: &CompileJob) -> Result<CompileOutcome, CompileError> {
+    let _span = jux_base::trace::span("javacd", "compile_request");
     let explicit_source_target = job.options.iter().any(|option| {
         matches!(
             option.as_str(),

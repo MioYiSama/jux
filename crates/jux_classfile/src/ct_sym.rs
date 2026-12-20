@@ -49,6 +49,7 @@ impl CtSymArchive {
     /// # Errors
     /// Returns an error if the file or its ZIP directory cannot be read.
     pub fn open(path: &Path) -> Result<Self, CtSymError> {
+        let _span = jux_base::trace::span("classfile_index", "ct_sym_open");
         Self::from_backing(ImmutableMmap::open(path, ImmutableFileRole::JdkCtSym)?)
     }
 

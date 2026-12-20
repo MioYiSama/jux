@@ -168,6 +168,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -199,6 +208,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -219,6 +234,16 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -648,16 +673,18 @@ dependencies = [
  "jux_lexer",
  "jux_manifest",
  "jux_maven",
+ "jux_project",
  "jux_stub",
  "jux_syntax",
  "libfuzzer-sys",
  "rkyv",
+ "serde_json",
  "tempfile",
 ]
 
 [[package]]
 name = "jux_base"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -669,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "jux_cache"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "fs4",
  "jux_base",
@@ -683,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "jux_classfile"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "flate2",
  "foldhash",
@@ -695,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "jux_diagnostics"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "jux_base",
  "serde",
@@ -706,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "jux_fmt"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "bumpalo",
  "jux_base",
@@ -719,8 +746,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "jux_jdk"
+version = "1.0.0"
+dependencies = [
+ "flate2",
+ "jux_base",
+ "jux_cache",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "toml_edit",
+ "zip",
+]
+
+[[package]]
 name = "jux_lexer"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "jux_base",
  "memchr",
@@ -728,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "jux_manifest"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "indexmap",
  "jux_base",
@@ -741,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "jux_maven"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "jux_base",
  "jux_cache",
@@ -759,8 +805,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "jux_project"
+version = "1.0.0"
+dependencies = [
+ "dunce",
+ "indexmap",
+ "jux_base",
+ "jux_cache",
+ "jux_classfile",
+ "jux_jdk",
+ "jux_manifest",
+ "jux_resolver",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "jux_resolver"
+version = "1.0.0"
+dependencies = [
+ "jux_base",
+ "jux_cache",
+ "jux_manifest",
+ "jux_maven",
+ "pubgrub",
+ "thiserror",
+]
+
+[[package]]
 name = "jux_stub"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "jux_base",
  "jux_classfile",
@@ -773,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "jux_syntax"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "jux_base",
  "jux_diagnostics",
@@ -870,6 +947,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -907,6 +996,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "priority-queue"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93980406f12d9f8140ed5abe7155acb10bb1e69ea55c88960b9c2f117445ef96"
+dependencies = [
+ "equivalent",
+ "indexmap",
+ "serde",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -933,6 +1033,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "pubgrub"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f5df7e552bc7edd075f5783a87fbfc21d6a546e32c16985679c488c18192d83"
+dependencies = [
+ "indexmap",
+ "log",
+ "priority-queue",
+ "rustc-hash",
+ "thiserror",
+ "version-ranges",
 ]
 
 [[package]]
@@ -1427,6 +1541,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1655,6 +1779,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1713,6 +1843,15 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "version-ranges"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31e9bd4e9c9ff6a2a9b5969462ba26216af3e010df0377dad8320ab515262ef8"
+dependencies = [
+ "smallvec",
 ]
 
 [[package]]
@@ -2009,6 +2148,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
@@ -2041,6 +2194,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zip"
+version = "9.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63e50f7b2212e4635244be3c363b53273d159f2523eb7db3096c1d2861c1b603"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.4",
+ "indexmap",
+ "libc",
+ "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

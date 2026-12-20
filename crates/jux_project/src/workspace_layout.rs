@@ -6,9 +6,62 @@ use std::path::{Path, PathBuf};
 use jux_base::{CompilationView, PlatformApiMode, ReleaseTarget, SourceVisibility};
 
 use crate::model::{
-    BuildSystemKind, CompletenessStatus, ModuleModel, ProjectError, ProjectModel, SearchPathEntry,
-    SourceRootKind,
+    BuildSystemKind, CompletenessStatus, JdkDescriptor, LanguageLevel, ModuleModel, ProjectError,
+    ProjectModel, SearchPathEntry, SourceRootKind,
 };
+
+/// Whether a layout derives classpaths from the project model or from a CLI override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClasspathMode {
+    /// Use the ordered paths recorded in the project model.
+    FromModel,
+    /// Preserve a caller-supplied classpath override while applying test settings.
+    CliOverride,
+}
+
+struct LanguageView {
+    source: ReleaseTarget,
+    release: ReleaseTarget,
+    mode: PlatformApiMode,
+}
+
+fn build_language_view(
+    jdk: &JdkDescriptor,
+    level: &LanguageLevel,
+) -> Result<LanguageView, ProjectError> {
+    let release = level.release;
+    let target = release
+        .or(level.target)
+        .or(level.source)
+        .or(jdk.feature)
+        .unwrap_or(ReleaseTarget::MAX_STABLE);
+    let source = release.or(level.source).unwrap_or(target);
+    let mode = if let Some(release) = release {
+        jdk.feature
+            .map_or(Ok(PlatformApiMode::CurrentRelease(release)), |host| {
+                PlatformApiMode::for_release(host, release)
+            })
+    } else {
+        let mode = PlatformApiMode::for_source_target(source, target)
+            .map_err(|error| ProjectError::InvalidModel(error.to_string()))?;
+        if let Some(host_jdk) = jdk.feature.filter(|&host| target > host) {
+            return Err(ProjectError::InvalidModel(
+                jux_base::PlatformApiError::ReleaseExceedsHostJdk { host_jdk, target }.to_string(),
+            ));
+        }
+        Ok(if level.boot_classpath.is_empty() {
+            mode
+        } else {
+            PlatformApiMode::ExplicitBootClasspath
+        })
+    }
+    .map_err(|error| ProjectError::InvalidModel(error.to_string()))?;
+    Ok(LanguageView {
+        source,
+        release: target,
+        mode,
+    })
+}
 
 /// A module's main and optional isolated test compilation views and source roots.
 #[derive(Debug, Clone)]
@@ -44,35 +97,9 @@ pub fn compilation_view(
         .jdks
         .get(&module.jdk)
         .ok_or_else(|| ProjectError::InvalidModel("module references an unknown JDK".into()))?;
-    let release = module.language_level.release;
-    let target = release
-        .or(module.language_level.target)
-        .or(module.language_level.source)
-        .or(jdk.feature)
-        .unwrap_or(ReleaseTarget::MAX_STABLE);
-    let source = release.or(module.language_level.source).unwrap_or(target);
-    let mode = if let Some(release) = release {
-        jdk.feature
-            .map_or(Ok(PlatformApiMode::CurrentRelease(release)), |host| {
-                PlatformApiMode::for_release(host, release)
-            })
-    } else {
-        let mode = PlatformApiMode::for_source_target(source, target)
-            .map_err(|error| ProjectError::InvalidModel(error.to_string()))?;
-        if let Some(host_jdk) = jdk.feature.filter(|&host| target > host) {
-            return Err(ProjectError::InvalidModel(
-                jux_base::PlatformApiError::ReleaseExceedsHostJdk { host_jdk, target }.to_string(),
-            ));
-        }
-        Ok(if module.language_level.boot_classpath.is_empty() {
-            mode
-        } else {
-            PlatformApiMode::ExplicitBootClasspath
-        })
-    }
-    .map_err(|error| ProjectError::InvalidModel(error.to_string()))?;
+    let language = build_language_view(jdk, &module.language_level)?;
     let mut classpath = paths(&module.ordered_classpath);
-    if matches!(mode, PlatformApiMode::ExplicitBootClasspath) {
+    if matches!(language.mode, PlatformApiMode::ExplicitBootClasspath) {
         let mut boot = paths(&module.language_level.boot_classpath);
         boot.append(&mut classpath);
         classpath = boot;
@@ -83,9 +110,10 @@ pub fn compilation_view(
         module_id: module.id.clone(),
         jdk_home: jdk.home.clone(),
         host_release: jdk.feature,
-        source_level: source,
-        release: target,
-        mode,
+        source_level: language.source,
+        release: language.release,
+        mode: language.mode,
+        compiler_options: module.language_level.compiler_options.clone(),
         extra_add_modules: module.language_level.extra_add_modules.clone(),
         classpath,
         modulepath: paths(&module.ordered_modulepath),
@@ -117,33 +145,43 @@ fn has_lombok(classpath: &[PathBuf], processor: &[PathBuf]) -> bool {
     })
 }
 
-/// Splits a module's roots and compilation view into production and native test views.
+/// Splits a module's roots and compilation view into production and isolated test views.
 ///
 /// # Errors
 /// Returns an error for conflicting roots or test-view identifiers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "main and test view isolation share one ordered construction path"
+)]
 pub fn module_layout(
     model: &ProjectModel,
     module: &ModuleModel,
     mut main: CompilationView,
-    classpath_override: bool,
+    classpath_mode: ClasspathMode,
 ) -> Result<ModuleLayout, ProjectError> {
     let native = model.build_system == BuildSystemKind::Jux;
-    let has_test = native
-        && (module.test_compilation.is_some()
-            || module
-                .source_roots
-                .iter()
-                .any(|root| root.kind == SourceRootKind::Test));
-    let generated_test = module.test_compilation.as_ref().map_or_else(
-        || vec![module.root.join("target/jux/generated-sources/apt/test")],
-        |test| test.generated_roots.clone(),
-    );
+    let has_test_sources = module
+        .source_roots
+        .iter()
+        .any(|root| root.kind == SourceRootKind::Test);
+    let has_test = has_test_sources || module.test_compilation.is_some();
+    let generated_test: Vec<PathBuf> = match module.test_compilation.as_ref() {
+        Some(test) => test
+            .generated_roots
+            .iter()
+            .map(|root| normalize_path(&model.workspace_root.join(root)))
+            .collect::<Result<_, _>>()?,
+        None if native => vec![normalize_path(
+            &module.root.join("target/jux/generated-sources/apt/test"),
+        )?],
+        None => Vec::new(),
+    };
     let mut roots = Vec::new();
     for root in &module.source_roots {
+        let path = normalize_path(&model.workspace_root.join(&root.path))?;
         let test = has_test
             && (root.kind == SourceRootKind::Test
-                || (root.kind == SourceRootKind::Generated && generated_test.contains(&root.path)));
-        let path = normalize_path(&model.workspace_root.join(&root.path))?;
+                || (root.kind == SourceRootKind::Generated && generated_test.contains(&path)));
         if roots
             .iter()
             .any(|(other, role)| *other == path && *role != test)
@@ -155,11 +193,9 @@ pub fn module_layout(
         }
         roots.push((path, test));
     }
-    let graph = module
-        .test_compilation
-        .as_ref()
-        .and_then(|test| test.ordered_classpath.as_ref());
-    if native && graph.is_some() {
+    let test_data = module.test_compilation.as_ref();
+    let graph = test_data.and_then(|test| test.ordered_classpath.as_ref());
+    if graph.is_some() {
         main.source_visibility = SourceVisibility::Direct;
     }
     let test = if has_test {
@@ -171,12 +207,37 @@ pub fn module_layout(
         }
         let mut test = main.clone();
         test.module_id = id;
-        test.modulepath.clear();
-        test.upgrade_modulepath.clear();
-        if !classpath_override {
+        let test_level = test_data.and_then(|data| data.language_level.as_ref());
+        if let Some(level) = test_level {
+            let jdk = model.jdks.get(&module.jdk).ok_or_else(|| {
+                ProjectError::InvalidModel("module references an unknown JDK".into())
+            })?;
+            let language = build_language_view(jdk, level)?;
+            test.source_level = language.source;
+            test.release = language.release;
+            test.mode = language.mode;
+            test.extra_add_modules.clone_from(&level.extra_add_modules);
+            test.compiler_options.clone_from(&level.compiler_options);
+        }
+        match test_data.and_then(|data| data.ordered_modulepath.as_ref()) {
+            Some(entries) => test.modulepath = paths(entries),
+            None => test.modulepath.clear(),
+        }
+        match test_data.and_then(|data| data.ordered_upgrade_modulepath.as_ref()) {
+            Some(entries) => test.upgrade_modulepath = paths(entries),
+            None => test.upgrade_modulepath.clear(),
+        }
+        if let Some(entries) = test_data.and_then(|data| data.ordered_processor_path.as_ref()) {
+            test.processor_path = paths(entries);
+        }
+        if classpath_mode == ClasspathMode::FromModel {
             test.classpath = graph.map_or_else(Vec::new, |entries| paths(entries));
             if matches!(test.mode, PlatformApiMode::ExplicitBootClasspath) {
-                let mut boot = paths(&module.language_level.boot_classpath);
+                let boot_entries = test_level
+                    .map_or(&module.language_level.boot_classpath, |level| {
+                        &level.boot_classpath
+                    });
+                let mut boot = paths(boot_entries);
                 boot.append(&mut test.classpath);
                 test.classpath = boot;
             }
@@ -215,20 +276,30 @@ pub fn source_archives(model: &ProjectModel) -> HashMap<PathBuf, PathBuf> {
         }
     }
     for module in &model.modules {
-        let test = module
-            .test_compilation
-            .as_ref()
-            .and_then(|test| test.ordered_classpath.as_ref())
-            .into_iter()
-            .flatten();
-        for entry in module
+        let mut entries: Vec<&SearchPathEntry> = module
             .ordered_classpath
             .iter()
             .chain(&module.ordered_modulepath)
             .chain(&module.ordered_upgrade_modulepath)
             .chain(&module.ordered_processor_path)
-            .chain(test)
-        {
+            .collect();
+        if let Some(test) = &module.test_compilation {
+            for list in [
+                test.ordered_classpath.as_ref(),
+                test.ordered_modulepath.as_ref(),
+                test.ordered_upgrade_modulepath.as_ref(),
+                test.ordered_processor_path.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                entries.extend(list);
+            }
+            if let Some(level) = &test.language_level {
+                entries.extend(&level.boot_classpath);
+            }
+        }
+        for entry in entries {
             if let SearchPathEntry::ExternalJar {
                 jar,
                 sources_jar: Some(source),

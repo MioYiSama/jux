@@ -443,7 +443,11 @@ fn add_module_views(
         model,
         module,
         view,
-        args.classpath.is_some(),
+        if args.classpath.is_some() {
+            jux_project::workspace_layout::ClasspathMode::CliOverride
+        } else {
+            jux_project::workspace_layout::ClasspathMode::FromModel
+        },
     )?;
     let test = if let Some(mut test) = layout.test {
         if let Some(graph) = script_graph {

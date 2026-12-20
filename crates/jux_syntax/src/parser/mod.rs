@@ -201,6 +201,7 @@ pub fn parse(src: &str, mode: ParseMode) -> Parse {
 
 /// Parses Java 8–25 source text reusing a caller-provided bounded [`NodeCache`].
 pub fn parse_with_cache(src: &str, mode: ParseMode, cache: &mut NodeCache) -> Parse {
+    let _span = jux_base::trace::span_with_arg("parse", "parse", || format!("bytes={}", src.len()));
     let (raw_tokens, non_trivia, mut errors) = prepare_tokens(src);
     let mut parser = Parser::new(src, &raw_tokens, &non_trivia, mode);
     parser.parse_source_file();
@@ -215,6 +216,7 @@ pub fn parse_with_cache(src: &str, mode: ParseMode, cache: &mut NodeCache) -> Pa
 
 /// Parses Java 8–25 source text and streams parser [`Event`]s directly into a custom [`TreeSink`].
 pub fn parse_into_sink(src: &str, mode: ParseMode, sink: &mut dyn TreeSink) {
+    let _span = jux_base::trace::span("parse", "parse_into_sink");
     let (raw_tokens, non_trivia, _) = prepare_tokens(src);
     let mut parser = Parser::new(src, &raw_tokens, &non_trivia, mode);
     parser.parse_source_file();
@@ -240,6 +242,7 @@ pub fn inflate_lazy_block_with_cache(lazy_block: &SyntaxNode, cache: &mut NodeCa
 
 /// Parses a standalone `{ ... }` block string into a [`SyntaxKind::Block`] [`Parse`].
 pub fn parse_block_text_with_cache(block_text: &str, cache: &mut NodeCache) -> Parse {
+    let _span = jux_base::trace::span("parse", "parse_block");
     let (raw_tokens, non_trivia, mut errors) = prepare_tokens(block_text);
     let mut parser = Parser::new(block_text, &raw_tokens, &non_trivia, ParseMode::Full);
     parser.parse_standalone_block();

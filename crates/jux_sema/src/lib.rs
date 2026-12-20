@@ -67,6 +67,9 @@ impl AnalysisSession<'_> {
     /// # Panics
     /// The file must belong to this snapshot.
     pub fn check_file(&self, file_id: FileId) -> FileSemanticReport {
+        let _span = jux_base::trace::span_with_arg("salsa_query", "check_file", || {
+            format!("file={}", file_id.as_u32())
+        });
         let db = &self.db;
         let file = self.sources[&file_id];
         let parse = jux_hir::expanded_file(db, file).clone();

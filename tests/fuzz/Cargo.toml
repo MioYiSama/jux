@@ -18,9 +18,11 @@ jux_fmt = { path = "../../crates/jux_fmt" }
 jux_lexer = { path = "../../crates/jux_lexer" }
 jux_manifest = { path = "../../crates/jux_manifest" }
 jux_maven = { path = "../../crates/jux_maven" }
+jux_project = { path = "../../crates/jux_project" }
 jux_stub = { path = "../../crates/jux_stub" }
 jux_syntax = { path = "../../crates/jux_syntax" }
 rkyv = "0.8"
+serde_json = "1.0"
 tempfile = "3.27"
 
 [dependencies]
@@ -31,9 +33,11 @@ jux_fmt.workspace = true
 jux_lexer.workspace = true
 jux_manifest.workspace = true
 jux_maven.workspace = true
+jux_project.workspace = true
 jux_stub.workspace = true
 jux_syntax.workspace = true
 rkyv.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 
 [[bin]]
@@ -81,6 +85,13 @@ bench = false
 [[bin]]
 name = "fuzz_fmt"
 path = "fuzz_targets/fuzz_fmt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_project"
+path = "fuzz_targets/fuzz_project.rs"
 test = false
 doc = false
 bench = false

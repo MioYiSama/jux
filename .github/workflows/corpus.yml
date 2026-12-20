@@ -237,3 +237,67 @@ jobs:
           PINNED_SHA: ${{ matrix.sha }}
           JUX_EXPECTED_FILES: ${{ matrix.expected_files }}
         run: bash .github/scripts/m1a-native-gate.sh "$PROJECT" "$JUX_CORPUS_DIR" "$JUX_BIN" "$PINNED_SHA" "$JUX_EXPECTED_FILES"
+
+  large-corpus-profile:
+    needs: build-jux
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 120
+    name: Large corpus profile (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: kafka
+            repo: apache/kafka
+            sha: 84caaa6e9da06435411510a81fa321d4f99c351f
+          - name: synthetic
+            repo: ''
+            sha: ''
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Checkout large corpus (${{ matrix.repo }})
+        if: matrix.repo != ''
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: .corpus/profile
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: jux-linux
+          path: target/release
+      - run: chmod +x target/release/jux
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Profile corpus throughput and RSS
+        env:
+          PINNED_SHA: ${{ matrix.sha }}
+        run: |
+          if [ -n "$PINNED_SHA" ]; then
+            test "$(git -C .corpus/profile rev-parse HEAD)" = "$PINNED_SHA"
+            python3 -B .github/scripts/profile_corpus.py \
+              --jux target/release/jux \
+              --project .corpus/profile \
+              --out "$RUNNER_TEMP/profile-${{ matrix.name }}.json"
+          else
+            python3 -B .github/scripts/profile_corpus.py \
+              --jux target/release/jux \
+              --synthetic-dir .corpus/synthetic \
+              --synthetic-classes 6000 \
+              --out "$RUNNER_TEMP/profile-${{ matrix.name }}.json"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: profile-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/profile-${{ matrix.name }}.json
+            ${{ runner.temp }}/profile-${{ matrix.name }}-traces
+          if-no-files-found: error
+          retention-days: 30

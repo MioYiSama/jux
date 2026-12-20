@@ -8,7 +8,7 @@ use std::{
 
 /// Deterministic dependency lockfile, including ordered module search paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Lockfile {
     /// Lockfile format version, currently 1.
     pub version: u32,
@@ -40,6 +40,7 @@ impl Default for Lockfile {
 }
 /// An external package and its dependency edges.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockPackage {
     /// Stable package identifier.
     pub id: String,
@@ -63,6 +64,7 @@ pub struct LockPackage {
 }
 /// A concrete downloadable artifact.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockArtifact {
     /// File extension.
     pub ext: String,
@@ -107,6 +109,7 @@ fn is_false(value: &bool) -> bool {
 }
 /// Ordered dependency search paths for one module.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockModule {
     /// Workspace module identifier.
     pub id: String,
@@ -145,13 +148,51 @@ impl Lockfile {
         Self::parse(text, Path::new("<lockfile>"))
     }
     fn parse(text: &str, path: &Path) -> Result<Self, ManifestError> {
-        let lock: Self = toml::from_str(text)
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        let header: Version = toml::from_str(text)
             .map_err(|e: toml::de::Error| ManifestError::new(path, e.to_string()))?;
-        if lock.version != 1 {
+        if header.version != 1 {
             return Err(ManifestError::new(
                 path,
-                format!("version: unsupported lockfile version {}", lock.version),
+                format!("version: unsupported lockfile version {}", header.version),
             ));
+        }
+        let mut lock: Self = toml::from_str(text)
+            .map_err(|e: toml::de::Error| ManifestError::new(path, e.to_string()))?;
+        let Some(hex) = lock.manifest_hash.strip_prefix("sha256:") else {
+            return Err(ManifestError::new(
+                path,
+                "manifest-hash: expected sha256:<64 lowercase hex>",
+            ));
+        };
+        if !is_sha256_hex(hex) {
+            return Err(ManifestError::new(
+                path,
+                "manifest-hash: expected sha256:<64 lowercase hex>",
+            ));
+        }
+        for package in &mut lock.package {
+            for artifact in &mut package.artifacts {
+                let digest = artifact
+                    .sha256
+                    .strip_prefix("sha256:")
+                    .unwrap_or(&artifact.sha256);
+                if !is_sha256_hex(digest) {
+                    return Err(ManifestError::new(
+                        path,
+                        format!(
+                            "package {:?}: invalid artifact sha256 (expected 64 lowercase hex)",
+                            package.id
+                        ),
+                    ));
+                }
+                if digest.len() != artifact.sha256.len() {
+                    artifact.sha256 = digest.to_owned();
+                }
+            }
         }
         Ok(lock)
     }
@@ -191,6 +232,13 @@ impl Lockfile {
         let text = self.to_toml()?;
         publish(path, text.as_bytes()).map_err(|e| ManifestError::new(path, e.to_string()))
     }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {

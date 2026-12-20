@@ -16,3 +16,10 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+divan.workspace = true
+
+[[bench]]
+name = "stub_bench"
+harness = false

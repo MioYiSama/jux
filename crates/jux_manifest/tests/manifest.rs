@@ -78,7 +78,8 @@ fn repository_credentials_are_rejected_in_all_forms() {
 fn lock_sorting_does_not_reorder_search_paths() {
     let lock = Lockfile {
         resolver: ResolutionProfile::MavenCompat,
-        manifest_hash: "sha256:abc".into(),
+        manifest_hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .into(),
         package: vec![
             LockPackage {
                 id: "z".into(),
@@ -87,7 +88,8 @@ fn lock_sorting_does_not_reorder_search_paths() {
                 version: "1".into(),
                 artifacts: vec![LockArtifact {
                     ext: "jar".into(),
-                    sha256: "abc".into(),
+                    sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        .into(),
                     size: 1,
                     ..Default::default()
                 }],
@@ -128,11 +130,13 @@ fn lock_sorting_does_not_reorder_search_paths() {
 #[test]
 fn lock_artifact_origin_round_trips_and_old_locks_load() {
     let mut lock = Lockfile {
+        manifest_hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .into(),
         package: vec![LockPackage {
             id: "g:a:1".into(),
             artifacts: vec![LockArtifact {
                 ext: "jar".into(),
-                sha256: "abc".into(),
+                sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
                 source: Some("https://example.com/repo".into()),
                 repository_id: Some("alternate".into()),
                 ..LockArtifact::default()
@@ -435,7 +439,7 @@ fn accepts_documented_manifest_keys_and_keeps_fmt_and_lint_opaque() {
         java = "21"
         vendor = "temurin"
         preview = false
-        jux = ">=0.9, <1.0"
+        jux = ">=1.0, <2.0"
         workspace = false
 
         [compile]
@@ -498,7 +502,7 @@ fn accepts_documented_manifest_keys_and_keeps_fmt_and_lint_opaque() {
 
         [workspace.toolchain]
         java = "21"
-        jux = ">=0.9, <1.0"
+        jux = ">=1.0, <2.0"
 
         [workspace.dependencies]
         "g:shared" = { version = "1", workspace = true }
@@ -570,6 +574,7 @@ fn rejects_unknown_keys_across_all_sections_while_allowing_fmt_and_lint() {
         ),
         ("fmt = \"google\"", "fmt"),
         ("lint = []", "lint"),
+        ("[workspace]\nlint = []", "workspace.lint"),
     ] {
         let error = Manifest::from_toml(text)
             .expect_err("unknown manifest keys should be rejected")
@@ -596,13 +601,13 @@ fn rejects_unknown_keys_across_all_sections_while_allowing_fmt_and_lint() {
 fn enforces_toolchain_jux_version_constraints() {
     let version = env!("CARGO_PKG_VERSION");
     for req in [
-        "0.9",
-        "0.9.0",
-        ">=0.9, <1.0",
-        "^0.9",
-        "~0.9.0",
-        "=0.9.0",
-        "=0.9",
+        "1.0",
+        "1.0.0",
+        ">=1.0, <2.0",
+        "^1.0",
+        "~1.0.0",
+        "=1.0.0",
+        "=1.0",
     ] {
         let text = format!("[toolchain]\njux = \"{req}\"\n");
         Manifest::from_toml(&text).unwrap_or_else(|error| panic!("{req}: {error}"));
@@ -630,4 +635,207 @@ fn enforces_toolchain_jux_version_constraints() {
         .to_string();
     assert!(error.contains("toolchain.jux"), "{error}");
     assert!(error.contains("expected"), "{error}");
+}
+
+#[test]
+fn lockfile_v1_is_strict_and_validates_hashes() {
+    let digest = "a".repeat(64);
+    let valid =
+        format!("version = 1\nresolver = \"pubgrub\"\nmanifest-hash = \"sha256:{digest}\"\n");
+    let lock = Lockfile::from_toml(&valid).expect("minimal valid lockfile");
+    assert_eq!(lock.version, 1);
+    for (text, needle) in [
+        (
+            format!("version = 2\nresolver = \"pubgrub\"\nmanifest-hash = \"sha256:{digest}\"\n"),
+            "version: unsupported lockfile version 2",
+        ),
+        (
+            format!("version = 0\nresolver = \"pubgrub\"\nmanifest-hash = \"sha256:{digest}\"\n"),
+            "version: unsupported lockfile version 0",
+        ),
+        (
+            "version = 1\nresolver = \"pubgrub\"\nmanifest-hash = \"abc\"\n".into(),
+            "manifest-hash",
+        ),
+        (
+            format!(
+                "version = 1\nresolver = \"pubgrub\"\nmanifest-hash = \"{}\"\n",
+                "A".repeat(64)
+            ),
+            "manifest-hash",
+        ),
+        (
+            format!(
+                "version = 1\nresolver = \"pubgrub\"\nmanifest-hash = \"sha256:{}\"\n",
+                "a".repeat(63)
+            ),
+            "manifest-hash",
+        ),
+        (format!("{valid}bogus = 1\n"), "bogus"),
+        (
+            format!(
+                "{valid}[[package]]\nid = \"g:a:1\"\ngroup = \"g\"\nartifact = \"a\"\nversion = \"1\"\nsource = \"https://example.com\"\nbogus = 1\n"
+            ),
+            "bogus",
+        ),
+        (
+            format!(
+                "{valid}[[package]]\nid = \"g:a:1\"\ngroup = \"g\"\nartifact = \"a\"\nversion = \"1\"\nsource = \"https://example.com\"\nartifacts = [{{ ext = \"jar\", sha256 = \"{digest}\", size = 1, bogus = 1 }}]\n"
+            ),
+            "bogus",
+        ),
+        (
+            format!("{valid}[[module]]\nid = \"app\"\nbogus = []\n"),
+            "bogus",
+        ),
+    ] {
+        let error = Lockfile::from_toml(&text)
+            .expect_err("invalid lockfile must be rejected")
+            .to_string();
+        assert!(error.contains(needle), "expected {needle:?} in {error}");
+    }
+    let prefixed = format!(
+        "{valid}[[package]]\nid = \"g:a:1\"\ngroup = \"g\"\nartifact = \"a\"\nversion = \"1\"\nsource = \"https://example.com\"\nartifacts = [{{ ext = \"jar\", sha256 = \"sha256:{digest}\", size = 1 }}]\n"
+    );
+    let lock = Lockfile::from_toml(&prefixed).expect("legacy sha256 prefix is accepted");
+    assert_eq!(lock.package[0].artifacts[0].sha256, digest);
+    let bad_artifact = format!(
+        "{valid}[[package]]\nid = \"g:a:1\"\ngroup = \"g\"\nartifact = \"a\"\nversion = \"1\"\nsource = \"https://example.com\"\nartifacts = [{{ ext = \"jar\", sha256 = \"abc\", size = 1 }}]\n"
+    );
+    let error = Lockfile::from_toml(&bad_artifact)
+        .expect_err("malformed artifact digest")
+        .to_string();
+    assert!(error.contains("invalid artifact sha256"), "{error}");
+}
+
+#[test]
+fn lockfile_platform_matrix_and_unknown_platform_fallback() {
+    let digest = "b".repeat(64);
+    let mut lock = Lockfile {
+        version: 1,
+        resolver: ResolutionProfile::PubGrub,
+        manifest_hash: format!("sha256:{digest}"),
+        package: Vec::new(),
+        module: vec![LockModule {
+            id: "app".into(),
+            compile: vec!["baseline".into()],
+            ..LockModule::default()
+        }],
+        platform: std::collections::BTreeMap::new(),
+    };
+    for key in [
+        "linux-x86_64",
+        "linux-aarch64",
+        "macos-x86_64",
+        "macos-aarch64",
+        "windows-x86_64",
+        "windows-aarch64",
+    ] {
+        lock.platform.insert(
+            key.into(),
+            vec![LockModule {
+                id: "app".into(),
+                compile: vec![key.to_string()],
+                ..LockModule::default()
+            }],
+        );
+    }
+    let text = toml::to_string(&lock).expect("serialize platform lock");
+    let parsed = Lockfile::from_toml(&text).expect("parse platform lock");
+    for (os, arch) in [
+        ("linux", "x86_64"),
+        ("linux", "aarch64"),
+        ("macos", "x86_64"),
+        ("macos", "aarch64"),
+        ("windows", "x86_64"),
+        ("windows", "aarch64"),
+    ] {
+        assert_eq!(
+            parsed.target_modules(os, arch)[0].compile,
+            [format!("{os}-{arch}")]
+        );
+    }
+    assert_eq!(
+        parsed.target_modules("freebsd", "riscv64")[0].compile,
+        ["baseline"],
+        "unknown platforms fall back to baseline"
+    );
+}
+
+#[test]
+fn workspace_lint_and_all_dependency_sections_inherit() {
+    let dir = tempfile::tempdir().expect("temporary workspace");
+    let root = dir.path();
+    fs::create_dir_all(root.join("app")).expect("app directory");
+    fs::write(
+        root.join("jux.toml"),
+        r#"
+[workspace]
+members = ["app"]
+[workspace.lint]
+preset = "recommended"
+[workspace.lint.rules]
+"suspicious/lowercase-long-suffix" = "warn"
+[workspace.dependencies]
+"g:d" = "1"
+"g:p" = "1"
+"g:r" = "1"
+"g:t" = "1"
+"g:ap" = "1"
+[workspace.boms]
+"g:bom" = "1"
+"#,
+    )
+    .expect("workspace manifest");
+    fs::write(
+        root.join("app/jux.toml"),
+        r#"
+[package]
+group = "g"
+name = "app"
+[dependencies]
+"g:d" = { workspace = true }
+[provided-dependencies]
+"g:p" = { workspace = true }
+[runtime-dependencies]
+"g:r" = { workspace = true }
+[test-dependencies]
+"g:t" = { workspace = true }
+[annotation-processors]
+"g:ap" = { workspace = true }
+[boms]
+"g:bom" = { workspace = true }
+"#,
+    )
+    .expect("module manifest");
+    let loaded = LoadedWorkspace::load(root).expect("workspace loads with lint and inherited deps");
+    let manifest = &loaded.modules[0].manifest;
+    for (name, map) in [
+        ("dependencies", &manifest.dependencies),
+        ("provided-dependencies", &manifest.provided_dependencies),
+        ("runtime-dependencies", &manifest.runtime_dependencies),
+        ("test-dependencies", &manifest.test_dependencies),
+        ("annotation-processors", &manifest.annotation_processors),
+        ("boms", &manifest.boms),
+    ] {
+        let (key, dep) = map
+            .iter()
+            .next()
+            .unwrap_or_else(|| panic!("{name} should inherit one dependency"));
+        assert_eq!(dep.version.as_deref(), Some("1"), "{name} {key}");
+        assert!(!dep.workspace, "{name} {key} must resolve inheritance");
+    }
+    let raw = fs::read_to_string(root.join("jux.toml")).expect("read workspace manifest");
+    assert!(raw.contains("[workspace.lint]"));
+}
+
+#[test]
+fn workspace_lint_is_opaque_to_manifest_but_rejects_non_table() {
+    Manifest::from_toml("[workspace]\nmembers = []\n[workspace.lint]\npreset = \"recommended\"\n")
+        .expect("workspace.lint table is allowed");
+    let error = Manifest::from_toml("[workspace]\nlint = \"recommended\"\n")
+        .expect_err("workspace.lint must be a table")
+        .to_string();
+    assert!(error.contains("workspace.lint"), "{error}");
+    assert!(error.contains("must be a table"), "{error}");
 }

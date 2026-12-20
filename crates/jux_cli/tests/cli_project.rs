@@ -153,7 +153,21 @@ fn metadata_is_offline_versioned_and_round_trips_atomically() {
     fs::create_dir(&jdk).expect("unexecutable JDK fixture");
     fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("release metadata");
     fs::write(root.join("pom.xml"), r"<project><artifactId>probe</artifactId><dependencies><dependency><groupId>x</groupId><artifactId>y</artifactId><version>1</version></dependency></dependencies></project>").expect("write POM");
-    let model = json_output(
+    let v1 = json_output(
+        Command::new(JUX)
+            .current_dir(root)
+            .env("PATH", &jdk)
+            .args(["metadata", "--jdk"])
+            .arg(&jdk),
+        0,
+    );
+    assert_eq!(v1["schema_version"], 1);
+    assert_eq!(v1["completeness"]["status"], "partial");
+    assert_eq!(
+        v1["completeness"]["gaps"][0]["kind"],
+        "external_dependencies"
+    );
+    let v0 = json_output(
         Command::new(JUX)
             .current_dir(root)
             .env("PATH", &jdk)
@@ -161,12 +175,7 @@ fn metadata_is_offline_versioned_and_round_trips_atomically() {
             .arg(&jdk),
         0,
     );
-    assert_eq!(model["schema_version"], 0);
-    assert_eq!(model["completeness"]["status"], "partial");
-    assert_eq!(
-        model["completeness"]["gaps"][0]["kind"],
-        "external_dependencies"
-    );
+    assert_eq!(v0["schema_version"], 0);
     let path = root.join("jux-project.json");
     let _ = output(
         Command::new(JUX)
@@ -184,19 +193,39 @@ fn metadata_is_offline_versioned_and_round_trips_atomically() {
                 .arg(&path),
             0
         ),
-        model
+        v1
+    );
+    let _ = output(
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["metadata", "--format-version", "0", "--jdk"])
+            .arg(&jdk)
+            .args(["--output", "jux-project-v0.json"]),
+        0,
+    );
+    assert_eq!(
+        json_output(
+            Command::new(JUX)
+                .current_dir(root)
+                .args(["metadata", "--format-version", "0", "--project"])
+                .arg(root.join("jux-project-v0.json")),
+            0
+        ),
+        v0
     );
     let error = output(
-        Command::new(JUX).args(["metadata", "--format-version", "1"]),
+        Command::new(JUX).args(["metadata", "--format-version", "2"]),
         2,
     );
-    assert!(String::from_utf8_lossy(&error.stderr).contains("unsupported format version 1"));
-    fs::write(&path, r#"{"schema_version":1}"#).expect("wrong protocol version");
+    let stderr = String::from_utf8_lossy(&error.stderr);
+    assert!(stderr.contains("unsupported format version 2"), "{stderr}");
+    assert!(stderr.contains('0') && stderr.contains('1'), "{stderr}");
+    fs::write(&path, r#"{"schema_version":2}"#).expect("wrong protocol version");
     let error = output(
         Command::new(JUX).args(["metadata", "--project"]).arg(&path),
         2,
     );
-    assert!(String::from_utf8_lossy(&error.stderr).contains("unsupported schema_version 1"));
+    assert!(String::from_utf8_lossy(&error.stderr).contains("unsupported schema_version 2"));
 }
 
 #[test]
@@ -387,6 +416,8 @@ fn explain_module_candidates_are_not_claimed_visible() {
         0,
     );
     let mut model = jux_project::discover::detached(root, None).expect("model");
+    // Legacy v0 models may carry dangling module-path candidates; v1 validates them.
+    model.schema_version = jux_project::model::SCHEMA_VERSION_V0;
     model.modules[0].ordered_modulepath = serde_json::from_value(json!([
         {"kind":"module_output","module_id":"hidden","classes_dir":"classes","scope":"compile"},
         {"kind":"module_output","module_id":"hidden","classes_dir":"classes","scope":"compile"}

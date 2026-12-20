@@ -98,7 +98,17 @@ impl SourceDatabase for RootDatabase {
             .fetch_add(1, Ordering::Relaxed);
     }
     fn record_query_event(&self, kind: QueryEventKind) {
-        self.resources.counts[kind as usize].fetch_add(1, Ordering::Relaxed);
+        let count = self.resources.counts[kind as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        if jux_base::trace::enabled() {
+            let name = match kind {
+                QueryEventKind::ParseSkeleton => "parse_skeleton",
+                QueryEventKind::DeclShape => "decl_shape",
+                QueryEventKind::SourceMap => "source_map",
+                QueryEventKind::LowerBody => "lower_body",
+                QueryEventKind::InferBody => "infer_body",
+            };
+            jux_base::trace::counter("workload", name, u64::try_from(count).unwrap_or(u64::MAX));
+        }
     }
 }
 

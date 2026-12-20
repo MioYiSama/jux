@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Shared writer for the single active trace session in this process.
 static SINK: OnceLock<Mutex<TraceSink>> = OnceLock::new();
+/// Session epoch used for lock-free timestamps on the enabled path.
+static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// Source of stable, monotonically increasing thread identifiers for `tid`.
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 
@@ -26,7 +28,6 @@ std::thread_local! {
 
 struct TraceSink {
     writer: BufWriter<File>,
-    epoch: Instant,
     first_event: bool,
     closed: bool,
 }
@@ -39,6 +40,7 @@ impl TraceSink {
         tid: u64,
         category: &str,
         name: &str,
+        arg: Option<&str>,
     ) -> io::Result<()> {
         if self.closed {
             return Ok(());
@@ -54,7 +56,39 @@ impl TraceSink {
         write_json_string(&mut self.writer, category)?;
         write!(
             self.writer,
-            ",\"ph\":\"X\",\"ts\":{ts},\"dur\":{dur},\"pid\":1,\"tid\":{tid}}}"
+            ",\"ph\":\"X\",\"ts\":{ts},\"dur\":{dur},\"pid\":1,\"tid\":{tid}"
+        )?;
+        if let Some(arg) = arg {
+            self.writer.write_all(b",\"args\":{\"detail\":")?;
+            write_json_string(&mut self.writer, arg)?;
+            self.writer.write_all(b"}")?;
+        }
+        self.writer.write_all(b"}")
+    }
+
+    fn write_counter(
+        &mut self,
+        ts: u64,
+        tid: u64,
+        category: &str,
+        name: &str,
+        value: u64,
+    ) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        if self.first_event {
+            self.first_event = false;
+        } else {
+            self.writer.write_all(b",")?;
+        }
+        self.writer.write_all(b"{\"name\":")?;
+        write_json_string(&mut self.writer, name)?;
+        self.writer.write_all(b",\"cat\":")?;
+        write_json_string(&mut self.writer, category)?;
+        write!(
+            self.writer,
+            ",\"ph\":\"C\",\"ts\":{ts},\"pid\":1,\"tid\":{tid},\"args\":{{\"value\":{value}}}}}"
         )
     }
 }
@@ -102,7 +136,6 @@ impl TraceSession {
         writer.flush()?;
         let sink = TraceSink {
             writer,
-            epoch: Instant::now(),
             first_event: true,
             closed: false,
         };
@@ -112,6 +145,7 @@ impl TraceSession {
                 "trace session already initialized",
             )
         })?;
+        let _ = EPOCH.set(Instant::now());
         ENABLED.store(true, Ordering::Release);
         Ok(Self { active: true })
     }
@@ -175,6 +209,11 @@ pub struct SpanGuard {
     ts: u64,
     started: Instant,
     tid: u64,
+    arg: Option<String>,
+}
+
+fn timestamp(started: Instant) -> Option<u64> {
+    EPOCH.get().map(|epoch| micros_between(*epoch, started))
 }
 
 /// Starts a complete trace event when recording is enabled.
@@ -190,18 +229,67 @@ pub fn span(category: &'static str, name: &'static str) -> Option<SpanGuard> {
         return None;
     }
     let started = Instant::now();
-    let sink = SINK.get()?;
-    let ts = {
-        let sink = sink.lock().expect("trace sink lock poisoned");
-        micros_between(sink.epoch, started)
-    };
+    let ts = timestamp(started)?;
     Some(SpanGuard {
         category,
         name,
         ts,
         started,
         tid: current_tid(),
+        arg: None,
     })
+}
+
+/// Starts a complete trace event carrying a lazily computed detail string.
+///
+/// The detail closure is evaluated only when recording is enabled, keeping the
+/// disabled fast path at one atomic load with zero allocation.
+///
+/// # Panics
+/// Panics if another thread panicked while holding the trace writer lock.
+#[inline]
+pub fn span_with_arg(
+    category: &'static str,
+    name: &'static str,
+    detail: impl FnOnce() -> String,
+) -> Option<SpanGuard> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let arg = detail();
+    let started = Instant::now();
+    let ts = timestamp(started)?;
+    Some(SpanGuard {
+        category,
+        name,
+        ts,
+        started,
+        tid: current_tid(),
+        arg: Some(arg),
+    })
+}
+
+/// Records a Chrome Trace counter (`"ph":"C"`) when recording is enabled.
+///
+/// Counter values are cumulative snapshots such as RSS bytes or query counts.
+/// When recording is disabled this performs one atomic load and no allocation.
+///
+/// # Panics
+/// Panics if another thread panicked while holding the trace writer lock.
+#[inline]
+pub fn counter(category: &'static str, name: &'static str, value: u64) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let ts = timestamp(Instant::now());
+    let Some(ts) = ts else {
+        return;
+    };
+    let Some(sink) = SINK.get() else {
+        return;
+    };
+    let mut sink = sink.lock().expect("trace sink lock poisoned");
+    let _ = sink.write_counter(ts, current_tid(), category, name, value);
 }
 
 impl Drop for SpanGuard {
@@ -211,7 +299,14 @@ impl Drop for SpanGuard {
             return;
         };
         let mut sink = sink.lock().expect("trace sink lock poisoned");
-        let _ = sink.write_event(self.ts, dur, self.tid, self.category, self.name);
+        let _ = sink.write_event(
+            self.ts,
+            dur,
+            self.tid,
+            self.category,
+            self.name,
+            self.arg.as_deref(),
+        );
     }
 }
 
@@ -270,11 +365,26 @@ mod tests {
             NEXT_TID.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_file(&path);
+        let called = std::cell::Cell::new(false);
+        assert!(
+            span_with_arg("cli", "disabled-detail", || {
+                called.set(true);
+                "never".to_owned()
+            })
+            .is_none()
+        );
+        assert!(!called.get(), "disabled detail closure must not run");
+        counter("memory", "rss_bytes", 7);
         let session = TraceSession::start(&path).expect("start trace session");
         assert!(enabled());
         {
             let _event = span("cat\"egory", "na\nme").expect("enabled span");
         }
+        {
+            let _event = span_with_arg("cli", "with-arg", || "detail\"x".to_owned())
+                .expect("enabled detail span");
+        }
+        counter("memory", "rss_bytes", 123);
         session.finish().expect("flush trace");
         assert!(!enabled());
         assert!(span("cli", "after-finish").is_none());
@@ -286,5 +396,11 @@ mod tests {
         assert!(text.contains("\"cat\":\"cat\\\"egory\""), "{text}");
         assert!(text.contains("\"name\":\"na\\nme\""), "{text}");
         assert!(text.contains("\"ph\":\"X\""), "{text}");
+        assert!(
+            text.contains("\"args\":{\"detail\":\"detail\\\"x\"}"),
+            "{text}"
+        );
+        assert!(text.contains("\"ph\":\"C\""), "{text}");
+        assert!(text.contains("\"args\":{\"value\":123}"), "{text}");
     }
 }

@@ -1,0 +1,14 @@
+[book]
+title = "jux"
+authors = ["jux contributors"]
+language = "zh-CN"
+src = "src"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/MioYiSama/jux"
+edit-url-template = "https://github.com/MioYiSama/jux/edit/main/book/{path}"
+
+[output.html.search]
+enable = true

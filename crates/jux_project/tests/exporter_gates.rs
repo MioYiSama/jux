@@ -364,3 +364,399 @@ fn maven_sync_preserves_dynamic_source_gap() {
         }
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one real Maven export exercises main/test release levels, scopes, and generated roots"
+)]
+fn maven_sync_exports_main_and_test_compilation_views() {
+    let temp = tempfile::tempdir().expect("temporary project");
+    let pom = r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>gate</artifactId><version>1</version><properties><maven.compiler.release>17</maven.compiler.release><maven.compiler.testRelease>21</maven.compiler.testRelease><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties><dependencies><dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter-api</artifactId><version>5.14.4</version><scope>test</scope></dependency></dependencies><build><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin></plugins></build></project>"#;
+    put(temp.path(), "pom.xml", pom);
+    put(
+        temp.path(),
+        "src/main/java/Main.java",
+        "public class Main {}\n",
+    );
+    put(
+        temp.path(),
+        "src/test/java/MainTest.java",
+        "import org.junit.jupiter.api.Test;\npublic class MainTest { @Test void ok() {} }\n",
+    );
+    let model = sync(temp.path(), None).expect("real Maven export succeeds");
+    assert_eq!(
+        model.completeness.status,
+        CompletenessStatus::Complete,
+        "Maven export gaps: {:?}",
+        model.completeness.gaps
+    );
+    let module = &model.modules[0];
+    assert_eq!(
+        module
+            .language_level
+            .release
+            .map(jux_base::ReleaseTarget::feature),
+        Some(17)
+    );
+    assert!(
+        module
+            .language_level
+            .compiler_options
+            .iter()
+            .any(|option| option == "-encoding" || option.eq_ignore_ascii_case("UTF-8"))
+    );
+    let test = module.test_compilation.as_ref().expect("Maven test view");
+    assert_eq!(
+        test.language_level
+            .as_ref()
+            .and_then(|level| level.release)
+            .map(jux_base::ReleaseTarget::feature),
+        Some(21)
+    );
+    let test_classpath = test.ordered_classpath.as_ref().expect("test classpath");
+    assert!(
+        test_classpath.iter().any(|entry| matches!(
+            entry,
+            SearchPathEntry::ModuleOutput { module_id, classes_dir, .. }
+                if module_id == "gate" && *classes_dir == module.output_dirs.main
+        )),
+        "test classpath must map own main output: {test_classpath:?}"
+    );
+    assert!(
+        test_classpath.iter().any(|entry| matches!(
+            entry,
+            SearchPathEntry::ExternalJar { logical_filename, scope, .. }
+                if logical_filename.starts_with("junit-jupiter-api")
+                    && *scope == jux_project::model::DependencyScope::Test
+        )),
+        "test classpath must include JUnit as test scope: {test_classpath:?}"
+    );
+    assert!(
+        !test_classpath.iter().any(|entry| match entry {
+            SearchPathEntry::ModuleOutput { classes_dir, .. } => {
+                *classes_dir == module.output_dirs.test
+            }
+            SearchPathEntry::ExternalJar { jar, .. } => *jar == module.output_dirs.test,
+            _ => false,
+        }),
+        "own test output must be filtered: {test_classpath:?}"
+    );
+    assert_eq!(test.ordered_modulepath.as_ref().map(Vec::len), Some(0));
+    assert_eq!(
+        test.ordered_upgrade_modulepath.as_ref().map(Vec::len),
+        Some(0)
+    );
+    assert!(
+        test.ordered_processor_path.is_none()
+            || test
+                .ordered_processor_path
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+    );
+    let generated = test
+        .generated_roots
+        .iter()
+        .map(|root| {
+            jux_project::workspace_layout::normalize_path(root).expect("normalize generated root")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        generated
+            .iter()
+            .any(|root| root.ends_with("target/generated-test-sources/test-annotations")),
+        "expected Maven default APT test root: {generated:?}"
+    );
+    for root in &generated {
+        assert!(
+            module.source_roots.iter().any(|source| {
+                source.kind == jux_project::model::SourceRootKind::Generated
+                    && jux_project::workspace_layout::normalize_path(&source.path)
+                        .is_ok_and(|path| path == *root)
+            }),
+            "generated root {root:?} missing from source_roots"
+        );
+    }
+    assert!(
+        module.source_roots.iter().any(|source| source.kind
+            == jux_project::model::SourceRootKind::Generated
+            && source
+                .path
+                .ends_with("target/generated-sources/annotations")),
+        "main generated source root missing: {:?}",
+        module.source_roots
+    );
+}
+
+#[test]
+fn maven_sync_exports_modular_test_patch_options() {
+    let temp = tempfile::tempdir().expect("temporary project");
+    let pom = r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>gate</artifactId><version>1</version><properties><maven.compiler.release>17</maven.compiler.release><maven.compiler.testRelease>21</maven.compiler.testRelease><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties><build><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version><configuration><compilerArgs><arg>--add-modules</arg><arg>java.sql</arg></compilerArgs></configuration></plugin></plugins></build></project>"#;
+    put(temp.path(), "pom.xml", pom);
+    put(
+        temp.path(),
+        "src/main/java/module-info.java",
+        "module demo.main { exports demo; }\n",
+    );
+    put(
+        temp.path(),
+        "src/main/java/demo/Main.java",
+        "package demo; public class Main {}\n",
+    );
+    put(
+        temp.path(),
+        "src/test/java/demo/MainTest.java",
+        "package demo; public class MainTest {}\n",
+    );
+    let model = sync(temp.path(), None).expect("real Maven export succeeds");
+    assert_eq!(
+        model.completeness.status,
+        CompletenessStatus::Complete,
+        "Maven export gaps: {:?}",
+        model.completeness.gaps
+    );
+    let module = &model.modules[0];
+    assert_eq!(
+        module
+            .language_level
+            .release
+            .map(jux_base::ReleaseTarget::feature),
+        Some(17)
+    );
+    assert_eq!(
+        module.language_level.extra_add_modules,
+        ["java.sql".to_owned()]
+    );
+    assert!(
+        module.ordered_classpath.iter().any(|entry| matches!(
+            entry,
+            SearchPathEntry::ModuleOutput { module_id, classes_dir, .. }
+                if module_id == "gate" && *classes_dir == module.output_dirs.main
+        )),
+        "main classpath: {:?}",
+        module.ordered_classpath
+    );
+    assert_eq!(module.ordered_modulepath.len(), 0);
+    let test = module.test_compilation.as_ref().expect("Maven test view");
+    let level = test
+        .language_level
+        .as_ref()
+        .expect("modular test language level");
+    assert_eq!(
+        level.release.map(jux_base::ReleaseTarget::feature),
+        Some(21)
+    );
+    assert_eq!(level.extra_add_modules, ["java.sql".to_owned()]);
+    let has_pair = |options: &[String], flag: &str| {
+        options
+            .iter()
+            .any(|option| option == flag || option.starts_with(&format!("{flag}=")))
+    };
+    assert!(
+        has_pair(&level.compiler_options, "--patch-module"),
+        "test compiler options: {:?}",
+        level.compiler_options
+    );
+    assert!(
+        has_pair(&level.compiler_options, "--add-reads"),
+        "test compiler options: {:?}",
+        level.compiler_options
+    );
+    assert!(
+        test.ordered_classpath.as_ref().is_some_and(Vec::is_empty),
+        "modular Maven test classpath should filter own test output: {:?}",
+        test.ordered_classpath
+    );
+    assert!(
+        test.ordered_modulepath
+            .iter()
+            .flatten()
+            .any(|entry| matches!(
+                entry,
+                SearchPathEntry::ModuleOutput { module_id, classes_dir, .. }
+                    if module_id == "gate" && *classes_dir == module.output_dirs.main
+            )),
+        "test module path: {:?}",
+        test.ordered_modulepath
+    );
+    assert_eq!(
+        test.ordered_upgrade_modulepath.as_ref().map(Vec::len),
+        Some(0)
+    );
+    assert!(
+        test.generated_roots
+            .iter()
+            .any(|root| root.ends_with("target/generated-test-sources/test-annotations")),
+        "generated roots: {:?}",
+        test.generated_roots
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one real Gradle export exercises test compilation, generated roots, and project outputs"
+)]
+fn gradle_sync_exports_test_compilation_and_project_outputs() {
+    let _gradle = GRADLE_GATE.lock().expect("Gradle gate lock poisoned");
+    let temp = tempfile::tempdir().expect("temporary project");
+    put(
+        temp.path(),
+        "settings.gradle",
+        "rootProject.name = 'gate'\ninclude 'lib'\n",
+    );
+    put(
+        temp.path(),
+        "build.gradle",
+        "plugins { id 'java' }\ndependencies { implementation project(':lib') }\ntasks.compileJava { options.release = 17 }\ntasks.compileTestJava {\n  options.release = 21\n  options.compilerArgs.addAll(['--enable-preview', '-parameters', '--add-modules', 'java.sql'])\n}\n",
+    );
+    put(
+        temp.path(),
+        "lib/build.gradle",
+        "plugins { id 'java-library' }\ntasks.compileJava { options.release = 17 }\n",
+    );
+    put(
+        temp.path(),
+        "lib/src/main/java/Lib.java",
+        "public class Lib {}\n",
+    );
+    put(
+        temp.path(),
+        "src/main/java/Gate.java",
+        "public class Gate {}\n",
+    );
+    put(
+        temp.path(),
+        "src/test/java/GateTest.java",
+        "public class GateTest {}\n",
+    );
+    let model = sync(temp.path(), None).expect("real Gradle export succeeds");
+    assert_eq!(
+        model.completeness.status,
+        CompletenessStatus::Complete,
+        "Gradle export gaps: {:?}",
+        model.completeness.gaps
+    );
+    assert!(
+        !temp
+            .path()
+            .join("build/classes/java/main/Gate.class")
+            .exists()
+            && !temp
+                .path()
+                .join("build/classes/java/test/GateTest.class")
+                .exists(),
+        "export must not compile"
+    );
+    let root = model
+        .modules
+        .iter()
+        .find(|module| module.id == ":")
+        .expect("root Java module");
+    let lib = model
+        .modules
+        .iter()
+        .find(|module| module.id == ":lib")
+        .expect("lib Java module");
+    assert_eq!(
+        root.language_level
+            .release
+            .map(jux_base::ReleaseTarget::feature),
+        Some(17)
+    );
+    assert!(
+        root.ordered_classpath.iter().any(|entry| matches!(
+            entry,
+            SearchPathEntry::ModuleOutput { module_id, classes_dir, .. }
+                if module_id == ":lib" && *classes_dir == lib.output_dirs.main
+        )),
+        "main classpath must map project dependency to lib output: {:?}",
+        root.ordered_classpath
+    );
+    let test = root.test_compilation.as_ref().expect("Gradle test view");
+    assert_eq!(
+        test.language_level
+            .as_ref()
+            .and_then(|level| level.release)
+            .map(jux_base::ReleaseTarget::feature),
+        Some(21)
+    );
+    let level = test.language_level.as_ref().expect("test language level");
+    assert_eq!(level.extra_add_modules, ["java.sql".to_owned()]);
+    assert!(
+        level
+            .compiler_options
+            .iter()
+            .any(|option| option == "--enable-preview")
+            && level
+                .compiler_options
+                .iter()
+                .any(|option| option == "-parameters"),
+        "test compiler options: {:?}",
+        level.compiler_options
+    );
+    assert!(
+        test.ordered_processor_path.is_some(),
+        "Gradle test processor path must be authoritative even when empty"
+    );
+    let test_classpath = test.ordered_classpath.as_ref().expect("test classpath");
+    assert!(
+        test_classpath.iter().any(|entry| matches!(
+            entry,
+            SearchPathEntry::ModuleOutput { module_id, classes_dir, .. }
+                if module_id == ":" && *classes_dir == root.output_dirs.main
+        )),
+        "test classpath must include own main output: {test_classpath:?}"
+    );
+    assert!(
+        test_classpath.iter().any(|entry| matches!(
+            entry,
+            SearchPathEntry::ModuleOutput { module_id, classes_dir, .. }
+                if module_id == ":lib" && *classes_dir == lib.output_dirs.main
+        )),
+        "test classpath must include lib output: {test_classpath:?}"
+    );
+    assert!(
+        !test_classpath.iter().any(|entry| match entry {
+            SearchPathEntry::ModuleOutput { classes_dir, .. } => {
+                *classes_dir == root.output_dirs.test
+            }
+            SearchPathEntry::ExternalJar { jar, .. } => *jar == root.output_dirs.test,
+            _ => false,
+        }),
+        "own test output must be filtered: {test_classpath:?}"
+    );
+    let test_generated = test
+        .generated_roots
+        .iter()
+        .map(|root| {
+            jux_project::workspace_layout::normalize_path(root).expect("normalize test root")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        test_generated
+            .iter()
+            .any(|root| root.ends_with("build/generated/sources/annotationProcessor/java/test")),
+        "test generated roots: {test_generated:?}"
+    );
+    for generated in &test_generated {
+        assert!(
+            root.source_roots.iter().any(|source| {
+                source.kind == jux_project::model::SourceRootKind::Generated
+                    && jux_project::workspace_layout::normalize_path(&source.path)
+                        .is_ok_and(|path| path == *generated)
+            }),
+            "generated test root {generated:?} missing from source_roots"
+        );
+    }
+    assert!(
+        root.source_roots.iter().any(|source| {
+            source.kind == jux_project::model::SourceRootKind::Generated
+                && source
+                    .path
+                    .ends_with("build/generated/sources/annotationProcessor/java/main")
+        }),
+        "main generated root missing: {:?}",
+        root.source_roots
+    );
+}

@@ -96,6 +96,7 @@ pub fn decode_class<'a>(
     bytes: &'a [u8],
     channel: &SpecChannel,
 ) -> Result<BytecodeClassDef<'a>, ClassfileError> {
+    let _span = jux_base::trace::span("classfile_index", "decode_class");
     let mut r = Reader::new(bytes);
     if r.u32()? != 0xcafe_babe {
         return Err(ClassfileError::Malformed("invalid magic"));

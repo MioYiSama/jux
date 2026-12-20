@@ -1,5 +1,5 @@
 {
-  "name": "jux", "displayName": "jux Java", "description": "Java language support powered by jux", "version": "0.1.0", "publisher": "jux", "engines": { "vscode": "^1.85.0" },
+  "name": "jux", "displayName": "jux Java", "description": "Java language support powered by jux", "version": "1.0.0", "publisher": "jux", "engines": { "vscode": "^1.85.0" },
   "categories": ["Programming Languages"], "main": "./out/extension.js",
   "capabilities": { "untrustedWorkspaces": { "supported": false, "description": "Starting a workspace language server requires a trusted workspace." } },
   "activationEvents": ["onLanguage:java", "workspaceContains:jux.toml", "workspaceContains:jux-project.json", "workspaceContains:pom.xml", "workspaceContains:build.gradle", "workspaceContains:build.gradle.kts"],

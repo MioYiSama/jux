@@ -9,33 +9,37 @@ gradle.projectsEvaluated {
     def root = gradle.rootProject
     root.tasks.register('juxExportProjectModel') {
         doLast {
-            def result = []
-            root.allprojects.each { p ->
-                def java = p.extensions.findByType(JavaPluginExtension)
-                if (java == null) return
-                def compile = p.tasks.findByName('compileJava')
-                if (!(compile instanceof JavaCompile)) return
-                def sourceSet = java.sourceSets.findByName('main')
-                def errors = []
-                def owners = [:]
-                def config = p.configurations.findByName(sourceSet.compileClasspathConfigurationName)
+            def allProjects = root.allprojects
+            def globalOwners = [:]
+            allProjects.each { sibling ->
+                def ext = sibling.extensions.findByType(JavaPluginExtension)
+                if (ext == null) return
+                def main = ext.sourceSets.findByName('main')
+                if (main != null) main.output.classesDirs.files.each { globalOwners[it.absolutePath] = sibling.path }
+                def test = ext.sourceSets.findByName('test')
+                if (test != null) test.output.classesDirs.files.each { globalOwners[it.absolutePath] = sibling.path }
+            }
+
+            def collectCompile = { p, compile, sourceSet, errors, extraSrcDirs ->
+                def owners = new HashMap(globalOwners)
                 def artifacts = null
-                if (config != null) {
-                    artifacts = config.incoming.artifactView { lenient(true) }.artifacts
-                    artifacts.failures.each { errors << it.toString() }
-                    artifacts.artifacts.each { artifact ->
-                        def id = artifact.id.componentIdentifier
-                        if (id instanceof ProjectComponentIdentifier) owners[artifact.file.absolutePath] = id.projectPath
+                if (sourceSet != null) {
+                    def config = p.configurations.findByName(sourceSet.compileClasspathConfigurationName)
+                    if (config != null) {
+                        artifacts = config.incoming.artifactView { lenient(true) }.artifacts
+                        artifacts.failures.each { errors << it.toString() }
+                        artifacts.artifacts.each { artifact ->
+                            def id = artifact.id.componentIdentifier
+                            if (id instanceof ProjectComponentIdentifier) owners[artifact.file.absolutePath] = id.projectPath
+                        }
                     }
                 }
-                root.allprojects.each { sibling ->
-                    def ext = sibling.extensions.findByType(JavaPluginExtension)
-                    def main = ext?.sourceSets?.findByName('main')
-                    if (main != null) main.output.classesDirs.files.each { owners[it.absolutePath] = sibling.path }
-                }
                 def entries = []
-                def modular = sourceSet.allJava.srcDirs.any { new File(it, 'module-info.java').isFile() }
-                def infer = compile.modularity.inferModulePath.getOrElse(false)
+                def srcDirs = (sourceSet?.allJava?.srcDirs ?: []) + (extraSrcDirs ?: [])
+                def modular = srcDirs.any { new File(it, 'module-info.java').isFile() }
+                def infer = false
+                try { infer = compile.modularity.inferModulePath.getOrElse(false) }
+                catch (Exception ex) { errors << "inferModulePath: ${ex}" }
                 try {
                     compile.classpath.files.each { f ->
                         def module = false
@@ -63,22 +67,68 @@ gradle.projectsEvaluated {
                     compile.options.annotationProcessorPath?.files?.each { f -> processors << [path: f.absolutePath, project: owners[f.absolutePath]] }
                 } catch (Exception ex) { errors << "annotation processor path: ${ex}" }
                 def args = []
-                args.addAll(compile.options.compilerArgs)
-                try { compile.options.compilerArgumentProviders.each { args.addAll(it.asArguments()) } }
-                catch (Exception ex) { errors << "compiler argument provider: ${ex}" }
+                try {
+                    args.addAll(compile.options.compilerArgs)
+                    compile.options.compilerArgumentProviders.each { args.addAll(it.asArguments()) }
+                } catch (Exception ex) { errors << "compiler argument provider: ${ex}" }
+                def release = null
+                try { release = compile.options.release.present ? compile.options.release.get().toString() : null }
+                catch (Exception ex) { errors << "release: ${ex}" }
+                def generated = null
+                try { generated = compile.options.generatedSourceOutputDirectory.getOrNull()?.asFile?.absolutePath }
+                catch (Exception ex) { errors << "generated source output directory: ${ex}" }
+                def resourcesDir = null
+                try { resourcesDir = sourceSet?.output?.resourcesDir?.absolutePath }
+                catch (Exception ex) { errors << "resources directory: ${ex}" }
+                def sourceCompat = null
+                try { sourceCompat = compile.sourceCompatibility?.toString() }
+                catch (Exception ex) { errors << "source compatibility: ${ex}" }
+                def targetCompat = null
+                try { targetCompat = compile.targetCompatibility?.toString() }
+                catch (Exception ex) { errors << "target compatibility: ${ex}" }
+                return [entries: entries, processors: processors, args: args, release: release,
+                    generated: generated, resourcesDir: resourcesDir,
+                    source: sourceCompat, target: targetCompat,
+                    modular: modular, inferModulePath: infer]
+            }
+
+            def result = []
+            allProjects.each { p ->
+                def java = p.extensions.findByType(JavaPluginExtension)
+                if (java == null) return
+                def compile = p.tasks.findByName('compileJava')
+                if (!(compile instanceof JavaCompile)) return
+                def mainSourceSet = java.sourceSets.findByName('main')
+                def testSourceSet = java.sourceSets.findByName('test')
+                def testCompile = p.tasks.findByName('compileTestJava')
+                if (!(testCompile instanceof JavaCompile)) testCompile = null
+                def errors = []
+                def mainData = collectCompile(p, compile, mainSourceSet, errors, [])
+                def testErrors = []
+                def testData = null
+                if (testCompile != null) {
+                    // Test modularity also considers main module descriptors.
+                    testData = collectCompile(p, testCompile, testSourceSet, testErrors, mainSourceSet?.allJava?.srcDirs ?: [])
+                }
                 def jdkHome = null
                 try { jdkHome = compile.javaCompiler.get().metadata.installationPath.asFile.absolutePath }
                 catch (Exception ex) { errors << "JavaCompile toolchain: ${ex}" }
                 result << [id: p.path, name: p.name, root: p.projectDir.absolutePath, jdkHome: jdkHome,
-                    sources: sourceSet.allJava.srcDirs.collect { it.absolutePath },
-                    testSources: java.sourceSets.findByName('test')?.allJava?.srcDirs?.collect { it.absolutePath } ?: [],
-                    output: sourceSet.output.classesDirs.files.collect { it.absolutePath },
-                    testOutput: java.sourceSets.findByName('test')?.output?.classesDirs?.files?.collect { it.absolutePath } ?: [],
-                    release: compile.options.release.present ? compile.options.release.get().toString() : null,
-                    source: compile.sourceCompatibility, target: compile.targetCompatibility,
-                    classpath: entries, processor: processors, args: args, errors: errors,
-                    modular: sourceSet.allJava.srcDirs.any { new File(it, 'module-info.java').isFile() },
-                    inferModulePath: compile.modularity.inferModulePath.getOrElse(false)]
+                    sources: mainSourceSet?.allJava?.srcDirs?.collect { it.absolutePath } ?: [],
+                    testSources: testSourceSet?.allJava?.srcDirs?.collect { it.absolutePath } ?: [],
+                    output: mainSourceSet?.output?.classesDirs?.files?.collect { it.absolutePath } ?: [],
+                    testOutput: testSourceSet?.output?.classesDirs?.files?.collect { it.absolutePath } ?: [],
+                    release: mainData.release, source: mainData.source, target: mainData.target,
+                    classpath: mainData.entries, processor: mainData.processors, args: mainData.args,
+                    errors: errors, modular: mainData.modular, inferModulePath: mainData.inferModulePath,
+                    generated: mainData.generated, resourcesDir: mainData.resourcesDir,
+                    testClasspath: testData?.entries ?: [], testProcessor: testData?.processors ?: [],
+                    testArgs: testData?.args ?: [], testRelease: testData?.release,
+                    testSource: testData?.source, testTarget: testData?.target,
+                    testGenerated: testData?.generated, testResourcesDir: testData?.resourcesDir,
+                    testModular: testData?.modular ?: false,
+                    testInferModulePath: testData?.inferModulePath ?: false,
+                    testErrors: testErrors]
             }
             new File(root.property('juxExportOut').toString()).text = JsonOutput.toJson(result)
         }

@@ -410,6 +410,7 @@ const WORKSPACE_KEYS: &[&str] = &[
     "toolchain",
     "dependencies",
     "boms",
+    "lint",
 ];
 const DEPENDENCY_KEYS: &[&str] = &[
     "version",
@@ -471,6 +472,15 @@ fn validate_document(document: &toml::Value, path: &Path) -> Result<(), Manifest
     }
     validate_table_keys(path, "workspace", root.get("workspace"), WORKSPACE_KEYS)?;
     if let Some(workspace) = root.get("workspace").and_then(toml::Value::as_table) {
+        if let Some(value) = workspace.get("lint").filter(|value| !value.is_table()) {
+            return Err(ManifestError::new(
+                path,
+                format!(
+                    "workspace.lint: must be a table, found {}",
+                    value.type_str()
+                ),
+            ));
+        }
         validate_table_keys(
             path,
             "workspace.toolchain",
@@ -559,7 +569,7 @@ struct Version {
     patch: u64,
 }
 
-const JUX_VERSION_SYNTAX: &str = "expected a version like `0.9` or comma-separated constraints like `>=0.9, <1.0`, `^0.9`, `~0.9.0`, or `=0.9.0`";
+const JUX_VERSION_SYNTAX: &str = "expected a version like `1.0` or comma-separated constraints like `>=1.0, <2.0`, `^1.0`, `~1.0.0`, or `=1.0.0`";
 
 fn check_jux_version_req(req: &str, current: &str) -> Result<(), String> {
     let (current_version, _) = parse_version(current)

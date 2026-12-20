@@ -24,3 +24,10 @@ similar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 unicode-ident.workspace = true
+
+[dev-dependencies]
+divan.workspace = true
+
+[[bench]]
+name = "ide_bench"
+harness = false

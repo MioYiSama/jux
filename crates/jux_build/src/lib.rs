@@ -287,6 +287,7 @@ fn fingerprint(
     next: &mut BTreeMap<PathBuf, Fingerprint>,
     stats: &mut BuildWorkloadStats,
 ) -> io::Result<String> {
+    let _span = jux_base::trace::span("build", "scan_inputs");
     stats.files_stat_checked += 1;
     let metadata = fs::metadata(path)?;
     let time = metadata
@@ -796,9 +797,12 @@ fn finish_state(
     state.outputs.sort();
     state.output_metadata = tree_metadata(output, workload)?;
     state.generated_metadata = tree_metadata(generated, workload)?;
-    state.abi = jux_classfile::abi::compute_dir_public_abi(output, channel)
-        .map_err(|e| invalid(e.to_string()))?
-        .to_string();
+    state.abi = {
+        let _span = jux_base::trace::span("build", "abi_fingerprint");
+        jux_classfile::abi::compute_dir_public_abi(output, channel)
+            .map_err(|e| invalid(e.to_string()))?
+            .to_string()
+    };
     if let Some(parent) = state_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -876,6 +880,8 @@ fn build_module(
     dirs: &JuxDirs,
     dependencies: &BuildResult,
 ) -> Result<BuildResult, BuildError> {
+    let _span =
+        jux_base::trace::span_with_arg("build", "build_module", || format!("module={}", module.id));
     let mut result = BuildResult::default();
     if module.cache_policy == CachePolicy::CacheablePure && !module.processor_path.is_empty() {
         return Err(invalid("pure compilation cannot have a processor path"));

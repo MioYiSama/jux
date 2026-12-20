@@ -1,0 +1,279 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+# Required to create the GitHub release and upload assets.
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep Cargo's default panic=unwind: Salsa cooperative cancellation relies on unwinding.
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=""
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            version="$(awk '
+              /^\[workspace\.package\]/ { in_package = 1; next }
+              /^\[/ { in_package = 0 }
+              in_package && /^version[[:space:]]*=/ {
+                line = $0
+                sub(/^version[[:space:]]*=[[:space:]]*"/, "", line)
+                sub(/".*$/, "", line)
+                print line
+                exit
+              }
+            ' Cargo.toml)"
+          else
+            tag="${GITHUB_REF_NAME}"
+            case "$tag" in
+              v*) version="${tag#v}" ;;
+              *)
+                echo "Release tag must start with 'v': $tag" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          case "$version" in
+            ""|*[!0-9A-Za-z._+-]*)
+              echo "Unable to determine a valid release version from tag/Cargo.toml" >&2
+              exit 1
+              ;;
+          esac
+          if [ -z "$tag" ]; then
+            tag="v${version}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Releasing jux ${version} (tag ${tag})"
+
+  build:
+    needs: prepare
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build jux distribution binary
+        run: cargo build --locked --profile dist -p jux_cli --bin jux --target ${{ matrix.target }}
+      - name: Smoke verify binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/dist/jux"
+          if [[ "${{ matrix.target }}" == *-windows-* ]]; then
+            binary="${binary}.exe"
+          fi
+          "$binary" --version
+          "$binary" fmt --help > /dev/null
+          "$binary" metadata --help > /dev/null
+      - name: Package archive and checksum
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-assets
+          if [[ "$TARGET" == *-windows-* ]]; then
+            archive="jux-${VERSION}-${TARGET}.zip"
+          else
+            archive="jux-${VERSION}-${TARGET}.tar.gz"
+          fi
+          stage="$(mktemp -d dist-assets/.stage.XXXXXX)"
+          trap 'rm -rf "$stage"' 0
+          if [[ "$TARGET" == *-windows-* ]]; then
+            cp "target/${TARGET}/dist/jux.exe" "$stage/jux.exe"
+            files=(jux.exe README.md)
+          else
+            cp "target/${TARGET}/dist/jux" "$stage/jux"
+            chmod 755 "$stage/jux"
+            files=(jux README.md)
+          fi
+          cp README.md "$stage/README.md"
+          chmod 644 "$stage/README.md"
+          for license in LICENSE-APACHE LICENSE-MIT; do
+            if [[ -f "$license" ]]; then
+              cp "$license" "$stage/$license"
+              chmod 644 "$stage/$license"
+              files+=("$license")
+            fi
+          done
+
+          # Reproducible archives: fixed mtimes, ownership, modes, and file order.
+          create_python_archive() {
+            py=python3
+            if ! command -v "$py" >/dev/null 2>&1; then
+              py=python
+            fi
+            "$py" - "$stage" "$output" "${files[@]}" <<'PY'
+          import gzip
+          import os
+          import sys
+          import tarfile
+          import zipfile
+
+          stage, output, *names = sys.argv[1:]
+          if output.endswith(".zip"):
+              with zipfile.ZipFile(
+                  output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+              ) as archive:
+                  for name in names:
+                      path = os.path.join(stage, name)
+                      info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                      info.create_system = 3
+                      executable = name == "jux.exe"
+                      info.external_attr = ((0o755 if executable else 0o644) & 0xFFFF) << 16
+                      with open(path, "rb") as source, archive.open(info, "w") as target:
+                          while chunk := source.read(1 << 20):
+                              target.write(chunk)
+          else:
+              with open(output, "wb") as raw:
+                  with gzip.GzipFile(
+                      filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9
+                  ) as compressed:
+                      with tarfile.open(
+                          fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
+                      ) as archive:
+                          for name in names:
+                              path = os.path.join(stage, name)
+                              info = tarfile.TarInfo(name)
+                              info.size = os.path.getsize(path)
+                              info.mode = 0o755 if name == "jux" else 0o644
+                              info.uid = 0
+                              info.gid = 0
+                              info.uname = ""
+                              info.gname = ""
+                              info.mtime = 0
+                              with open(path, "rb") as source:
+                                  archive.addfile(info, source)
+          PY
+          }
+
+          output="dist-assets/$archive"
+          if [[ "$archive" == *.zip ]]; then
+            create_python_archive
+          elif tar --version 2>/dev/null | grep '(GNU tar)' > /dev/null; then
+            (cd "$stage" && tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime='UTC 1970-01-01' -cf - "${files[@]}") | gzip -n > "$output"
+          else
+            create_python_archive
+          fi
+
+          sha256_file() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" | awk '{print $1}'
+            elif command -v shasum >/dev/null 2>&1; then
+              shasum -a 256 "$1" | awk '{print $1}'
+            else
+              py=python3
+              command -v "$py" >/dev/null 2>&1 || py=python
+              "$py" - "$1" <<'PY'
+          import hashlib
+          import sys
+
+          digest = hashlib.sha256()
+          with open(sys.argv[1], "rb") as handle:
+              for chunk in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(chunk)
+          print(digest.hexdigest())
+          PY
+            fi
+          }
+
+          digest="$(sha256_file "$output")"
+          printf '%s  %s\n' "$digest" "$archive" > "dist-assets/${archive}.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jux-${{ matrix.target }}
+          path: dist-assets/*
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Verify archives and build SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          : > SHA256SUMS.txt
+          for checksum in *.sha256; do
+            cat "$checksum" >> SHA256SUMS.txt
+          done
+          LC_ALL=C sort -k 2 SHA256SUMS.txt -o SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Render package manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/render_pkg_manifests.py \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --sums release-assets/SHA256SUMS.txt \
+            --output release-assets
+          cp scripts/install.sh scripts/install.ps1 release-assets/
+          chmod +x release-assets/install.sh
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/jux-*.tar.gz
+            release-assets/jux-*.tar.gz.sha256
+            release-assets/jux-*.zip
+            release-assets/jux-*.zip.sha256
+            release-assets/SHA256SUMS.txt
+            release-assets/install.sh
+            release-assets/install.ps1
+            release-assets/jux.rb
+            release-assets/jux.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -114,6 +114,7 @@ struct Checker<'db> {
 /// Infers a single body, memoized independently from other bodies in the file.
 #[salsa::tracked(returns(ref))]
 pub fn infer_body(db: &dyn SourceDatabase, body: BodyId) -> BodyInferenceResult {
+    let _span = jux_base::trace::span("salsa_query", "infer_body");
     db.record_query_event(QueryEventKind::InferBody);
     db.record_inference(body.file(db).file_id(db));
     let hir = jux_hir::lower_body_hir(db, body);

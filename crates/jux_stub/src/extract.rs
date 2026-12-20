@@ -331,6 +331,8 @@ impl Extraction {
 ///
 /// Body nodes and anchors have identical ordering and start at the full node range.
 pub fn extract(root: &SyntaxNode, source: &str) -> (FileDeclShape, DeclSourceMap, Vec<GreenNode>) {
+    let _span =
+        jux_base::trace::span_with_arg("stub", "extract", || format!("bytes={}", source.len()));
     let mut e = Extraction {
         shape: FileDeclShape::default(),
         map: DeclSourceMap {

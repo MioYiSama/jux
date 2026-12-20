@@ -8,6 +8,7 @@ use std::sync::Arc;
 /// Parses the header without tokenizing statements a second time for declarations.
 #[salsa::tracked]
 pub fn parse_skeleton(db: &dyn SourceDatabase, file: SourceFile) -> Parse {
+    let _span = jux_base::trace::span("salsa_query", "parse_skeleton");
     db.record_query_event(QueryEventKind::ParseSkeleton);
     jux_syntax::parse(file.text(db), ParseMode::Chameleon)
 }
@@ -32,6 +33,7 @@ fn extract(db: &dyn SourceDatabase, file: SourceFile) -> Projections {
 /// The dependency firewall for cross-file semantic queries. No coordinates.
 #[salsa::tracked(returns(deref))]
 pub fn file_decl_shape(db: &dyn SourceDatabase, file: SourceFile) -> Arc<FileDeclShape> {
+    let _span = jux_base::trace::span("salsa_query", "file_decl_shape");
     db.record_query_event(QueryEventKind::DeclShape);
     let Some(store) = db.stub_store() else {
         return Arc::clone(&extract(db, file).shape);

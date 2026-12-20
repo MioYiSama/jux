@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [fuzz_lexer, fuzz_parser, fuzz_classfile, fuzz_manifest, fuzz_maven, fuzz_stub, fuzz_fmt]
+        target: [fuzz_lexer, fuzz_parser, fuzz_classfile, fuzz_manifest, fuzz_maven, fuzz_stub, fuzz_fmt, fuzz_project]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -86,3 +86,39 @@ jobs:
           name: fuzz-${{ matrix.target }}
           path: tests/fuzz/artifacts/${{ matrix.target }}/
           if-no-files-found: ignore
+
+  soak-stability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      JUX_SOAK_SECONDS: '300'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Long-running language server soak
+        run: >-
+          cargo test --locked --release -p jux_lsp --test m4_soak_and_leak_gate
+          lsp_extended_soak_stress -- --ignored --nocapture --test-threads=1
+
+  miri-unsafe-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - name: Audit pure-memory safety invariants with Miri
+        run: |
+          cargo +nightly miri test --locked -p jux_base --test contracts
+          cargo +nightly miri test --locked -p jux_syntax --lib
+          cargo +nightly miri test --locked -p jux_syntax --test typed_nodes
+          cargo +nightly miri test --locked -p jux_classfile --test class_decoder -- --skip compiled_body --skip container_abi --skip string_constants

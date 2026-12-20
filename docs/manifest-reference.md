@@ -1,6 +1,6 @@
-# `jux.toml` 配置参考（v0.9 当前实现）
+# `jux.toml` v1 配置参考（jux 1.0 冻结）
 
-> 本文档记录当前 `jux` v0.9 实际解析并生效的 `jux.toml` 字段、默认值、校验规则，以及 `/// jux` 单文件脚本头格式。
+> 本文档记录 `jux` 1.0 / v1 协议中实际解析并生效的 `jux.toml` 字段、默认值、校验规则，以及 `/// jux` 单文件脚本头格式。`jux.toml` v1 已随 jux 1.0 冻结。
 > 长期目标态架构蓝图见 [01-cli-and-manifest.md](architecture/01-cli-and-manifest.md)；该蓝图包含尚未实现的配置，实际可用字段以本文档为准。
 > 事实来源：`crates/jux_manifest/src/manifest.rs`、`crates/jux_manifest/src/script.rs`、`crates/jux_fmt/src/options.rs`、`crates/jux_lint/src/config.rs`、`crates/jux_cli/src/lint_cmd.rs`。
 
@@ -9,7 +9,7 @@
 ## 1. 解析与严格校验规则
 
 - `jux.toml` 是纯声明式 TOML；`Manifest::from_toml` / `Manifest::load` 先执行**严格键白名单校验**，再反序列化并校验 `toolchain.jux` / `workspace.toolchain.jux` 版本约束。
-- 除 `[fmt]` 与 `[lint]` 的表内容外，各结构表出现未知键都会报错，例如 `compile.relase: unknown manifest key`、`dependencies["a:b"].exlusions: unknown manifest key`。`fmt` 与 `lint` 必须在顶层为表；其内容分别由格式化器与 Lint 解析器处理（`[lint]` 也会拒绝未知键，`[fmt]` 当前忽略未识别的键）。
+- 除 `[fmt]` 与 `[lint]`（以及 `[workspace.lint]`）的表内容外，各结构表出现未知键都会报错，例如 `compile.relase: unknown manifest key`、`dependencies["a:b"].exlusions: unknown manifest key`。`fmt` 与 `lint` 必须在顶层为表，`[workspace.lint]` 在 Workspace 根清单中必须是表；其内容分别由格式化器与 Lint 解析器处理（`[lint]` / `[workspace.lint]` 也会拒绝未知键，`[fmt]` 当前忽略未识别的键）。
 - 顶层允许的键仅限：`package`、`workspace`、`toolchain`、`compile`、`sources`、`dependencies`、`provided-dependencies`、`runtime-dependencies`、`test-dependencies`、`boms`、`annotation-processors`、`test`、`tasks`、`repositories`、`fmt`、`lint`。
 - 清单被识别为原生项目/Workspace 的条件：存在 `[package]` 表，或存在包含 `members` 键的 `[workspace]` 表。Workspace 根清单可以同时声明 `[package]`，此时根目录本身也是一个模块。
 - 除特别说明外，路径字段均相对于声明它的模块根目录；列表字段一旦显式给出，会整体替换默认列表（不会与默认值追加合并）。
@@ -47,21 +47,21 @@ Workspace 中所有模块 ID（`group:name` 或 `name`）必须唯一，否则�
 ### 3.1 `toolchain.jux` 版本约束语法
 
 - 可包含逗号分隔的多个子句，全部满足才算通过；每个子句前可带 `>=`、`<=`、`>`、`<`、`=`、`^`、`~`，或省略操作符。
-- 版本号只接受 1–3 段十进制数字（如 `0.9`、`0.9.0`），不接受 `x`、预发布后缀或第四段。
-- 省略操作符与 `^` 采用 caret 语义：`0.9` 等价于 `>=0.9.0, <0.10.0`；`0.0.3` 等价于 `>=0.0.3, <0.0.4`；`1.2` 等价于 `>=1.2.0, <2.0.0`。
-- `~`：指定 1 段时允许到下一个 major（`~1` 为 `>=1.0.0, <2.0.0`），否则允许到下一个 minor（`~0.9.0` 为 `>=0.9.0, <0.10.0`）。
-- `=`：3 段精确匹配；2 段匹配同一 major.minor（`=0.9` 匹配 `0.9.x`）；1 段匹配同一 major。
-- 当前 `jux` 版本为 `0.9.0`；约束不满足或语法非法时返回 `toolchain.jux` / `workspace.toolchain.jux` 诊断。
+- 版本号只接受 1–3 段十进制数字（如 `1.0`、`1.0.0`），不接受 `x`、预发布后缀或第四段。
+- 省略操作符与 `^` 采用 caret 语义：`1.0` 等价于 `>=1.0.0, <2.0.0`；`0.0.3` 等价于 `>=0.0.3, <0.0.4`；`1.2` 等价于 `>=1.2.0, <2.0.0`。
+- `~`：指定 1 段时允许到下一个 major（`~1` 为 `>=1.0.0, <2.0.0`），否则允许到下一个 minor（`~1.0.0` 为 `>=1.0.0, <1.1.0`）。
+- `=`：3 段精确匹配；2 段匹配同一 major.minor（`=1.0` 匹配 `1.0.x`）；1 段匹配同一 major。
+- 当前 `jux` 版本为 `1.0.0`；v1 将 `toolchain.jux` 冻结为**清单解析期版本门禁**：约束不满足或语法非法时返回 `toolchain.jux` / `workspace.toolchain.jux` 诊断；透明代理或自动下载匹配版本的二进制属于 post-1.0 功能。
 
 ```toml
 [toolchain]
 java = "21"
 vendor = "temurin"
 preview = false
-jux = ">=0.9, <1.0"
+jux = ">=1.0, <2.0"
 
 [workspace.toolchain]
-jux = "^0.9"
+jux = "^1.0"
 java = "21"
 ```
 
@@ -204,11 +204,12 @@ snapshots = false
 | `toolchain` | 字符串或表 | 无 | 共享工具链；表形式即 `[workspace.toolchain]`，字段同 `[toolchain]`。 |
 | `dependencies` | 依赖表 | `{}` | 共享依赖；表形式即 `[workspace.dependencies]`。 |
 | `boms` | 依赖表 | `{}` | 共享 BOM；表形式即 `[workspace.boms]`。 |
+| `lint` | 表 | 无 | Workspace 共享 Lint 配置；表形式即 `[workspace.lint]`，结构同顶层 `[lint]`（v1 支持，必须为表）。 |
 
 - 每个成员目录需有 `jux.toml` 且声明带非空 `name` 的 `[package]`。
 - 成员可通过 `[toolchain] workspace = true`、`[dependencies]` 等表中的 `{ workspace = true }` 继承根声明。
 - 依赖图中的 `path` 模块依赖必须指向 Workspace 成员；循环依赖在加载时以 `dependency cycle: a -> b -> a` 形式报错。
-- 根清单的 `[workspace]` 仅接受上表键；`[workspace]` 下的其它键（包括 `[workspace.lint]`）会被清单严格校验拒绝，见第 12 节关于 lint 配置位置的说明。
+- 根清单的 `[workspace]` 仅接受上表键（含 v1 新增的 `lint`）；`[workspace]` 下的其它未知键仍会被清单严格校验拒绝，见第 12 节关于 Lint 配置查找与优先级的说明。
 
 `jux.toml`（根清单）：
 
@@ -221,7 +222,7 @@ resolver = "maven-compat"
 [workspace.toolchain]
 java = "21"
 vendor = "temurin"
-jux = ">=0.9, <1.0"
+jux = ">=1.0, <2.0"
 
 [workspace.dependencies]
 "org.slf4j:slf4j-api" = "2.0.16"
@@ -229,6 +230,9 @@ jux = ">=0.9, <1.0"
 
 [workspace.boms]
 "org.junit:junit-bom" = "5.11.3"
+
+[workspace.lint]
+preset = "strict"
 ```
 
 `modules/app/jux.toml`（成员清单）：
@@ -244,6 +248,18 @@ workspace = true
 [dependencies]
 "org.slf4j:slf4j-api" = { workspace = true }
 "com.example:common" = { workspace = true }
+
+[provided-dependencies]
+"jakarta.annotation:jakarta.annotation-api" = { workspace = true }
+
+[runtime-dependencies]
+"org.slf4j:slf4j-simple" = { workspace = true }
+
+[test-dependencies]
+"org.junit.jupiter:junit-jupiter" = { workspace = true }
+
+[annotation-processors]
+"org.projectlombok:lombok" = { workspace = true }
 
 [boms]
 "org.junit:junit-bom" = { workspace = true }
@@ -353,7 +369,7 @@ import-order = ["static", "*", "module"]
 - `max` 当前由复杂度规则消费，默认阈值为：`complexity/cyclomatic-complexity` 15、`complexity/too-many-parameters` 7、`complexity/deep-nesting` 4、`complexity/method-too-long` 100（行）。
 - 预设按 `minimal < recommended < strict` 累积：`minimal` 启用最低预设为 `minimal` 的规则；`recommended`（默认）在其上增加最低预设为 `recommended` 的规则；`strict` 再增加最低预设为 `strict` 的规则。两条 `restriction/*` 规则不随任何预设启用，需用 `select` 或 `rules` 显式开启。
 
-> **配置位置说明**：`LintConfig::from_toml` 与 lint 命令的祖先配置加载器也会读取 `[workspace.lint]`；但 `Manifest` 的严格键校验只允许顶层 `[lint]`（`[workspace.lint]` 会被判为未知清单键）。在声明了 `[package]` 或 `[workspace]` 的项目中请统一使用顶层 `[lint]`。
+> **配置位置说明（v1）**：顶层 `[lint]` 与 Workspace 根的 `[workspace.lint]` 均为合法且已冻结的配置入口，结构相同；`Manifest` 的严格键校验要求 `[workspace.lint]` 必须是表。`LintConfig::from_toml` 可读取两种写法，同一清单中顶层 `[lint]` 优先于 `[workspace.lint]`。`jux lint` / `jux check` 从被检查文件所在目录向上查找最近的、包含 `[lint]` 或 `[workspace.lint]` 的 `jux.toml`（不含 Lint 表的清单会被跳过）；因此成员清单自己的 `[lint]` 会覆盖祖先根清单的 `[workspace.lint]`。迁移工具复用已有的 `[workspace.lint]`。
 
 ```toml
 [lint]
@@ -502,7 +518,7 @@ main = "com.example.App"
 java = "21"
 vendor = "temurin"
 preview = false
-jux = ">=0.9, <1.0"
+jux = ">=1.0, <2.0"
 
 [compile]
 release = "21"

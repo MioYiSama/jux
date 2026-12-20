@@ -12,7 +12,7 @@ use quick_xml::events::Event;
 use crate::completeness::audit_static_gaps;
 use crate::model::{
     BuildSystemKind, JdkDescriptor, LanguageLevel, ModelCompleteness, ModelGap, ModelGapKind,
-    ModuleModel, ModuleOutputs, ProjectError, ProjectModel, SCHEMA_VERSION_V0, SourceRoot,
+    ModuleModel, ModuleOutputs, ProjectError, ProjectModel, SCHEMA_VERSION_V1, SourceRoot,
     SourceRootKind,
 };
 
@@ -141,9 +141,11 @@ pub(crate) fn base_model(
     }
     let mut jdks = IndexMap::new();
     jdks.insert("default".into(), descriptor);
+    let workspace_root =
+        crate::workspace_layout::normalize_path(root).unwrap_or_else(|_| root.to_path_buf());
     Ok(ProjectModel {
-        schema_version: SCHEMA_VERSION_V0,
-        workspace_root: root.to_path_buf(),
+        schema_version: SCHEMA_VERSION_V1,
+        workspace_root,
         build_system,
         completeness,
         jdks,
@@ -222,30 +224,35 @@ pub fn resolve_jdk(root: &Path, explicit: Option<&str>) -> Result<JdkDescriptor,
 }
 
 fn module(root: &Path, id: String, kind: BuildSystemKind) -> ModuleModel {
+    let root = crate::workspace_layout::normalize_path(root).unwrap_or_else(|_| root.to_path_buf());
     let (main, test) = if kind == BuildSystemKind::Gradle {
         ("build/classes/java/main", "build/classes/java/test")
     } else {
         ("target/classes", "target/test-classes")
     };
+    let path = |relative: &str| {
+        crate::workspace_layout::normalize_path(&root.join(relative))
+            .unwrap_or_else(|_| root.join(relative))
+    };
     ModuleModel {
         name: id.clone(),
         id,
-        root: root.to_path_buf(),
+        root: root.clone(),
         jdk: "default".into(),
         language_level: LanguageLevel::default(),
         source_roots: vec![
             SourceRoot {
-                path: root.join("src/main/java"),
+                path: path("src/main/java"),
                 kind: SourceRootKind::Main,
             },
             SourceRoot {
-                path: root.join("src/test/java"),
+                path: path("src/test/java"),
                 kind: SourceRootKind::Test,
             },
         ],
         output_dirs: ModuleOutputs {
-            main: root.join(main),
-            test: root.join(test),
+            main: path(main),
+            test: path(test),
         },
         ..ModuleModel::default()
     }

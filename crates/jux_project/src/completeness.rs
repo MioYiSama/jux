@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 use crate::{
     discover::{XmlNode, parse_xml},
-    model::{BuildSystemKind, ModelGap, ModelGapKind, ModuleModel, ProjectError, ProjectModel},
+    model::{BuildSystemKind, ModelGap, ModelGapKind, ProjectError, ProjectModel},
 };
 
 /// Adds gaps for dynamic source configuration that cannot be reliably inferred.
@@ -51,12 +51,6 @@ pub fn audit_static_gaps(model: &mut ProjectModel) -> Result<(), ProjectError> {
                     detail,
                 });
             }
-            audit_generated_dirs(
-                model.workspace_root.as_path(),
-                module,
-                &path,
-                &mut model.completeness,
-            );
         }
     }
     Ok(())
@@ -65,32 +59,6 @@ pub fn audit_static_gaps(model: &mut ProjectModel) -> Result<(), ProjectError> {
 fn same_directory(a: &Path, b: &Path) -> bool {
     a.canonicalize()
         .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
-}
-
-fn audit_generated_dirs(
-    workspace: &Path,
-    module: &ModuleModel,
-    build_file: &Path,
-    completeness: &mut crate::model::ModelCompleteness,
-) {
-    for source in &module.source_roots {
-        let path = workspace.join(&source.path);
-        let generated = path.components().any(|component| {
-            let name = component.as_os_str();
-            name == "generated" || name == "generated-sources" || name == "generated-test-sources"
-        });
-        if generated && !path.is_dir() {
-            completeness.add_gap(ModelGap {
-                kind: ModelGapKind::DynamicSources,
-                module_id: Some(module.id.clone()),
-                source: Some(build_file.to_path_buf()),
-                detail: format!(
-                    "generated source root {} does not exist yet",
-                    path.display()
-                ),
-            });
-        }
-    }
 }
 
 const MAVEN_GENERATORS: &[&str] = &[

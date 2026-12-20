@@ -68,3 +68,28 @@ fn block_inline_and_qualified_annotation_suppression_respect_boundaries() {
         .collect();
     assert_eq!(flagged, ["4l", "5l"]);
 }
+
+#[test]
+fn workspace_lint_table_is_read_and_root_lint_takes_precedence() {
+    let config = LintConfig::from_toml(
+        "[workspace.lint]\npreset = 'minimal'\n[workspace.lint.rules]\n'suspicious/lowercase-long-suffix' = 'error'\n",
+    )
+    .expect("workspace.lint configuration");
+    assert_eq!(config.preset, jux_lint::LintPreset::Minimal);
+    let diagnostics = LintEngine::new(&config).lint(
+        &mut LintSession::new(),
+        FileId::new(0),
+        "class A { long a = 1l; }",
+    );
+    assert!(diagnostics.iter().any(|diagnostic| diagnostic.code.as_ref()
+        == "suspicious/lowercase-long-suffix"
+        && diagnostic.severity == Severity::Error));
+    let precedence = LintConfig::from_toml(
+        "[lint]\npreset = 'minimal'\n[workspace.lint]\npreset = 'recommended'\n",
+    )
+    .expect("root lint takes precedence");
+    assert_eq!(precedence.preset, jux_lint::LintPreset::Minimal);
+    let error = LintConfig::from_toml("[workspace.lint]\nselect = ['not-a-rule']\n")
+        .expect_err("workspace lint selectors are validated");
+    assert!(error.to_string().contains("not-a-rule"), "{error}");
+}

@@ -401,6 +401,7 @@ impl JarArchive {
     /// # Errors
     /// Returns an error if the file, ZIP directory, or manifest cannot be read.
     pub fn open(path: &Path) -> Result<Self, ArchiveError> {
+        let _span = jux_base::trace::span("classfile_index", "jar_open");
         let backing = ImmutableMmap::open(path, ImmutableFileRole::CasJar)?;
         Self::from_backing(backing)
     }

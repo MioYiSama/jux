@@ -1,5 +1,6 @@
 //! Export the configured Gradle Java compilation model without running compile tasks.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -7,9 +8,11 @@ use jux_base::ReleaseTarget;
 use serde::Deserialize;
 
 use crate::model::{
-    JdkDescriptor, ModuleModel, ProjectModel, SearchPathEntry, SourceRoot, SourceRootKind,
+    DependencyScope, JdkDescriptor, LanguageLevel, ModuleModel, ProjectModel, SearchPathEntry,
+    SourceRoot, SourceRootKind, TestCompilation,
 };
 use crate::sync::{self, SyncError};
+use crate::workspace_layout::normalize_path;
 
 #[derive(Deserialize)]
 struct Entry {
@@ -21,22 +24,87 @@ struct Entry {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Gradle exports independent main and test modularity flags in its JSON protocol"
+)]
 struct GradleModule {
     id: String,
     name: String,
     root: PathBuf,
     jdk_home: Option<PathBuf>,
+    #[serde(default)]
     sources: Vec<PathBuf>,
+    #[serde(default)]
     test_sources: Vec<PathBuf>,
+    #[serde(default)]
     output: Vec<PathBuf>,
+    #[serde(default)]
     test_output: Vec<PathBuf>,
+    #[serde(default)]
     release: Option<String>,
+    #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
     target: Option<String>,
+    #[serde(default)]
     classpath: Vec<Entry>,
+    #[serde(default)]
     processor: Vec<Entry>,
+    #[serde(default)]
     args: Vec<String>,
+    #[serde(default)]
     errors: Vec<String>,
+    #[serde(default, rename = "modular")]
+    #[expect(
+        dead_code,
+        reason = "exported Gradle metadata retained for protocol consumers"
+    )]
+    modular: bool,
+    #[serde(default, rename = "inferModulePath")]
+    #[expect(
+        dead_code,
+        reason = "exported Gradle metadata retained for protocol consumers"
+    )]
+    infer_module_path: bool,
+    #[serde(default)]
+    generated: Option<PathBuf>,
+    #[serde(default)]
+    resources_dir: Option<PathBuf>,
+    #[serde(default)]
+    test_classpath: Vec<Entry>,
+    #[serde(default)]
+    test_processor: Vec<Entry>,
+    #[serde(default)]
+    test_args: Vec<String>,
+    #[serde(default)]
+    test_release: Option<String>,
+    #[serde(default)]
+    test_source: Option<String>,
+    #[serde(default)]
+    test_target: Option<String>,
+    #[serde(default)]
+    test_generated: Option<PathBuf>,
+    #[serde(default)]
+    test_resources_dir: Option<PathBuf>,
+    #[serde(default, rename = "testModular")]
+    #[expect(
+        dead_code,
+        reason = "exported Gradle metadata retained for protocol consumers"
+    )]
+    test_modular: bool,
+    #[serde(default, rename = "testInferModulePath")]
+    #[expect(
+        dead_code,
+        reason = "exported Gradle metadata retained for protocol consumers"
+    )]
+    test_infer_module_path: bool,
+    #[serde(default)]
+    test_errors: Vec<String>,
+}
+
+fn normalized(path: &Path) -> PathBuf {
+    normalize_path(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub(crate) fn export(model: &mut ProjectModel) -> Result<(), SyncError> {
@@ -68,6 +136,10 @@ pub(crate) fn export(model: &mut ProjectModel) -> Result<(), SyncError> {
     apply_export(model, exported)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Gradle module mapping applies main and test paths in one deterministic order"
+)]
 fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result<(), SyncError> {
     sync::clear_static_resolution_gaps(model);
     let mut modules = Vec::with_capacity(exported.len());
@@ -76,10 +148,11 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
         .first()
         .map_or_else(String::new, |m| m.jdk.clone());
     for data in &exported {
+        let root = normalized(&data.root);
         let mut module = model
             .modules
             .iter()
-            .find(|m| m.root == data.root)
+            .find(|m| normalized(&m.root) == root)
             .cloned()
             .unwrap_or_else(|| ModuleModel {
                 jdk: default_jdk.clone(),
@@ -87,7 +160,7 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
             });
         module.id.clone_from(&data.id);
         module.name.clone_from(&data.name);
-        module.root.clone_from(&data.root);
+        module.root = root;
         if let Some(home) = &data.jdk_home {
             if let Some((key, _)) = model
                 .jdks
@@ -105,14 +178,26 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
         module.language_level.release = None;
         module.language_level.source = data.source.as_deref().and_then(|v| v.parse().ok());
         module.language_level.target = data.target.as_deref().and_then(|v| v.parse().ok());
+        module.language_level.compiler_options.clear();
+        module.language_level.extra_add_modules.clear();
+        module.language_level.boot_classpath.clear();
         if let Some(path) = data.output.first() {
-            module.output_dirs.main.clone_from(path);
+            module.output_dirs.main = normalized(path);
         }
         if let Some(path) = data.test_output.first() {
-            module.output_dirs.test.clone_from(path);
+            module.output_dirs.test = normalized(path);
         }
         modules.push(module);
     }
+    let resource_dirs: HashSet<PathBuf> = exported
+        .iter()
+        .flat_map(|data| {
+            data.resources_dir
+                .iter()
+                .chain(&data.test_resources_dir)
+                .map(|path| normalized(path))
+        })
+        .collect();
     // Resolve project identities only after all modules and their output directories are known.
     let mut argument_gaps = Vec::new();
     for (module, data) in modules.iter_mut().zip(&exported) {
@@ -122,31 +207,136 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
             (&data.sources, SourceRootKind::Main),
             (&data.test_sources, SourceRootKind::Test),
         ] {
-            module
-                .source_roots
-                .extend(paths.iter().cloned().map(|path| SourceRoot { path, kind }));
+            for path in paths {
+                let path = normalized(path);
+                if !module
+                    .source_roots
+                    .iter()
+                    .any(|root| root.path == path && root.kind == kind)
+                {
+                    module.source_roots.push(SourceRoot { path, kind });
+                }
+            }
         }
-        module.ordered_classpath = data
-            .classpath
-            .iter()
-            .filter(|e| !e.module)
-            .map(|e| entry(e, &exported, &mut gaps))
-            .collect();
+        let main_generated = data.generated.as_ref().map(|path| normalized(path));
+        let test_generated = data.test_generated.as_ref().map(|path| normalized(path));
+        for generated in [main_generated.as_ref(), test_generated.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if !module
+                .source_roots
+                .iter()
+                .any(|root| root.kind == SourceRootKind::Generated && root.path == *generated)
+            {
+                module.source_roots.push(SourceRoot {
+                    path: generated.clone(),
+                    kind: SourceRootKind::Generated,
+                });
+            }
+        }
+        let mut classpath = Vec::new();
+        let mut modulepath = Vec::new();
+        for value in &data.classpath {
+            if let Some(mapped) =
+                entry(value, &exported, &data.id, false, &resource_dirs, &mut gaps)
+            {
+                if value.module {
+                    modulepath.push(mapped);
+                } else {
+                    classpath.push(mapped);
+                }
+            }
+        }
+        module.ordered_classpath = classpath;
+        module.ordered_modulepath = modulepath;
+        module.ordered_upgrade_modulepath.clear();
         module.ordered_processor_path = data
             .processor
             .iter()
-            .map(|e| entry(e, &exported, &mut gaps))
+            .filter_map(|value| entry(value, &exported, &data.id, false, &resource_dirs, &mut gaps))
             .collect();
-        module.ordered_modulepath = data
-            .classpath
-            .iter()
-            .filter(|e| e.module)
-            .map(|e| entry(e, &exported, &mut gaps))
-            .collect();
-        module.ordered_upgrade_modulepath.clear();
         let host = model.jdks.get(&module.jdk).and_then(|jdk| jdk.feature);
-        let release = data.release.as_deref();
-        gaps.extend(apply_args(module, &data.args, &exported, release, host));
+        {
+            let mut slots = CompileSlots {
+                root: &module.root,
+                language_level: &mut module.language_level,
+                classpath: &mut module.ordered_classpath,
+                modulepath: &mut module.ordered_modulepath,
+                upgrade_modulepath: &mut module.ordered_upgrade_modulepath,
+                processor_path: &mut module.ordered_processor_path,
+            };
+            gaps.extend(apply_args(
+                &mut slots,
+                &data.args,
+                &exported,
+                data.release.as_deref(),
+                host,
+            ));
+        }
+        let main_paths: HashSet<PathBuf> = module
+            .ordered_classpath
+            .iter()
+            .chain(&module.ordered_modulepath)
+            .map(entry_path)
+            .collect();
+        let mut test_classpath_entries = Vec::new();
+        let mut test_modulepath_entries = Vec::new();
+        for value in &data.test_classpath {
+            if let Some(mut mapped) =
+                entry(value, &exported, &data.id, true, &resource_dirs, &mut gaps)
+            {
+                if let SearchPathEntry::ExternalJar { jar, scope, .. } = &mut mapped {
+                    *scope = if main_paths.contains(jar) {
+                        DependencyScope::Compile
+                    } else {
+                        DependencyScope::Test
+                    };
+                }
+                if value.module {
+                    test_modulepath_entries.push(mapped);
+                } else {
+                    test_classpath_entries.push(mapped);
+                }
+            }
+        }
+        let mut test_processor: Vec<SearchPathEntry> = data
+            .test_processor
+            .iter()
+            .filter_map(|value| entry(value, &exported, &data.id, false, &resource_dirs, &mut gaps))
+            .collect();
+        let mut test_upgrade = Vec::new();
+        let mut test_level = LanguageLevel {
+            release: None,
+            source: data.test_source.as_deref().and_then(|v| v.parse().ok()),
+            target: data.test_target.as_deref().and_then(|v| v.parse().ok()),
+            ..LanguageLevel::default()
+        };
+        {
+            let mut slots = CompileSlots {
+                root: &module.root,
+                language_level: &mut test_level,
+                classpath: &mut test_classpath_entries,
+                modulepath: &mut test_modulepath_entries,
+                upgrade_modulepath: &mut test_upgrade,
+                processor_path: &mut test_processor,
+            };
+            gaps.extend(apply_args(
+                &mut slots,
+                &data.test_args,
+                &exported,
+                data.test_release.as_deref(),
+                host,
+            ));
+        }
+        module.test_compilation = Some(TestCompilation {
+            generated_roots: test_generated.into_iter().collect(),
+            language_level: Some(test_level),
+            ordered_classpath: Some(test_classpath_entries),
+            ordered_modulepath: Some(test_modulepath_entries),
+            ordered_upgrade_modulepath: Some(test_upgrade),
+            ordered_processor_path: Some(test_processor),
+        });
         argument_gaps.extend(gaps.into_iter().map(|gap| (data.id.clone(), gap)));
     }
     model.modules = modules;
@@ -155,6 +345,9 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
     }
     for data in exported {
         for error in data.errors {
+            sync::gap(model, Some(data.id.clone()), error);
+        }
+        for error in data.test_errors {
             sync::gap(model, Some(data.id.clone()), error);
         }
         if data.output.len() > 1 {
@@ -169,33 +362,134 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
     Ok(())
 }
 
-fn entry(value: &Entry, modules: &[GradleModule], gaps: &mut Vec<String>) -> SearchPathEntry {
-    let owner = modules
-        .iter()
-        .find(|module| {
-            module
-                .output
-                .iter()
-                .chain(&module.test_output)
-                .any(|path| path == &value.path)
-        })
-        .or_else(|| {
-            value
-                .project
-                .as_ref()
-                .and_then(|id| modules.iter().find(|module| &module.id == id))
+fn entry_path(entry: &SearchPathEntry) -> PathBuf {
+    match entry {
+        SearchPathEntry::ExternalJar { jar, .. } => jar.clone(),
+        SearchPathEntry::ModuleOutput { classes_dir, .. } => classes_dir.clone(),
+    }
+}
+
+fn entry(
+    value: &Entry,
+    modules: &[GradleModule],
+    self_id: &str,
+    test_context: bool,
+    resource_dirs: &HashSet<PathBuf>,
+    gaps: &mut Vec<String>,
+) -> Option<SearchPathEntry> {
+    let path = normalized(&value.path);
+    if test_context && resource_dirs.contains(&path) {
+        return None;
+    }
+    for module in modules {
+        if module
+            .test_output
+            .iter()
+            .any(|output| normalized(output) == path)
+        {
+            if test_context && module.id == self_id {
+                return None;
+            }
+            return Some(SearchPathEntry::ModuleOutput {
+                module_id: format!("{}#test", module.id),
+                classes_dir: path,
+                scope: DependencyScope::Test,
+            });
+        }
+        if module
+            .output
+            .iter()
+            .any(|output| normalized(output) == path)
+        {
+            return Some(SearchPathEntry::ModuleOutput {
+                module_id: module.id.clone(),
+                classes_dir: path,
+                scope: DependencyScope::Compile,
+            });
+        }
+    }
+    if let Some(project) = &value.project
+        && let Some(module) = modules.iter().find(|module| &module.id == project)
+        && let Some(output) = module.output.first()
+    {
+        return Some(SearchPathEntry::ModuleOutput {
+            module_id: module.id.clone(),
+            classes_dir: normalized(output),
+            scope: DependencyScope::Compile,
         });
-    let (entry, gap) = sync::search_entry(
-        &value.path,
-        Path::new(""),
-        owner.map(|module| module.id.as_str()),
-    );
+    }
+    let (mut mapped, gap) = sync::search_entry(&path, Path::new(""), None);
     gaps.extend(gap);
-    entry
+    if test_context && let SearchPathEntry::ExternalJar { scope, .. } = &mut mapped {
+        *scope = DependencyScope::Test;
+    }
+    Some(mapped)
+}
+
+struct CompileSlots<'a> {
+    root: &'a Path,
+    language_level: &'a mut LanguageLevel,
+    classpath: &'a mut Vec<SearchPathEntry>,
+    modulepath: &'a mut Vec<SearchPathEntry>,
+    upgrade_modulepath: &'a mut Vec<SearchPathEntry>,
+    processor_path: &'a mut Vec<SearchPathEntry>,
+}
+
+fn argument_value<'a>(
+    inline: Option<&'a str>,
+    iter: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
+) -> Option<&'a str> {
+    if inline.is_some() {
+        return inline;
+    }
+    if iter.peek().is_some_and(|next| !next.starts_with('-')) {
+        return iter.next().map(String::as_str);
+    }
+    None
+}
+
+fn parse_path_list(
+    value: &str,
+    slots: &CompileSlots<'_>,
+    modules: &[GradleModule],
+    gaps: &mut Vec<String>,
+) -> Vec<SearchPathEntry> {
+    std::env::split_paths(value)
+        .filter_map(|path| {
+            let path = if path.is_absolute() {
+                path
+            } else {
+                slots.root.join(path)
+            };
+            let path = normalized(&path);
+            let project = modules
+                .iter()
+                .find(|module| {
+                    module
+                        .output
+                        .iter()
+                        .chain(&module.test_output)
+                        .any(|output| normalized(output) == path)
+                })
+                .map(|module| module.id.clone());
+            entry(
+                &Entry {
+                    path,
+                    project,
+                    module: false,
+                },
+                modules,
+                "",
+                false,
+                &HashSet::new(),
+                gaps,
+            )
+        })
+        .collect()
 }
 
 fn apply_args(
-    module: &mut ModuleModel,
+    slots: &mut CompileSlots<'_>,
     args: &[String],
     modules: &[GradleModule],
     structured_release: Option<&str>,
@@ -216,13 +510,7 @@ fn apply_args(
             option,
             "--release" | "-source" | "--source" | "-target" | "--target"
         ) {
-            let value = inline.or_else(|| {
-                if iter.peek().is_some_and(|next| !next.starts_with('-')) {
-                    iter.next().map(String::as_str)
-                } else {
-                    None
-                }
-            });
+            let value = argument_value(inline, &mut iter);
             if option == "--release" {
                 releases.push(("--release", value));
             } else {
@@ -230,48 +518,43 @@ fn apply_args(
             }
             continue;
         }
-        let destination = match option {
-            "-classpath" | "-cp" | "--class-path" => &mut module.ordered_classpath,
-            "-p" | "--module-path" => &mut module.ordered_modulepath,
-            "--upgrade-module-path" => &mut module.ordered_upgrade_modulepath,
-            "-bootclasspath" | "--boot-class-path" => &mut module.language_level.boot_classpath,
+        match option {
+            "-classpath"
+            | "-cp"
+            | "--class-path"
+            | "-p"
+            | "--module-path"
+            | "--upgrade-module-path"
+            | "-bootclasspath"
+            | "--boot-class-path"
+            | "-processorpath"
+            | "--processor-path"
+            | "--processor-module-path" => {
+                if let Some(value) = argument_value(inline, &mut iter) {
+                    let entries = parse_path_list(value, slots, modules, &mut gaps);
+                    match option {
+                        "-classpath" | "-cp" | "--class-path" => *slots.classpath = entries,
+                        "-p" | "--module-path" => *slots.modulepath = entries,
+                        "--upgrade-module-path" => *slots.upgrade_modulepath = entries,
+                        "-bootclasspath" | "--boot-class-path" => {
+                            slots.language_level.boot_classpath = entries;
+                        }
+                        _ => *slots.processor_path = entries,
+                    }
+                }
+            }
             "--add-modules" => {
-                if let Some(value) = inline.or_else(|| iter.next().map(String::as_str)) {
-                    module
+                if let Some(value) = argument_value(inline, &mut iter) {
+                    slots
                         .language_level
                         .extra_add_modules
                         .extend(value.split(',').map(str::to_owned));
                 }
-                continue;
             }
-            "-processorpath" | "--processor-path" | "--processor-module-path" => {
-                &mut module.ordered_processor_path
+            "-d" | "-s" => {
+                let _ = argument_value(inline, &mut iter);
             }
-            _ => continue,
-        };
-        if let Some(value) = inline.or_else(|| iter.next().map(String::as_str)) {
-            *destination = std::env::split_paths(value)
-                .map(|path| {
-                    let path = if path.is_absolute() {
-                        path
-                    } else {
-                        module.root.join(path)
-                    };
-                    let project = modules
-                        .iter()
-                        .find(|m| m.output.contains(&path))
-                        .map(|m| m.id.clone());
-                    entry(
-                        &Entry {
-                            path,
-                            project,
-                            module: false,
-                        },
-                        modules,
-                        &mut gaps,
-                    )
-                })
-                .collect();
+            _ => slots.language_level.compiler_options.push(arg.clone()),
         }
     }
     if releases.len() > 1 {
@@ -284,7 +567,7 @@ fn apply_args(
         match value.and_then(|value| value.parse::<ReleaseTarget>().ok()) {
             Some(release) if release.is_stable() && host.is_none_or(|host| release <= host) => {
                 if releases.len() == 1 && !explicit_source_target {
-                    module.language_level.release = Some(release);
+                    slots.language_level.release = Some(release);
                 }
             }
             _ => gaps.push(format!("{option} has a missing or invalid release target")),
@@ -313,8 +596,16 @@ mod tests {
         ] {
             let mut module = ModuleModel::default();
             let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let mut slots = CompileSlots {
+                root: &module.root,
+                language_level: &mut module.language_level,
+                classpath: &mut module.ordered_classpath,
+                modulepath: &mut module.ordered_modulepath,
+                upgrade_modulepath: &mut module.ordered_upgrade_modulepath,
+                processor_path: &mut module.ordered_processor_path,
+            };
             let gaps = apply_args(
-                &mut module,
+                &mut slots,
                 &args,
                 &[],
                 structured,
@@ -335,10 +626,57 @@ mod tests {
             "lib.jar",
         ]
         .map(str::to_owned);
-        let gaps = apply_args(&mut module, &args, &[], None, Some(ReleaseTarget::JAVA_21));
+        let mut slots = CompileSlots {
+            root: &module.root,
+            language_level: &mut module.language_level,
+            classpath: &mut module.ordered_classpath,
+            modulepath: &mut module.ordered_modulepath,
+            upgrade_modulepath: &mut module.ordered_upgrade_modulepath,
+            processor_path: &mut module.ordered_processor_path,
+        };
+        let gaps = apply_args(&mut slots, &args, &[], None, Some(ReleaseTarget::JAVA_21));
         assert_eq!(gaps, Vec::<String>::new());
         assert_eq!(module.language_level.release, Some(ReleaseTarget::JAVA_17));
         assert_eq!(module.language_level.extra_add_modules, ["java.sql"]);
         assert_eq!(module.ordered_classpath.len(), 1);
+    }
+
+    #[test]
+    fn non_structural_compiler_options_are_preserved_in_order() {
+        let mut module = ModuleModel::default();
+        let args = [
+            "--patch-module",
+            "demo.main=target/classes",
+            "--add-reads",
+            "demo.main=ALL-UNNAMED",
+            "--enable-preview",
+            "-encoding",
+            "UTF-8",
+            "-parameters",
+        ]
+        .map(str::to_owned);
+        let mut slots = CompileSlots {
+            root: &module.root,
+            language_level: &mut module.language_level,
+            classpath: &mut module.ordered_classpath,
+            modulepath: &mut module.ordered_modulepath,
+            upgrade_modulepath: &mut module.ordered_upgrade_modulepath,
+            processor_path: &mut module.ordered_processor_path,
+        };
+        let gaps = apply_args(&mut slots, &args, &[], None, None);
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert_eq!(
+            module.language_level.compiler_options,
+            [
+                "--patch-module",
+                "demo.main=target/classes",
+                "--add-reads",
+                "demo.main=ALL-UNNAMED",
+                "--enable-preview",
+                "-encoding",
+                "UTF-8",
+                "-parameters",
+            ]
+        );
     }
 }

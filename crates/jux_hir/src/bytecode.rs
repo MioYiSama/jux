@@ -66,7 +66,7 @@ fn bytecode_class_query(
         .as_ref()
         .map(|module| module.name.as_str());
     for path in &config.upgrade_modulepath {
-        if !module_path_readable(db, config, path, readable.as_ref()) {
+        if !module_path_readable(db, config, path, readable.as_ref().map(|r| &r.modules)) {
             continue;
         }
         if let Some(shape) = read_path(db, config, path, &internal, true, requester)? {
@@ -83,13 +83,17 @@ fn bytecode_class_query(
             .extra_add_modules
             .iter()
             .map(String::as_str)
-            .chain(readable.iter().flatten().map(String::as_str))
+            .chain(
+                readable
+                    .iter()
+                    .flat_map(|r| r.modules.iter().map(String::as_str)),
+            )
             .collect();
         let lookup = catalog.lookup_class(config.mode, &internal, &extra);
         if let Ok(PlatformLookup::Found(class)) = &lookup
             && readable
                 .as_ref()
-                .is_none_or(|modules| modules.contains(&class.module))
+                .is_none_or(|r| r.modules.contains(&class.module))
         {
             db.record_class_load(class.bytes.len());
             let decoded = decode_class(&class.bytes, &config.spec_channel)
@@ -116,20 +120,20 @@ fn bytecode_class_query(
             return Ok(Some(Arc::new(convert_class(&decoded))));
         }
     }
-    if let (Some(modules), Some(requester)) = (readable.as_ref(), requester)
-        && let Some(shape) = named_platform_class(db, view, &internal, requester, modules)
+    if let (Some(readable), Some(requester)) = (readable.as_ref(), requester)
+        && let Some(shape) = named_platform_class(db, view, &internal, requester, &readable.modules)
     {
         return Ok(Some(shape));
     }
     for path in &config.modulepath {
-        if !module_path_readable(db, config, path, readable.as_ref()) {
+        if !module_path_readable(db, config, path, readable.as_ref().map(|r| &r.modules)) {
             continue;
         }
         if let Some(shape) = read_path(db, config, path, &internal, true, requester)? {
             return Ok(Some(shape));
         }
     }
-    if readable.is_none() {
+    if readable.as_ref().is_none_or(|r| r.unnamed) {
         for path in &config.classpath {
             if let Some(shape) = read_path(db, config, path, &internal, false, None)? {
                 return Ok(Some(shape));
@@ -152,13 +156,13 @@ pub(crate) fn binary_package_exists(
         .map(|module| module.name.as_str());
     let internal = package.replace('.', "/");
     for path in config.upgrade_modulepath.iter().chain(&config.modulepath) {
-        if module_path_readable(db, config, path, readable.as_ref())
+        if module_path_readable(db, config, path, readable.as_ref().map(|r| &r.modules))
             && path_has_package(db, config, path, &internal, true, requester)
         {
             return true;
         }
     }
-    if readable.is_none()
+    if readable.as_ref().is_none_or(|r| r.unnamed)
         && config
             .classpath
             .iter()
@@ -181,8 +185,8 @@ fn platform_package_exists(
     let (Some(home), Some(host)) = (&config.jdk_home, config.host_release) else {
         return false;
     };
-    if let (Some(modules), Some(requester)) = (readable.as_ref(), requester) {
-        return modules.iter().any(|module| {
+    if let (Some(readable), Some(requester)) = (readable.as_ref(), requester) {
+        return readable.modules.iter().any(|module| {
             find_module(db, view, module.clone())
                 .as_ref()
                 .is_some_and(|info| {
@@ -230,7 +234,11 @@ fn platform_package_exists(
         .extra_add_modules
         .iter()
         .map(String::as_str)
-        .chain(readable.iter().flatten().map(String::as_str))
+        .chain(
+            readable
+                .iter()
+                .flat_map(|r| r.modules.iter().map(String::as_str)),
+        )
         .collect();
     if catalog
         .list_package_classes(config.mode, package, &extra)
@@ -378,46 +386,66 @@ fn read_path(
     Ok((class.name == name).then(|| Arc::new(convert_class(&class))))
 }
 
+fn option_values<'a>(config: &'a CompilationView, flag: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut options = config.compiler_options.iter();
+    while let Some(option) = options.next() {
+        if option == flag {
+            if let Some(value) = options.next() {
+                values.push(value.as_str());
+            }
+        } else if let Some(value) = option
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            values.push(value);
+        }
+    }
+    values
+}
+
+fn add_reads_targets<'a>(config: &'a CompilationView, source: &str) -> Vec<&'a str> {
+    let mut targets = Vec::new();
+    for value in option_values(config, "--add-reads") {
+        if let Some((owner, list)) = value.split_once('=')
+            && owner == source
+        {
+            targets.extend(list.split(',').filter(|target| !target.is_empty()));
+        }
+    }
+    targets
+}
+
 fn added_export(
     config: &CompilationView,
     module: &str,
     package: &str,
     requester: Option<&str>,
 ) -> bool {
-    let mut options = config.compiler_options.iter();
-    while let Some(option) = options.next() {
-        let patch = if option == "--patch-module" {
-            options.next().map(String::as_str)
-        } else {
-            option.strip_prefix("--patch-module=")
-        };
-        if patch
-            .and_then(|s| s.split_once('='))
-            .is_some_and(|(target, _)| target == module)
-        {
-            return true;
-        }
-        let value = if option == "--add-exports" {
-            options.next().map(String::as_str)
-        } else {
-            option.strip_prefix("--add-exports=")
-        };
-        let Some((source, targets)) = value.and_then(|value| value.split_once('=')) else {
-            continue;
-        };
-        let Some((owner, exported_package)) = source.split_once('/') else {
-            continue;
-        };
-        if owner == module
-            && exported_package.split('.').eq(package.split('/'))
-            && targets
-                .split(',')
-                .any(|target| requester.map_or(target == "ALL-UNNAMED", |name| target == name))
-        {
-            return true;
-        }
+    if requester.is_none_or(|name| name == module)
+        && option_values(config, "--patch-module")
+            .into_iter()
+            .any(|value| {
+                value
+                    .split_once('=')
+                    .is_some_and(|(target, _)| target == module)
+            })
+    {
+        return true;
     }
-    false
+    option_values(config, "--add-exports")
+        .into_iter()
+        .filter_map(|value| value.split_once('='))
+        .any(|(source, targets)| {
+            let Some((owner, exported_package)) = source.split_once('/') else {
+                return false;
+            };
+            owner == module
+                && exported_package.split('.').eq(package.split('/'))
+                && targets
+                    .split(',')
+                    .any(|target| requester.map_or(target == "ALL-UNNAMED", |name| target == name))
+        })
 }
 
 fn exports_package(
@@ -1054,18 +1082,30 @@ fn module_tokens(text: &str) -> String {
     result
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Readability {
+    modules: HashSet<String>,
+    unnamed: bool,
+}
+
 #[salsa::tracked(returns(ref))]
-fn readable_modules(
-    db: &dyn SourceDatabase,
-    view: CompilationViewInput,
-) -> Option<HashSet<String>> {
+fn readable_modules(db: &dyn SourceDatabase, view: CompilationViewInput) -> Option<Readability> {
     let source = source_module(db, view).as_ref()?;
+    let config = view.config(db);
     let mut seen = HashSet::from([source.name.clone(), "java.base".to_owned()]);
+    let mut unnamed = false;
     let mut queue: VecDeque<String> = source
         .requires
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
+    for target in add_reads_targets(config, &source.name) {
+        if target == "ALL-UNNAMED" {
+            unnamed = true;
+        } else {
+            queue.push_back(target.to_owned());
+        }
+    }
     while let Some(name) = queue.pop_front() {
         if !seen.insert(name.clone()) {
             continue;
@@ -1081,7 +1121,10 @@ fn readable_modules(
             );
         }
     }
-    Some(seen)
+    Some(Readability {
+        modules: seen,
+        unnamed,
+    })
 }
 
 pub(crate) fn source_package_visible(
@@ -1090,46 +1133,76 @@ pub(crate) fn source_package_visible(
     to: CompilationViewInput,
     package: &str,
 ) -> bool {
+    let from_config = from.config(db);
     let requester = source_module(db, from);
+    let requester_name = requester.as_ref().map(|module| module.name.as_str());
+    let reads_unnamed = requester_name
+        .is_some_and(|name| add_reads_targets(from_config, name).contains(&"ALL-UNNAMED"));
     let Some(target) = source_module(db, to) else {
-        return requester.is_none();
+        return requester.is_none() || reads_unnamed;
     };
-    if !target.exports.iter().any(|(pkg, targets)| {
+    if requester_name == Some(target.name.as_str()) {
+        return true;
+    }
+    let exported = target.exports.iter().any(|(pkg, targets)| {
         pkg == package
             && (targets.is_empty()
-                || requester
-                    .as_ref()
-                    .is_some_and(|m| targets.contains(&m.name)))
-    }) {
+                || requester_name.is_some_and(|name| targets.iter().any(|t| t.as_str() == name)))
+    });
+    if !exported
+        && !added_export(
+            from_config,
+            &target.name,
+            &package.replace('.', "/"),
+            requester_name,
+        )
+    {
         return false;
     }
     let Some(requester) = requester else {
         return true;
     };
-    let mut queue: VecDeque<_> = requester
+    let reads = add_reads_targets(from_config, &requester.name);
+    if reads.contains(&target.name.as_str()) {
+        return true;
+    }
+    let mut queue: VecDeque<(CompilationViewInput, String)> = requester
         .requires
         .iter()
-        .map(|(dependency, _)| (from, dependency))
+        .map(|(dependency, _)| (from, dependency.clone()))
         .collect();
+    for target_read in reads {
+        if target_read != "ALL-UNNAMED" {
+            queue.push_back((from, target_read.to_owned()));
+        }
+    }
     let mut visited = HashSet::new();
     while let Some((view, name)) = queue.pop_front() {
-        if name == &target.name {
+        if name.as_str() == target.name.as_str() {
             return true;
         }
-        if !visited.insert(name) {
+        if !visited.insert(name.clone()) {
             continue;
         }
         for &dep in view.dependencies(db) {
             if let Some(module) = source_module(db, dep)
-                && module.name == *name
+                && module.name == name
             {
                 queue.extend(
                     module
                         .requires
                         .iter()
-                        .filter_map(|(next, transitive)| transitive.then_some((dep, next))),
+                        .filter_map(|(next, transitive)| transitive.then_some((dep, next.clone()))),
                 );
             }
+        }
+        if let Some(module) = find_module(db, view, name.clone()).as_ref() {
+            queue.extend(
+                module
+                    .requires
+                    .iter()
+                    .filter_map(|(next, transitive)| transitive.then_some((view, next.clone()))),
+            );
         }
     }
     false
@@ -1156,7 +1229,7 @@ fn module_import_query(
     let readable = readable_modules(db, view);
     if readable
         .as_ref()
-        .is_some_and(|modules| !modules.contains(&module))
+        .is_some_and(|r| !r.modules.contains(&module))
     {
         return Vec::new();
     }
@@ -1359,7 +1432,10 @@ fn platform_package_entries(
 
 #[cfg(test)]
 mod tests {
-    use super::{binary_package_exists, bytecode_class_data, descriptor_type, method_descriptor};
+    use super::{
+        binary_package_exists, bytecode_class_data, descriptor_type, method_descriptor,
+        source_package_visible,
+    };
     use jux_base::{Digest, FileId, PlatformApiMode, ReleaseTarget};
     use jux_db::{CompilationView, CompilationViewInput, RootDatabase, SourceFile};
     use salsa::Setter as _;
@@ -1521,6 +1597,106 @@ mod tests {
         );
         assert!(bytecode_class_data(&db, reading, "com.sun.rowset.JdbcRowSetImpl").is_some());
         assert!(binary_package_exists(&db, reading, "com.sun.rowset"));
+    }
+
+    #[test]
+    fn add_reads_and_patch_module_control_visibility() {
+        let Some(base_config) = platform_config(&[]) else {
+            return;
+        };
+        let mut db = RootDatabase::default();
+        let class = "com.sun.rowset.JdbcRowSetImpl";
+        let package = "com.sun.rowset";
+        let options = [
+            "--add-exports=java.sql.rowset/com.sun.rowset=client",
+            "--add-reads=client=java.sql.rowset",
+        ];
+        let with_reads = {
+            let mut config = base_config.clone();
+            config.compiler_options = options.iter().map(|option| (*option).to_owned()).collect();
+            view(&mut db, config, Some("module client {}"))
+        };
+        assert!(bytecode_class_data(&db, with_reads, class).is_some());
+        assert!(binary_package_exists(&db, with_reads, package));
+        let mut no_reads_config = base_config.clone();
+        no_reads_config.compiler_options =
+            vec!["--add-exports=java.sql.rowset/com.sun.rowset=client".into()];
+        let no_reads = view(&mut db, no_reads_config, Some("module client {}"));
+        assert!(bytecode_class_data(&db, no_reads, class).is_none());
+        assert!(!binary_package_exists(&db, no_reads, package));
+        let mut all_unnamed_config = base_config;
+        all_unnamed_config.extra_add_modules = vec!["java.sql.rowset".into()];
+        all_unnamed_config.compiler_options =
+            vec!["--add-exports=java.sql.rowset/com.sun.rowset=ALL-UNNAMED".into()];
+        let all_unnamed = view(&mut db, all_unnamed_config, None);
+        assert!(bytecode_class_data(&db, all_unnamed, class).is_some());
+
+        let target = view(
+            &mut db,
+            CompilationView::default(),
+            Some("module target { exports internal; }"),
+        );
+        let sealed = view(
+            &mut db,
+            CompilationView::default(),
+            Some("module sealed {}"),
+        );
+        let plain = view(&mut db, CompilationView::default(), None);
+        assert!(!source_package_visible(&db, plain, sealed, "internal"));
+        let patch_config = CompilationView {
+            compiler_options: vec!["--patch-module=sealed=src".into()],
+            ..CompilationView::default()
+        };
+        let patched = view(&mut db, patch_config, None);
+        assert!(source_package_visible(&db, patched, sealed, "internal"));
+        let other_module = view(
+            &mut db,
+            CompilationView {
+                compiler_options: vec!["--patch-module=sealed=src".into()],
+                ..CompilationView::default()
+            },
+            Some("module client {}"),
+        );
+        assert!(!source_package_visible(
+            &db,
+            other_module,
+            sealed,
+            "internal"
+        ));
+        let reads_unnamed = view(
+            &mut db,
+            CompilationView {
+                compiler_options: vec!["--add-reads=client=ALL-UNNAMED".into()],
+                ..CompilationView::default()
+            },
+            Some("module client {}"),
+        );
+        assert!(source_package_visible(
+            &db,
+            reads_unnamed,
+            plain,
+            "internal"
+        ));
+        let reads_target = view(
+            &mut db,
+            CompilationView {
+                compiler_options: vec!["--add-reads=client=target".into()],
+                ..CompilationView::default()
+            },
+            Some("module client {}"),
+        );
+        assert!(source_package_visible(
+            &db,
+            reads_target,
+            target,
+            "internal"
+        ));
+        let no_reads = view(
+            &mut db,
+            CompilationView::default(),
+            Some("module client {}"),
+        );
+        assert!(!source_package_visible(&db, no_reads, target, "internal"));
     }
 
     #[test]

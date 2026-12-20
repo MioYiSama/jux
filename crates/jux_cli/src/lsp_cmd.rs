@@ -50,7 +50,12 @@ impl CliWorkspaceLoader {
             .iter()
             .map(|module| {
                 let view = workspace_layout::compilation_view(model, module)?;
-                workspace_layout::module_layout(model, module, view, false)
+                workspace_layout::module_layout(
+                    model,
+                    module,
+                    view,
+                    workspace_layout::ClasspathMode::FromModel,
+                )
             })
             .collect::<Result<_, _>>()
             .map_err(|error| error.to_string())?;

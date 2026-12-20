@@ -64,6 +64,7 @@ impl StubStore {
     }
     /// Opens a validated module pack; corrupt packs are discarded.
     pub fn load_pack(&self, key: Digest, channel: &SpecChannel) -> Option<StubPack> {
+        let _span = jux_base::trace::span("stub", "load_stub_pack");
         let path = self.path(key, channel).with_extension("pack");
         let pack = match StubPack::open(&path) {
             Ok(pack) => pack,

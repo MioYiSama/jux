@@ -947,6 +947,9 @@ fn resolve_workspace_with_mode(
     dirs: &JuxDirs,
     offline: bool,
 ) -> Result<Lockfile, ResolveError> {
+    let _span = jux_base::trace::span_with_arg("resolve", "resolve_workspace", || {
+        format!("offline={offline}")
+    });
     let mut repositories: Vec<Repository> = workspace
         .manifest
         .repositories
@@ -1272,6 +1275,18 @@ fn merge_targets(mut locks: Vec<Lockfile>) -> Lockfile {
 
 /// Ensures all locked artifacts are verified in the content-addressed cache.
 ///
+fn artifact_matches_platform(artifact: &jux_manifest::LockArtifact) -> bool {
+    let os_matches = artifact
+        .os
+        .as_deref()
+        .is_none_or(|os| os == std::env::consts::OS);
+    let arch_matches = artifact
+        .arch
+        .as_deref()
+        .is_none_or(|arch| arch == std::env::consts::ARCH);
+    os_matches && arch_matches
+}
+
 /// Offline mode never constructs a repository client or performs network requests.
 ///
 /// # Errors
@@ -1281,19 +1296,12 @@ pub fn ensure_locked_artifacts(
     dirs: &JuxDirs,
     offline: bool,
 ) -> Result<(), ResolveError> {
+    let _span = jux_base::trace::span("resolve", "ensure_locked_artifacts");
     let cas = CasStore::new(dirs.cas_dir());
     let mut clients = BTreeMap::new();
     for package in &lock.package {
         for artifact in &package.artifacts {
-            if artifact
-                .os
-                .as_deref()
-                .is_some_and(|os| os != std::env::consts::OS)
-                || artifact
-                    .arch
-                    .as_deref()
-                    .is_some_and(|arch| arch != std::env::consts::ARCH)
-            {
+            if !artifact_matches_platform(artifact) {
                 continue;
             }
             let digest = artifact

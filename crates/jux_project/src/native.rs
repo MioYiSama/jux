@@ -1,6 +1,6 @@
-//! Native manifest adapter for the version-zero compilation view.
+//! Native manifest adapter for the project compilation view.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jux_cache::{CasStore, JuxDirs};
 use jux_manifest::{LoadedWorkspace, Lockfile};
@@ -22,14 +22,24 @@ pub(crate) fn discover(path: &Path, jdk: Option<&str>) -> Result<ProjectModel, P
     model_from_workspace(&workspace, jdk)
 }
 
+fn normalize(path: &Path) -> Result<PathBuf, ProjectError> {
+    crate::workspace_layout::normalize_path(path).map_err(ProjectError::Io)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "native manifest to project-model conversion documents each derived path inline"
+)]
 fn model_from_workspace(
     workspace: &LoadedWorkspace,
     jdk: Option<&str>,
 ) -> Result<ProjectModel, ProjectError> {
     let mut model = crate::discover::base_model(&workspace.root, BuildSystemKind::Jux, jdk)?;
+    model.workspace_root = normalize(&workspace.root)?;
     for module in &workspace.modules {
         let manifest = &module.manifest;
         let compile = &manifest.compile;
+        let module_root = normalize(&module.root)?;
         let parse = |value: &Option<String>| -> Result<_, ProjectError> {
             value
                 .as_ref()
@@ -43,22 +53,37 @@ fn model_from_workspace(
                 .transpose()
         };
         let mut roots = Vec::new();
-        roots.extend(manifest.sources.main.iter().map(|path| SourceRoot {
-            path: module.root.join(path),
-            kind: SourceRootKind::Main,
-        }));
-        roots.extend(manifest.sources.test.iter().map(|path| SourceRoot {
-            path: module.root.join(path),
-            kind: SourceRootKind::Test,
-        }));
+        for path in &manifest.sources.main {
+            roots.push(SourceRoot {
+                path: normalize(&module_root.join(path))?,
+                kind: SourceRootKind::Main,
+            });
+        }
+        for path in &manifest.sources.test {
+            roots.push(SourceRoot {
+                path: normalize(&module_root.join(path))?,
+                kind: SourceRootKind::Test,
+            });
+        }
+        let generated_main = normalize(&module_root.join("target/jux/generated-sources/apt/main"))?;
+        let generated_test = normalize(&module_root.join("target/jux/generated-sources/apt/test"))?;
         roots.push(SourceRoot {
-            path: module.root.join("target/jux/generated-sources/apt/main"),
+            path: generated_main,
             kind: SourceRootKind::Generated,
         });
         roots.push(SourceRoot {
-            path: module.root.join("target/jux/generated-sources/apt/test"),
+            path: generated_test.clone(),
             kind: SourceRootKind::Generated,
         });
+        let mut compiler_options = Vec::new();
+        if manifest
+            .toolchain
+            .as_ref()
+            .is_some_and(|toolchain| toolchain.preview)
+        {
+            compiler_options.push("--enable-preview".into());
+        }
+        compiler_options.extend(compile.args.iter().cloned());
         let jdk_key =
             if jdk.is_none() && manifest.toolchain.is_some() && module.root != workspace.root {
                 let descriptor = crate::discover::resolve_jdk(&module.root, None)?;
@@ -83,22 +108,27 @@ fn model_from_workspace(
                 .as_ref()
                 .and_then(|package| package.name.clone())
                 .unwrap_or_else(|| module.id.clone()),
-            root: module.root.clone(),
+            root: module_root.clone(),
             jdk: jdk_key,
             language_level: LanguageLevel {
                 release: parse(&compile.release)?,
                 source: parse(&compile.source)?,
                 target: parse(&compile.target)?,
+                compiler_options,
                 ..LanguageLevel::default()
             },
             source_roots: roots,
             output_dirs: ModuleOutputs {
-                main: module.root.join("target/classes"),
-                test: module.root.join("target/test-classes"),
+                main: normalize(&module_root.join("target/classes"))?,
+                test: normalize(&module_root.join("target/test-classes"))?,
             },
             test_compilation: Some(TestCompilation {
-                generated_roots: vec![module.root.join("target/jux/generated-sources/apt/test")],
+                generated_roots: vec![generated_test],
+                language_level: None,
                 ordered_classpath: None,
+                ordered_modulepath: Some(Vec::new()),
+                ordered_upgrade_modulepath: Some(Vec::new()),
+                ordered_processor_path: None,
             }),
             ..ModuleModel::default()
         });
@@ -140,6 +170,10 @@ fn restore_workspace_dependencies(
                                 let module = &mut model.modules[index];
                                 if let Some(test) = &mut module.test_compilation {
                                     test.ordered_classpath = Some(test_classpath);
+                                    test.language_level = None;
+                                    test.ordered_modulepath = Some(Vec::new());
+                                    test.ordered_upgrade_modulepath = Some(Vec::new());
+                                    test.ordered_processor_path = None;
                                 }
                                 if module.source_roots.iter().any(|source| {
                                     source.kind == SourceRootKind::Main

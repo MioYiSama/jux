@@ -339,6 +339,7 @@ fn heterogeneous_classpath_survives_json_and_matches_javac() {
     jar(&b, &staging, &["Y"]);
 
     let mut model = discover::detached(root, None).expect("detached view");
+    model.schema_version = jux_project::model::SCHEMA_VERSION_V0;
     let ordered = json!([
         {"kind":"external_jar","jar":"a.jar","logical_filename":"original-a.jar","scope":"compile"},
         {"kind":"module_output","module_id":"middle","classes_dir":"middle","scope":"compile"},

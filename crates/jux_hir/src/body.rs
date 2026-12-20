@@ -114,6 +114,7 @@ pub fn lower_body_hir(db: &dyn SourceDatabase, body: BodyId) -> BodyHir {
 /// blocks need inflation outside the body table.
 #[salsa::tracked]
 pub fn expanded_file(db: &dyn SourceDatabase, file: SourceFile) -> Parse {
+    let _span = jux_base::trace::span("salsa_query", "expanded_file");
     let anchors = &file_source_map(db, file).body_anchors;
     let by_offset: rustc_hash::FxHashMap<_, _> = anchors
         .iter()

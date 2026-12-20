@@ -96,6 +96,7 @@ pub(crate) fn run(
     };
     state.status();
     state.reload.request(false);
+    let mut last_rss_trace = std::time::Instant::now();
     loop {
         select! {
             recv(state.connection.receiver)->msg=>match msg.map_err(io::Error::other)? {
@@ -127,6 +128,23 @@ pub(crate) fn run(
                     state.apply_disk_paths(java);
                 }
             },
+        }
+        if last_rss_trace.elapsed() >= std::time::Duration::from_secs(1) {
+            last_rss_trace = std::time::Instant::now();
+            if jux_base::trace::enabled() {
+                if let Some(memory) = memory_stats::memory_stats() {
+                    jux_base::trace::counter(
+                        "memory",
+                        "rss_bytes",
+                        u64::try_from(memory.physical_mem).unwrap_or(u64::MAX),
+                    );
+                }
+                jux_base::trace::counter(
+                    "workload",
+                    "pending_requests",
+                    u64::try_from(state.pending.len()).unwrap_or(u64::MAX),
+                );
+            }
         }
     }
 }
@@ -397,7 +415,10 @@ impl MainLoop {
                 self.stamp,
                 None,
                 false,
-                |session| Output::Warm(Index::build(session)),
+                |session| {
+                    let _span = jux_base::trace::span("lsp", "index_warmup");
+                    Output::Warm(Index::build(session))
+                },
             );
         }
         for path in &self.dirty {
@@ -424,8 +445,10 @@ impl MainLoop {
                         archives: &archives,
                         cache: &cache,
                     };
-                    let items =
-                        crate::protocol::diagnostics(&ide, stage, &engine, encoding, &lines);
+                    let items = {
+                        let _span = jux_base::trace::span("lsp", "publish_diagnostics");
+                        crate::protocol::diagnostics(&ide, stage, &engine, encoding, &lines)
+                    };
                     Output::Diagnostics {
                         uri,
                         version,
@@ -497,6 +520,9 @@ impl MainLoop {
 
 impl MainLoop {
     fn request(&mut self, request: &Request) -> Result<()> {
+        let _span = jux_base::trace::span_with_arg("lsp", "lsp_request", || {
+            format!("method={}", request.method)
+        });
         let params = &request.params;
         match request.method.as_str() {
             "jux/workload" => {

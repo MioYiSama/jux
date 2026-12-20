@@ -134,6 +134,7 @@ impl JimageArchive {
     /// # Errors
     /// Returns an error if the file or its directory is invalid.
     pub fn open(path: &Path) -> Result<Self, JimageError> {
+        let _span = jux_base::trace::span("classfile_index", "jimage_open");
         #[cfg(any(unix, windows))]
         {
             let mut file = std::fs::File::open(path)?;

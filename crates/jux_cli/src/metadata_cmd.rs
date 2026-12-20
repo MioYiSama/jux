@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use jux_project::{
     discover,
-    model::{ProjectModel, SCHEMA_VERSION_V0},
+    model::{ProjectModel, SCHEMA_VERSION_V0, SCHEMA_VERSION_V1},
     sync,
 };
 
@@ -22,8 +22,8 @@ pub(crate) struct MetadataArgs {
     /// Read this project model instead of discovering one.
     #[arg(long, conflicts_with = "sync")]
     project: Option<PathBuf>,
-    /// Experimental `jux-project.json` format version.
-    #[arg(long, default_value_t = SCHEMA_VERSION_V0)]
+    /// `jux-project.json` format version: 1 (frozen) or 0 (legacy projection).
+    #[arg(long, default_value_t = SCHEMA_VERSION_V1)]
     format_version: u32,
     /// Run the project build tool to export its compilation view.
     #[arg(long)]
@@ -37,9 +37,9 @@ pub(crate) struct MetadataArgs {
 }
 
 pub(crate) fn run(args: &MetadataArgs) -> Result<ExitCode> {
-    if args.format_version != SCHEMA_VERSION_V0 {
+    if !matches!(args.format_version, SCHEMA_VERSION_V0 | SCHEMA_VERSION_V1) {
         bail!(
-            "unsupported format version {}; expected {SCHEMA_VERSION_V0}",
+            "unsupported format version {}; expected {SCHEMA_VERSION_V0} or {SCHEMA_VERSION_V1}",
             args.format_version
         );
     }
@@ -50,18 +50,18 @@ pub(crate) fn run(args: &MetadataArgs) -> Result<ExitCode> {
     };
     model.validate()?;
     if let Some(path) = &args.output {
-        write_file(path, &model).with_context(|| format!("writing {}", path.display()))?;
+        write_file(path, &model, args.format_version)
+            .with_context(|| format!("writing {}", path.display()))?;
     } else {
         let mut stdout = io::stdout().lock();
-        serde_json::to_writer_pretty(&mut stdout, &model)?;
-        stdout.write_all(b"\n")?;
+        model.write_json_versioned(&mut stdout, args.format_version)?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn write_file(path: &Path, model: &ProjectModel) -> Result<()> {
-    let mut content = serde_json::to_vec_pretty(model)?;
-    content.push(b'\n');
+fn write_file(path: &Path, model: &ProjectModel, version: u32) -> Result<()> {
+    let mut content = Vec::new();
+    model.write_json_versioned(&mut content, version)?;
     match path.symlink_metadata() {
         Ok(_) => file_io::replace_file_safely(path, &content)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

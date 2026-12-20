@@ -1,6 +1,6 @@
 # jux
 
-jux 是面向 Java 项目的原生工具链。除了 `fmt`、`lint`、`jdk`、`metadata` 和 `explain`，它还可通过 `jux.toml` 管理依赖、编译和运行测试。完整规划见 [路线图](docs/ROADMAP.md)。
+jux 是面向 Java 项目的原生工具链。除了 `fmt`、`lint`、`jdk`、`metadata` 和 `explain`，它还可通过 `jux.toml` 管理依赖、编译和运行测试。完整规划见 [路线图](docs/ROADMAP.md)，完整中文文档站见 [mdBook 文档](https://mioyisama.github.io/jux/)（源码位于 [`book/`](book/)）。
 
 ## 构建
 
@@ -12,6 +12,18 @@ cargo build --locked --release -p jux_cli --bin jux
 
 产物位于 `target/release/jux`；Windows 上为 `target/release/jux.exe`。下面以 `jux` 表示该可执行文件，可将其所在目录加入 `PATH`。
 
+也可以直接使用安装脚本（Linux / macOS / Windows x86_64 与 aarch64）：
+
+```sh
+curl -sSf https://raw.githubusercontent.com/MioYiSama/jux/main/scripts/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/MioYiSama/jux/main/scripts/install.ps1 | iex
+```
+
+安装脚本支持 `JUX_VERSION`、`JUX_INSTALL_DIR` 与 `JUX_DOWNLOAD_BASE_URL`；Homebrew / Scoop 清单模板位于 `packaging/`。
+
 ## 入门
 
 在包含 Java 文件的目录执行：
@@ -20,14 +32,14 @@ cargo build --locked --release -p jux_cli --bin jux
 jux fmt --check A.java
 jux lint --format json A.java
 jux check --fmt A.java
-jux metadata --format-version 0
+jux metadata
 ```
 
 `jux check` 在语法检查和单文件 lint 之外，还会根据项目的源码和类路径检查类型、空值与资源使用。省略路径时检查项目源码根；`--fmt` 同时检查格式，`--fix` 写入安全修复，`--fmt --fix` 在修复后排版。`--unsafe-fixes` 允许可能改变行为的修改。检查错误、格式不符或 `--deny-warnings` 下的警告返回 1，配置和工具错误返回 2。
 
 默认不运行构建工具。外部依赖不完整时，部分符号无法验证；可用 `--classpath` 指定搜索路径，或在信任项目构建脚本时运行 `jux check --sync`。`--release` 选择目标版本的标准库，`--source` 和 `--target` 则保留本机 JDK 的 API 视图。
 
-`fmt --check` 只检查格式，不修改文件；需要调整时返回非零状态。`lint` 默认只报告诊断，`--fix` 会写入修复。`metadata` 输出实验性的 `jux-project.json` v0 编译视图，当前只接受格式版本 0，不是已冻结的稳定接口。对 Maven 或 Gradle 项目，显式指定 `--sync` 会执行相应构建工具以导出编译视图；对原生项目，`--sync` 解析 `jux.toml` 并填充依赖缓存。不指定时，原生项目仅读取本地锁文件和缓存。
+`fmt --check` 只检查格式，不修改文件；需要调整时返回非零状态。`lint` 默认只报告诊断，`--fix` 会写入修复。`metadata` 默认输出已随 1.0 冻结的 `jux-project.json` v1 编译视图；旧消费者可显式传入 `--format-version 0` 获取 v0 投影（1.x 兼容，计划在 2.0 移除）。对 Maven 或 Gradle 项目，显式指定 `--sync` 会执行相应构建工具以导出编译视图；对原生项目，`--sync` 解析 `jux.toml` 并填充依赖缓存。不指定时，原生项目仅读取本地锁文件和缓存。
 
 基本的格式检查和单文件 lint 不需要 JDK。运行完整测试及外部构建导出器对照则需要 JDK 21（`JAVA_HOME` 与 `PATH` 指向同一套 JDK）、Gradle 9.9.4 和 Maven。
 
