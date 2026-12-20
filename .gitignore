@@ -1,2 +1,5 @@
 /target
-/fuzz/target/
+/tests/fuzz/target/
+/tests/fuzz/artifacts/
+/tests/fuzz/corpus/
+/tests/fuzz/coverage/

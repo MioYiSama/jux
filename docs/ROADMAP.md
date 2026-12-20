@@ -82,7 +82,7 @@ flowchart LR
 - [x] **0.3 Java 8–25 LTS 容错词法与语法前端（可与 Spike B 并行推进）**
   - `jux_lexer`：手写 `[u8; 256]` 首字节查表 + `memchr` SIMD 零拷贝扫描（不上 `logos`）、`\uXXXX` 快慢双路径与偏移映射、上下文关键字、Text Blocks、Markdown Javadoc (`///`)、未闭合字面量容错恢复。
   - `jux_syntax`：手写递归下降 + Pratt 表达式解析 + 有界记忆化泛型/Lambda 前瞻；Rowan 风格 Full-Fidelity Red-Green CST（评估 `rowan` vs 自研 `triomphe::ThinArc` + 有界 `NodeCache`，严禁长驻进程全局无界驻留字符串；Leading/Trailing Trivia 精确附着）；Chameleon `LAZY_BLOCK`；强类型 AST 视图；JEP 512 紧凑源文件与 JEP 513 灵活构造器序言。
-  - 建立 `cargo fuzz` 目标与 `proptest` 可逆测试。
+  - 在 `tests/fuzz` 下维护模糊测试目标（例如 `cargo +nightly fuzz run --fuzz-dir tests/fuzz fuzz_lexer`），并建立 `proptest` 可逆测试。
 
 #### 显式 Non-Goals（M0 严禁涉足）
 - ❌ 不写持久化磁盘 Stub 缓存或全局 `StubIndex`

@@ -29,7 +29,7 @@ members = [
     "crates/jux_types",
     "crates/jux_vfs",
 ]
-exclude = ["fuzz", "editors/zed"]
+exclude = ["tests/fuzz", "editors/zed"]
 
 [workspace.package]
 version = "0.9.0"

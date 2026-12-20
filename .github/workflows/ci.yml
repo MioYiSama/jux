@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
+      - run: cargo check --locked --manifest-path tests/fuzz/Cargo.toml --bins
 
   dependency-health:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -78,13 +78,13 @@ jobs:
         with:
           toolchain: nightly-2026-11-01
       - run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
-      - run: cargo fuzz run "$FUZZ_TARGET" -- -max_total_time=60 -timeout=5
+      - run: cargo fuzz run --fuzz-dir tests/fuzz "$FUZZ_TARGET" -- -max_total_time=60 -timeout=5
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}/
+          path: tests/fuzz/artifacts/${{ matrix.target }}/
           if-no-files-found: ignore
 
   check:

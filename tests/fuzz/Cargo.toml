@@ -8,14 +8,25 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
-[dependencies]
+[workspace]
+
+[workspace.dependencies]
 libfuzzer-sys = "0.4"
-jux_base = { path = "../crates/jux_base" }
-jux_classfile = { path = "../crates/jux_classfile" }
-jux_lexer = { path = "../crates/jux_lexer" }
-jux_manifest = { path = "../crates/jux_manifest" }
-jux_maven = { path = "../crates/jux_maven" }
-jux_syntax = { path = "../crates/jux_syntax" }
+jux_base = { path = "../../crates/jux_base" }
+jux_classfile = { path = "../../crates/jux_classfile" }
+jux_lexer = { path = "../../crates/jux_lexer" }
+jux_manifest = { path = "../../crates/jux_manifest" }
+jux_maven = { path = "../../crates/jux_maven" }
+jux_syntax = { path = "../../crates/jux_syntax" }
+
+[dependencies]
+libfuzzer-sys.workspace = true
+jux_base.workspace = true
+jux_classfile.workspace = true
+jux_lexer.workspace = true
+jux_manifest.workspace = true
+jux_maven.workspace = true
+jux_syntax.workspace = true
 
 [[bin]]
 name = "fuzz_lexer"
