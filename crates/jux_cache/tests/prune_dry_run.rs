@@ -349,7 +349,7 @@ fn inventory_mixed_and_policy() -> io::Result<()> {
             ("build/v2".into(), (26, 9 * (5 + 32) + 8 * 9)),
             ("build/v1".into(), (1, 3)),
             ("build/unknown".into(), (1, 3)),
-            ("locks".into(), (10, 4)),
+            ("locks".into(), (1, 4)),
             ("staging".into(), (1, 5)),
             ("metadata".into(), (1, 4)),
             ("runtime".into(), (1, 2)),

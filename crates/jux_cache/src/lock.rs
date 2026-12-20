@@ -1,19 +1,21 @@
 use fs4::FileExt;
+use same_file::Handle;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// An exclusive cross-process lock, released when dropped.
+/// An exclusive cross-process lock, released and removed when dropped.
 #[derive(Debug)]
 pub struct FileLockGuard {
     file: File,
+    path: PathBuf,
 }
 
 impl FileLockGuard {
-    /// Locks a persistent hidden sibling of a project configuration file.
+    /// Locks a hidden sibling of a project configuration file.
     ///
     /// The parent must exist and is canonicalized so directory aliases share a lock.
-    /// The lock file remains on disk after the guard is dropped.
+    /// The lock file is removed when the guard is dropped.
     ///
     /// # Errors
     /// Returns filesystem or locking errors, including an invalid file name.
@@ -37,6 +39,8 @@ impl FileLockGuard {
 
     /// Creates and exclusively locks a separate lock file.
     ///
+    /// The lock file is removed when the guard is dropped.
+    ///
     /// # Errors
     /// Returns filesystem or locking errors.
     pub fn acquire(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -44,19 +48,38 @@ impl FileLockGuard {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        FileExt::lock(&file)?;
-        Ok(Self { file })
+        loop {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            FileExt::lock(&file)?;
+            let current = match Handle::from_path(path) {
+                Ok(current) => current,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let opened = Handle::from_file(file.try_clone()?)?;
+            if current == opened {
+                return Ok(Self {
+                    file,
+                    path: path.to_path_buf(),
+                });
+            }
+            // The previous holder unlinked this inode while releasing the lock.
+            // Retry against the current directory entry.
+        }
     }
 }
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
+        // Unlink while still holding the exclusive lock so a waiter that already
+        // opened this inode observes a path mismatch and retries instead of
+        // racing with a new lock file at the same path.
+        let _ = fs::remove_file(&self.path);
         let _ = FileExt::unlock(&self.file);
     }
 }

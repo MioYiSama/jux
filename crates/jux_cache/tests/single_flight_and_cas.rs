@@ -22,9 +22,24 @@ fn project_config_lock_blocks_aliases_but_not_other_destinations() -> io::Result
     );
     let other = FileLockGuard::acquire_project_config(root.path().join("other.toml"))?;
     drop(other);
+    assert!(
+        !root.path().join(".other.toml.write.lock").exists(),
+        "released lock files must be removed"
+    );
     drop(guard);
+    assert!(
+        !root.path().join(".jux.toml.write.lock").exists(),
+        "released lock files must be removed"
+    );
     FileExt::try_lock(&lock)?;
     FileExt::unlock(&lock)?;
+    let lockfile = FileLockGuard::acquire_project_config(root.path().join("jux.lock"))?;
+    assert!(root.path().join(".jux.lock.write.lock").is_file());
+    drop(lockfile);
+    assert!(
+        !root.path().join(".jux.lock.write.lock").exists(),
+        "released lock files must be removed"
+    );
     Ok(())
 }
 
