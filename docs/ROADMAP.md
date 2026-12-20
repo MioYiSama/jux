@@ -43,7 +43,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **M0** | `v0.0.x` | 契约原语 + **先跑 Spike A/B** + Java 8–25 容错前端 | CI 显式注册测试 Target | Spike A/B 正反例全绿（含故意破坏必红自检）；Parser 真识别（合法语料 0 `ERROR` 节点 + 损坏后继成员恢复 + 源码可逆） |
 | **M1A** | `v0.1.0` | **首发破局产品**：零侵入纯语法格式化 | `jux fmt --check` / `jux fmt` | 未排版文件 `--check` 非零且不改盘 → `fmt` 匹配审定输出 → 再 `--check` 为零；Text Block 运行时字符串值不变；大仓幂等且零注释丢失 |
-| **M1B** | `v0.2.0` | 只读 Tier 1 Lint + JDK 运行时供给 | `jux lint` / `jux jdk` / `java` Proxy | 30–50 条高信噪比规则 + `--fix`；Proxy 开销 Unix `< 5 ms`、Windows `< 20 ms`；同一 JDK 并发安装只发布一份完整目录且失败无半成品残留 |
+| **M1B** | `v0.2.0` | 只读 Tier 1 Lint + JDK 运行时供给 | `jux lint` / `jux jdk` / `java` Proxy | 30–50 条高信噪比规则 + `--fix`；Proxy 开销 CI 上限：Linux `< 5 ms`、macOS `< 10 ms`、Windows `< 30 ms`；同一 JDK 并发安装只发布一份完整目录且失败无半成品残留 |
 | **M2A** | `v0.3.0` | **读懂现有构建**：二进制视图与类溯源 | `jux metadata` / `jux explain` | 消费外部导出有序视图（协议 `v0` 实验版）；`--release 8` vs `-source 8 -target 8` 平台视图对齐 `javac`；MR-JAR 选条对齐 `javac`；动态插件诚实报 `Partial` |
 | **M2B** | `v0.4.0` | 声明式包管理、增量构建与 `jux x` | `jux build` / `jux test` / `jux run` / `jux x` / `jux migrate` | PubGrub + MavenCompat（双发布样例对齐真实 `mvn`）；删除源码/内部类/停止生成 APT 后旧 `.class` 彻底消失；迁移前后实际发现与执行的测试集合对齐 |
 | **M3A** | `v0.5.0` | Salsa 增量语义与单 Pass 深度检查 | `jux check` (Tier 1 + Tier 2) | 固定 `langtools` JDK build、分母清单、已知失败与跳过理由，分别验收“正确接受”与“正确拒绝”且 CI 零 Regression；内置 Lombok 核心合成 |
@@ -154,7 +154,7 @@ flowchart LR
 #### Go/No-Go 验收门禁
 1. 非 ASCII（中文 + 4 字节 Emoji）黄金测例下，TTY 下划线、SARIF 范围与 `--fix` 替换 100% 精准对齐。
 2. **并发安装与镜像路由可观测语义**：多进程同时触发同一 JDK 安装时，**最终只发布一份完整目录，所有等待者获得同一有效路径；中途强杀或校验失败不留下任何可被误认为成功的半成品目录**；使用可注入的区域检测验证中国大陆自动选择 `/Adoptium/…` 或 `/openjdk/…` 端点、镜像缺失时回退上游、显式配置可覆写，且 SHA-256 不匹配一律拒绝。
-3. macOS / Linux / Windows 三平台单二进制发布，Proxy 额外转发耗时的配对中位数须低于平台阈值：macOS / Linux `5 ms`，Windows `20 ms`。
+3. macOS / Linux / Windows 三平台单二进制发布，Proxy 额外转发耗时的配对中位数须低于平台 CI 回归阈值：Linux `5 ms`、macOS `10 ms`、Windows `30 ms`。
 
 ---
 

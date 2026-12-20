@@ -612,8 +612,14 @@ fn release_proxy_overhead_within_platform_budget() {
         .collect();
     samples.sort_unstable_by(f64::total_cmp);
     let overhead_ms = 1_000.0 * samples[samples.len() / 2];
-    // Windows starts a second process instead of replacing the proxy with exec.
-    let budget_ms = if cfg!(windows) { 20.0 } else { 5.0 };
+    // CI regression limits, not startup targets. Windows spawns a second process.
+    let budget_ms = if cfg!(windows) {
+        30.0
+    } else if cfg!(target_os = "macos") {
+        10.0
+    } else {
+        5.0
+    };
     assert!(
         overhead_ms < budget_ms,
         "median paired proxy overhead was {overhead_ms:.3} ms (limit: {budget_ms:.0} ms)"

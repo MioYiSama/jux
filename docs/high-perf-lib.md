@@ -14,7 +14,7 @@
 ### 1. 全局分配器：`tikv-jemallocator` (Unix) + `mimalloc` (Windows) 作为默认基线，`snmalloc-rs` 降级为 M3B/M4 压测候选
 
 `jux` 存在两类截然不同的工作负载：
-- **短命批处理 CLI（`jux fmt` / `jux lint` / Hardlink Proxy）**：追求极低冷启动开销（`< 15ms`，Proxy：Unix `< 5 ms`、Windows `< 20 ms`）和低初始 RSS；
+- **短命批处理 CLI（`jux fmt` / `jux lint` / Hardlink Proxy）**：追求极低冷启动开销（`< 15ms`，Proxy 优化目标：Unix `< 5 ms`、Windows `< 20 ms`）和低初始 RSS。Proxy 的 CI 回归阈值按配对中位数判定：Linux `< 5 ms`、macOS `< 10 ms`、Windows `< 30 ms`；
 - **长驻交互进程（`jux lsp` + Salsa + Rayon）**：MainLoop 写入新 Revision，Rayon Worker 产生大量 `GreenNode` / `BodyHir` / `InferenceResult`，旧快照淘汰时存在**高频跨线程释放小对象**与长驻 RSS 归还 OS 的双重要求（目标 `< 200 MB` RSS）。
 
 | 分配器 | 优势 | 隐性代价与风险 | 审慎结论 |
