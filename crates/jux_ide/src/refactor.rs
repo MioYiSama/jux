@@ -571,6 +571,235 @@ mod tests {
             assert!(extract_statements(ctx, range).is_none());
         });
     }
+
+    fn apply_action(source: &str, action: &Action, file: jux_base::FileId) -> String {
+        let mut edits: Vec<_> = action
+            .edits
+            .iter()
+            .filter(|(edit_file, _)| *edit_file == file)
+            .map(|(_, edit)| edit)
+            .collect();
+        edits.sort_by_key(|edit| edit.range.start());
+        let mut output = source.to_owned();
+        for edit in edits.into_iter().rev() {
+            let start = edit.range.start().as_usize();
+            let end = edit.range.end().as_usize();
+            assert!(
+                output.is_char_boundary(start) && output.is_char_boundary(end) && start <= end,
+                "edit range {start}..{end} is valid"
+            );
+            output.replace_range(start..end, &edit.text);
+        }
+        output
+    }
+
+    fn refactor_and_check(
+        source: &str,
+        selected: &str,
+        run: fn(&Context<'_>, Utf8Range) -> Option<Action>,
+    ) -> Option<(Action, String)> {
+        let mut host = AnalysisHost::default();
+        let module = host.add_module(CompilationView::default());
+        let file = host.add_file(module, "Example.java".into(), Arc::from(source));
+        let (action, rewritten) = {
+            let snapshot = host.snapshot();
+            let session = snapshot.session();
+            let archives = HashMap::new();
+            let ctx = Context {
+                session: &session,
+                file,
+                index: None,
+                archives: &archives,
+                cache: Path::new("."),
+            };
+            let start = source.find(selected).expect("selection appears in source");
+            let range = Utf8Range::new(
+                Utf8Offset::try_from_usize(start).expect("small source"),
+                Utf8Offset::try_from_usize(start + selected.len()).expect("small source"),
+            );
+            let action = run(&ctx, range)?;
+            let rewritten = apply_action(source, &action, file);
+            (action, rewritten)
+        };
+        host.update_file(file, Arc::from(rewritten.as_str()));
+        let snapshot = host.snapshot();
+        let session = snapshot.session();
+        let report = session.check_file(file);
+        assert!(
+            report.parse.ok(),
+            "rewritten source failed to parse:\n{rewritten}"
+        );
+        assert!(
+            report.diagnostics.is_empty(),
+            "rewritten source produced diagnostics:\n{rewritten}\n{:?}",
+            report.diagnostics
+        );
+        Some((action, rewritten))
+    }
+
+    #[test]
+    fn disjoint_sibling_blocks_resolve_to_the_in_scope_local() {
+        let method_source = "class A {\n  String m() {\n    { int x = 1; }\n    { String x = \"ok\"; return x + \"!\"; }\n  }\n}";
+        let (action, _) = refactor_and_check(method_source, "x + \"!\"", extract_method)
+            .expect("extract_method is offered");
+        let inserted = &action.edits[1].1.text;
+        assert!(
+            inserted.contains("private String extracted(String x)"),
+            "{inserted}"
+        );
+
+        let local_source = "class A {\n  String m() {\n    { int x = 1; }\n    {\n      String x = \"ok\";\n      return x + \"!\";\n    }\n  }\n}";
+        let (_, rewritten) = refactor_and_check(local_source, "x + \"!\"", extract_local)
+            .expect("extract_local is offered");
+        assert!(
+            rewritten.contains("final var value = x + \"!\";"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("return value;"), "{rewritten}");
+
+        let statements_source = "class A {\n  String m() {\n    { int x = 1; }\n    {\n      String x = \"ok\";\n      x = x + \"!\";\n      return x;\n    }\n  }\n}";
+        let (action, rewritten) =
+            refactor_and_check(statements_source, "x = x + \"!\";", extract_statements)
+                .expect("extract_statements is offered");
+        let inserted = &action.edits[1].1.text;
+        assert!(
+            inserted.contains("private String extracted(String x)"),
+            "{inserted}"
+        );
+        assert!(rewritten.contains("x = extracted(x);"), "{rewritten}");
+    }
+
+    #[test]
+    fn annotated_and_final_locals_keep_declared_type() {
+        for declaration in ["@Deprecated String x = \"ok\";", "final String x = \"ok\";"] {
+            let source = format!(
+                "class A {{\n  String m() {{\n    {declaration}\n    return x + \"!\";\n  }}\n}}"
+            );
+            let (action, rewritten) = refactor_and_check(&source, "x + \"!\"", extract_method)
+                .unwrap_or_else(|| panic!("extract_method is offered for `{declaration}`"));
+            let inserted = &action.edits[1].1.text;
+            assert!(
+                inserted.contains("private String extracted(String x)"),
+                "{declaration}: {inserted}"
+            );
+            let (_, rewritten_local) = refactor_and_check(&source, "x + \"!\"", extract_local)
+                .unwrap_or_else(|| panic!("extract_local is offered for `{declaration}`"));
+            assert!(
+                rewritten_local.contains("final var value = x + \"!\";"),
+                "{declaration}: {rewritten_local}"
+            );
+            assert!(
+                rewritten.contains("extracted(x)"),
+                "{declaration}: {rewritten}"
+            );
+        }
+
+        let annotated_source = "class A {\n  String m() {\n    @Deprecated String x = \"ok\";\n    x = x + \"!\";\n    return x;\n  }\n}";
+        let (action, _) =
+            refactor_and_check(annotated_source, "x = x + \"!\";", extract_statements)
+                .expect("extract_statements is offered for an annotated local");
+        assert!(
+            action.edits[1]
+                .1
+                .text
+                .contains("private String extracted(String x)"),
+            "{}",
+            action.edits[1].1.text
+        );
+    }
+
+    #[test]
+    fn control_flow_bindings_are_rejected_conservatively() {
+        let method_cases = [
+            (
+                "class A {\n  String m(java.util.List<String> list) {\n    for (String x : list) {\n      return x + \"!\";\n    }\n    return \"\";\n  }\n}",
+                "x + \"!\"",
+            ),
+            (
+                "class A {\n  String m(Object o) {\n    if (o instanceof String s) {\n      return s + \"!\";\n    }\n    return \"\";\n  }\n}",
+                "s + \"!\"",
+            ),
+            (
+                "class A {\n  String m() {\n    try {\n      return \"\";\n    } catch (RuntimeException e) {\n      return e + \"!\";\n    }\n  }\n}",
+                "e + \"!\"",
+            ),
+        ];
+        for (source, selection) in method_cases {
+            assert!(
+                refactor_and_check(source, selection, extract_method).is_none(),
+                "extract_method must reject untyped binding for `{selection}`"
+            );
+            assert!(
+                refactor_and_check(source, selection, extract_local).is_some(),
+                "extract_local does not need the binding type for `{selection}`"
+            );
+        }
+
+        let statement_cases = [
+            (
+                "class A {\n  String m(java.util.List<String> list) {\n    for (String x : list) {\n      x = x + \"!\";\n    }\n    return \"\";\n  }\n}",
+                "x = x + \"!\";",
+            ),
+            (
+                "class A {\n  String m(Object o) {\n    if (o instanceof String s) {\n      s = s + \"!\";\n    }\n    return \"\";\n  }\n}",
+                "s = s + \"!\";",
+            ),
+            (
+                "class A {\n  String m() {\n    try {\n      return \"\";\n    } catch (RuntimeException e) {\n      e = null;\n      return \"\";\n    }\n  }\n}",
+                "e = null;",
+            ),
+        ];
+        for (source, selection) in statement_cases {
+            assert!(
+                refactor_and_check(source, selection, extract_statements).is_none(),
+                "extract_statements must reject untyped binding for `{selection}`"
+            );
+        }
+    }
+
+    #[test]
+    fn var_initializer_infers_root_expression_type() {
+        let method_source = "class Box {\n  String get(int i) { return \"ok\"; }\n}\nclass A {\n  String m(Box b) {\n    var x = b.get(0);\n    return x + \"!\";\n  }\n}";
+        let (action, _) = refactor_and_check(method_source, "x + \"!\"", extract_method)
+            .expect("extract_method is offered for a var local");
+        let inserted = &action.edits[1].1.text;
+        assert!(
+            inserted.contains("private String extracted(String x)"),
+            "{inserted}"
+        );
+        assert!(!inserted.contains("Box x"), "{inserted}");
+
+        let statements_source = "class List {\n  String get(int i) { return \"ok\"; }\n}\nclass A {\n  String m(List list) {\n    var x = list.get(0);\n    x = x + \"!\";\n    return x;\n  }\n}";
+        let (action, _) =
+            refactor_and_check(statements_source, "x = x + \"!\";", extract_statements)
+                .expect("extract_statements is offered for a var local");
+        let inserted = &action.edits[1].1.text;
+        assert!(
+            inserted.contains("private String extracted(String x)"),
+            "{inserted}"
+        );
+        assert!(inserted.contains("return x;"), "{inserted}");
+
+        let (_, rewritten) = refactor_and_check(method_source, "x + \"!\"", extract_local)
+            .expect("extract_local is offered for a var local");
+        assert!(
+            rewritten.contains("final var value = x + \"!\";"),
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn rejects_selections_containing_local_declarations() {
+        let source = "class A {\n  String m() {\n    String x = \"ok\";\n    x = x + \"!\";\n    return x;\n  }\n}";
+        assert!(
+            refactor_and_check(
+                source,
+                "String x = \"ok\";\n    x = x + \"!\";",
+                extract_statements
+            )
+            .is_none()
+        );
+    }
 }
 
 #[cfg(test)]

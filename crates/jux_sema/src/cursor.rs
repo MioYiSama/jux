@@ -7,7 +7,10 @@ use jux_classfile::platform::{PlatformBackend, PlatformCatalog, PlatformLookup};
 use jux_db::{CompilationView, SourceDatabase, file_decl_shape, file_source_map};
 use jux_hir::{BodyHir, BodyId, bytecode_class_data, lower_body_hir};
 use jux_stub::{BodyAnchor, DeclSourceMap, FileDeclShape, TypeDeclShape};
-use jux_syntax::{Parse, SyntaxKind};
+use jux_syntax::{
+    Parse, SyntaxKind,
+    ast::{self, AstNode},
+};
 use jux_types::{BodyInferenceResult, infer_body};
 
 use crate::{AnalysisSession, NavigationTarget};
@@ -168,11 +171,17 @@ impl AnalysisSession<'_> {
                     .find(|token| token.kind() == SyntaxKind::Ident)
                 {
                     let inferred = if ty == "var" {
-                        inference
-                            .expr_types
-                            .iter()
-                            .find(|(range, _, _)| decl.text_range().contains_range(*range))
-                            .map_or_else(|| ty.clone(), |(_, ty, _)| ty.clone())
+                        decl.children()
+                            .find(|child| ast::Expr::can_cast(child.kind()))
+                            .and_then(|initializer| {
+                                inference
+                                    .expr_types
+                                    .iter()
+                                    .rev()
+                                    .find(|(range, _, _)| *range == initializer.text_range())
+                                    .map(|(_, ty, _)| ty.clone())
+                            })
+                            .unwrap_or_else(|| ty.clone())
                     } else {
                         ty.clone()
                     };
