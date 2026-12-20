@@ -423,6 +423,7 @@ pub(crate) fn parse_ancestor_config(text: &str) -> Result<Option<LintConfig>> {
 }
 
 pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
+    let _span = jux_base::trace::span("cli", "lint");
     if args.list_rules {
         let mut output = io::stdout().lock();
         for rule in jux_lint::rules() {

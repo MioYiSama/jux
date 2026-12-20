@@ -261,6 +261,7 @@ pub(crate) fn write_compiler_diagnostic(
 }
 
 pub(crate) fn run(args: &BuildArgs) -> Result<ExitCode> {
+    let _span = jux_base::trace::span("cli", "build");
     let build = execute(
         pkg_cmd::workspace()?,
         &args.options,

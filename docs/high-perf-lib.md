@@ -106,8 +106,9 @@
 
 ### 5. 分配计数与火焰图门禁（让性能优化可证伪）
 
-- 微基准优先使用 **`divan`**（内置 `AllocProfiler` 可直接统计每次解析/格式化/索引的精确分配次数与字节数，天然呼应不变量 7）；
-- 长驻内存剖析在 Linux/macOS 下结合 `tikv-jemallocator` 的 `prof` 能力与 `JUX_TRACE_CHROME`（`tracing-chrome`）输出 Perfetto 火焰图；
+- 微基准优先使用 **`divan`**（内置 `AllocProfiler` 可直接统计每次解析/格式化/索引的精确分配次数与字节数，天然呼应不变量 7）；当前已提供四个基准目标：`jux_classfile` 的 `classfile_bench`、`jux_syntax` 的 `syntax_bench`、`jux_fmt` 的 `fmt_bench`、`jux_sema` 的 `sema_bench`，用 `cargo bench -p <crate> --bench <bench>` 运行（`classfile_bench` 需 `JAVA_HOME` 指向 JDK 21 或 25）；
+- 内置追踪已由 `jux_base::trace` 以**零第三方依赖**实现：`JUX_TRACE_CHROME=<path>` 输出可被 Perfetto / `chrome://tracing` 打开的 `{"traceEvents":[...]}` JSON（完整事件 `"ph":"X"`），在 `proxy::try_dispatch_argv0()` 与 `Cli::parse()` 之后初始化、退出时刷新；当前覆盖 `cli` 粗粒度 span 与 `fmt`/`lint`/`check`/`build`/`lsp` 子命令 span，尚未引入 `tracing` / `tracing-chrome` 依赖；更细粒度的 `tracing` 阶段打点（`stub`、`classfile_index`、`resolve`、`salsa_query`、`javacd` 等）属于 M4（`v1.0.0`）计划工作；
+- 长驻内存剖析可在 Linux/macOS 下结合 `tikv-jemallocator` 的 `prof` 能力与上述 `JUX_TRACE_CHROME` 输出做进一步评估；
 - CI 定期运行 `cargo tree --duplicates`、`cargo deny`、`cargo audit`、`cargo udeps`，守住二进制体积与增量编译时间。
 
 ---

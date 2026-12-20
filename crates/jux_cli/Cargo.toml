@@ -39,6 +39,8 @@ serde_json.workspace = true
 similar.workspace = true
 tempfile.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
+zip.workspace = true
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 tikv-jemallocator.workspace = true
@@ -49,5 +51,4 @@ windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 url.workspace = true
-zip.workspace = true
 

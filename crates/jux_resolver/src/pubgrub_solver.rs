@@ -68,6 +68,7 @@ struct Provider<'a> {
     roots: &'a [Dependency],
     management: &'a [jux_maven::Dependency],
     compile: bool,
+    target_release: Option<u16>,
 }
 
 impl Provider<'_> {
@@ -154,18 +155,22 @@ impl Provider<'_> {
             coord = relocation;
             pom = self.poms.resolve(&coord)?;
         }
-        let (dependencies, constraints, capabilities) =
-            crate::solver::gradle_variant(self.poms.repository(), &coord, self.compile)?
-                .map_or_else(
-                    || (pom.dependencies, Vec::new(), Vec::new()),
-                    |variant| {
-                        (
-                            variant.dependencies,
-                            variant.constraints,
-                            variant.capabilities,
-                        )
-                    },
-                );
+        let (dependencies, constraints, capabilities) = crate::solver::gradle_variant(
+            self.poms.repository(),
+            &coord,
+            self.compile,
+            self.target_release,
+        )?
+        .map_or_else(
+            || (pom.dependencies, Vec::new(), Vec::new()),
+            |variant| {
+                (
+                    variant.dependencies,
+                    variant.constraints,
+                    variant.capabilities,
+                )
+            },
+        );
         let mut requirements = self.constraints(dependencies, true, inherited)?;
         // A constraint must not install an artifact. An installed artifact pins the
         // corresponding virtual package to its own version; otherwise absence is valid.
@@ -276,12 +281,14 @@ pub(crate) fn solve(
     roots: &[Dependency],
     management: &[jux_maven::Dependency],
     compile: bool,
+    target_release: Option<u16>,
 ) -> Result<BTreeMap<String, String>, ResolveError> {
     let provider = Provider {
         poms,
         roots,
         management,
         compile,
+        target_release,
     };
     match pubgrub::resolve(&provider, Package::Root, Choice::Absent) {
         Ok(solution) => Ok(solution

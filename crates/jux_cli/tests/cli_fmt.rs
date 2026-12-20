@@ -1028,3 +1028,50 @@ class App {
         "inner .editorconfig root=true must truncate outer .editorconfig (no CRLF, 2 spaces) while preserving outer jux.toml"
     );
 }
+
+#[test]
+fn cli_trace_chrome_emits_valid_perfetto_json() {
+    let tmp = TempDir::new().expect("tempdir");
+    let file = tmp.path().join("Hello.java");
+    fs::write(&file, GOLDEN_JAVA).expect("write fixture");
+    let trace_path = tmp.path().join("trace.json");
+
+    let output = Command::new(JUX_BIN)
+        .args(["fmt", "--check"])
+        .arg(&file)
+        .env("JUX_TRACE_CHROME", &trace_path)
+        .output()
+        .expect("run jux fmt --check with tracing");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "traced fmt run failed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bytes = fs::read(&trace_path).expect("read trace file");
+    let document: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("trace must be valid JSON");
+    let events = document
+        .get("traceEvents")
+        .and_then(serde_json::Value::as_array)
+        .expect("traceEvents array");
+    assert!(
+        !events.is_empty(),
+        "trace must contain at least one event: {document:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.get("ph").and_then(serde_json::Value::as_str) == Some("X")
+                && event.get("ts").is_some_and(serde_json::Value::is_u64)
+                && event.get("dur").is_some_and(serde_json::Value::is_u64)
+        }),
+        "expected a complete event with numeric ts/dur: {document:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.get("name").and_then(serde_json::Value::as_str) == Some("fmt")),
+        "expected the fmt phase span: {document:?}"
+    );
+}

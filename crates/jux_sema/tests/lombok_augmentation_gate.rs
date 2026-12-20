@@ -1,9 +1,20 @@
 //! Java and Lombok members must be resolvable, not merely free of diagnostics.
 
 use jux_base::Utf8Offset;
-use jux_sema::{AnalysisHost, CompilationView, NavigationTarget};
+use jux_diagnostics::Severity;
+use jux_sema::{AnalysisHost, CompilationView, FileSemanticReport, NavigationTarget};
 use jux_syntax::ast::{AstNode, CallExpr};
 use std::sync::Arc;
+
+fn analyze_lombok(source: &str) -> FileSemanticReport {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView {
+        lombok: true,
+        ..CompilationView::default()
+    });
+    let file = host.add_file(module, "GenericLombok.java".into(), Arc::from(source));
+    host.snapshot().session().check_file(file)
+}
 
 #[test]
 fn spring_lombok_members_and_hierarchical_configuration() {
@@ -62,6 +73,73 @@ fn spring_lombok_members_and_hierarchical_configuration() {
         .find(|c| c.syntax().to_full_string().contains("getName"))
         .expect("getter call");
     assert!(session.resolve_call(file, &call).is_some());
+}
+
+#[test]
+fn generic_lombok_builder_and_static_factory_infer_type_arguments() {
+    let source = "\
+import java.util.List;
+import java.util.Map;
+@Data @Builder class Page<T> {
+    private T item;
+    @Singular private List<Map<String, T>> records;
+}
+@Value(staticConstructor = \"of\") class Box<T> { private T value; }
+class Use {
+    void f() {
+        Page<String> p = Page.<String>builder().item(\"ok\").record(Map.of(\"k\", \"v\")).build();
+        String s = p.getItem();
+        Box<String> box = Box.of(\"x\");
+        String v = box.getValue();
+    }
+}";
+    let report = analyze_lombok(source);
+    assert!(report.parse.ok(), "{:?}", report.parse.errors());
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+
+    let negative = source
+        .replace("String s = p.getItem();", "Integer bad = p.getItem();")
+        .replace(
+            "Box<String> box = Box.of(\"x\");",
+            "Box<Integer> box = Box.of(\"x\");",
+        );
+    let report = analyze_lombok(&negative);
+    let mismatches: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.severity == Severity::Error && d.code.as_str() == "type/incompatible-assignment"
+        })
+        .collect();
+    assert!(
+        mismatches
+            .iter()
+            .any(|d| d.message == "cannot assign String to Integer"),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        mismatches
+            .iter()
+            .any(|d| d.message == "cannot assign Box<String> to Box<Integer>"),
+        "{:?}",
+        report.diagnostics
+    );
+
+    let wrong_argument = source.replace(
+        "Page.<String>builder().item(\"ok\")",
+        "Page.<String>builder().item(42)",
+    );
+    let report = analyze_lombok(&wrong_argument);
+    assert!(
+        report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && d.code.as_str() == "type/no-applicable-overload"
+                && d.message.contains("item")
+        }),
+        "{:?}",
+        report.diagnostics
+    );
 }
 
 #[test]

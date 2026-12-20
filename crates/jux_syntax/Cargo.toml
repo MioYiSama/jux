@@ -18,4 +18,9 @@ smol_str.workspace = true
 triomphe.workspace = true
 
 [dev-dependencies]
+divan.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "syntax_bench"
+harness = false

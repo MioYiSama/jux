@@ -1,18 +1,22 @@
 use crate::{CompileDiagnostic, CompileJob, CompileOutcome, DiagnosticKind};
-use jux_base::{LineIndex, Utf16Offset, Utf16Range};
+use jux_base::{LineIndex, Utf8Offset, Utf8Range};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn token_range(path: &Path, line: usize, column: usize) -> Option<jux_base::Utf8Range> {
-    let source = std::fs::read_to_string(path).ok()?;
-    let source_line = source.lines().nth(line.checked_sub(1)?)?;
+fn token_range(source: &str, index: &LineIndex, line: usize, column: usize) -> Option<Utf8Range> {
+    let line = u32::try_from(line.checked_sub(1)?).ok()?;
+    let line_range = index.line_range(line)?;
+    let line_start = line_range.start().as_u32() as usize;
+    let line_end = line_range.end().as_u32() as usize;
+    let source_line = source.get(line_start..line_end)?;
     let target = column.checked_sub(1)?;
     let mut visual = 0;
     let mut byte = 0;
-    for (index, ch) in source_line.char_indices() {
+    for (offset, ch) in source_line.char_indices() {
         if visual >= target {
-            byte = index;
+            byte = offset;
             break;
         }
         visual += if ch == '\t' {
@@ -20,7 +24,7 @@ fn token_range(path: &Path, line: usize, column: usize) -> Option<jux_base::Utf8
         } else {
             ch.len_utf16()
         };
-        byte = index + ch.len_utf8();
+        byte = offset + ch.len_utf8();
     }
     let suffix = source_line.get(byte..)?;
     let mut chars = suffix.chars();
@@ -34,16 +38,11 @@ fn token_range(path: &Path, line: usize, column: usize) -> Option<jux_base::Utf8
         Some(ch) if !ch.is_whitespace() => ch.len_utf8(),
         _ => 0,
     };
-    let prefix: usize = source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(|s| s.encode_utf16().count())
-        .sum();
-    let start = prefix + source_line[..byte].encode_utf16().count();
-    let end = start + suffix[..token_bytes].encode_utf16().count();
-    LineIndex::new(&source).utf16_range_to_utf8(Utf16Range::new(
-        Utf16Offset::new(u32::try_from(start).ok()?),
-        Utf16Offset::new(u32::try_from(end).ok()?),
+    let start = line_start.checked_add(byte)?;
+    let end = start.checked_add(token_bytes)?;
+    Some(Utf8Range::new(
+        Utf8Offset::new(u32::try_from(start).ok()?),
+        Utf8Offset::new(u32::try_from(end).ok()?),
     ))
 }
 
@@ -62,6 +61,7 @@ fn source_path(path: &Path, cwd: Option<&Path>, sources: &[PathBuf]) -> Option<P
 }
 
 fn diagnostics(text: &str, cwd: Option<&Path>, sources: &[PathBuf]) -> Vec<CompileDiagnostic> {
+    let mut files: HashMap<PathBuf, Option<(String, LineIndex)>> = HashMap::new();
     let mut result = Vec::new();
     for line in text.lines() {
         let Some((prefix, body)) = line.split_once(": compiler.") else {
@@ -90,9 +90,18 @@ fn diagnostics(text: &str, cwd: Option<&Path>, sources: &[PathBuf]) -> Vec<Compi
             DiagnosticKind::Other
         };
         let path = source_path(Path::new(path), cwd, sources);
-        let range = path
-            .as_deref()
-            .and_then(|path| token_range(path, number, column));
+        let range = path.as_ref().and_then(|path| {
+            let (source, index) = files
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    std::fs::read_to_string(path).ok().map(|source| {
+                        let index = LineIndex::new(&source);
+                        (source, index)
+                    })
+                })
+                .as_ref()?;
+            token_range(source, index, number, column)
+        });
         result.push(CompileDiagnostic {
             path,
             kind,
@@ -157,6 +166,36 @@ mod tests {
             ))
         );
         assert_eq!(result[0].code, "javac/compiler.err.cant.resolve");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_diagnostics_cache_source_and_convert_later_lines() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Example.java");
+        let source = "class A {\n  中bad bad;\n  bad\n}\n";
+        std::fs::write(&path, source)?;
+        let text = format!(
+            "{}:2:4: compiler.err.cant.resolve: bad\n{}:3:3: compiler.err.cant.resolve: bad\n",
+            path.display(),
+            path.display()
+        );
+        let result = diagnostics(&text, None, &[]);
+        assert_eq!(result.len(), 2);
+        let first = result[0]
+            .range
+            .ok_or_else(|| io::Error::other("missing range"))?;
+        assert_eq!(
+            &source[first.start().as_u32() as usize..first.end().as_u32() as usize],
+            "bad"
+        );
+        let second = result[1]
+            .range
+            .ok_or_else(|| io::Error::other("missing range"))?;
+        assert_eq!(
+            &source[second.start().as_u32() as usize..second.end().as_u32() as usize],
+            "bad"
+        );
         Ok(())
     }
 }

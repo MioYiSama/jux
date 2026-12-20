@@ -33,7 +33,7 @@
 | **哈希、集合与无锁缓存** | `blake3`、`sha2`、`rustc-hash`、`foldhash`、`indexmap`、`arc-swap`、`papaya` | 整型键用 `FxHashMap`，字符串/外部键用 `foldhash`；影响 `ActionKey`/ABI/锁文件/诊断顺序的一律 `IndexMap`/`BTreeMap`；`arc-swap`/`papaya` 仅用于不可变内容寻址物理档案缓存 |
 | **序列化、目录与压缩** | `serde`、`toml`、`serde_json`、`quick-xml`、`flate2`（`zlib-rs`）、`tar`、`zip`（仅写入）、`ignore`、`bumpalo` | `jux_classfile` 用 `memmap2` + 自研只读 ZIP/ZIP64 Central Directory + 无锁并行 `flate2(zlib-rs)` 绕开 `zip::ZipArchive` `&mut self` 串行锁；`bumpalo` 用于 `jux_fmt` 单文件 Doc IR Arena；`ignore` 用于 `fmt`/`lint` 并发遍历 |
 | **文件系统与协议** | `fs4`（或 MSRV 1.89+ `std::fs::File::lock`）、`reflink-copy`、`lsp-server` + `lsp-types`、`notify` | 跨进程安装单飞锁、CoW 零拷贝兜底、纯 `crossbeam-channel` 零 Tokio LSP（`sonic-rs` 仅待 M4 火焰图证实后评估） |
-| **CLI 与诊断** | `clap`、自研轻量 TTY/SARIF 渲染器（`jux_diagnostics`）、`tracing` | 工业级 CLI 参数体验、非 ASCII 精准渲染与 `JUX_TRACE_CHROME` 结构化火焰图 |
+| **CLI 与诊断** | `clap`、自研轻量 TTY/SARIF 渲染器（`jux_diagnostics`）、`jux_base::trace`（零第三方依赖的 Chrome Trace 记录器） | 工业级 CLI 参数体验、非 ASCII 精准渲染与 `JUX_TRACE_CHROME` 粗粒度事件追踪；`tracing` 细粒度阶段埋点留待 M4 评估 |
 | **测试与基准** | `insta`（快照）、`proptest`（属性）、`divan`（含 `AllocProfiler`） / `criterion`（基准） | 全面覆盖 CST、Formatter、诊断输出、精确分配计数与吞吐回归 |
 | **插件沙箱** | `wasmtime`（独立可选轨道 feature） | 支持 Fuel 计费与内存硬上限的工业级 WASM 运行时 |
 
@@ -51,8 +51,9 @@
    - 全代码库仅在经过性能实证的极窄边界允许 `unsafe`（典型如 `jux_classfile` 对不可变只读 CAS JAR / `jimage` 的 `mmap` 封装，或 `jux_syntax` 底层连续字节缓冲区优化）；
    - 每个 `unsafe` 块必须附带完整 `// SAFETY:` 不变量证明，并作为独立子模块暴露 100% 安全 API；所有含 `unsafe` 的纯内存逻辑均需通过 **Miri** 检查。
 4. **内置可观测性与性能剖析**：
-   - 全链路通过 `tracing` 打点关键阶段耗时（`parse`、`stub`、`classfile_index`、`resolve`、`salsa_query`、`javacd`）；
-   - 所有命令支持 `JUX_TRACE_CHROME=trace.json` 导出 Chrome Trace / Perfetto 火焰图，让开发者与维护者一眼定位慢查询或慢模块。
+   - 已实现（`jux_base::trace`，零第三方依赖；未启用时每次 `span` 仅一次原子读、无分配无锁）：设置 `JUX_TRACE_CHROME=<path>` 后记录 Chrome Trace Event JSON `{"traceEvents":[...]}`，事件为完整 span（`"ph":"X"`），可直接由 Perfetto / `chrome://tracing` 打开；`jux_cli` 在 `proxy::try_dispatch_argv0()` 与 `Cli::parse()` 之后初始化追踪并在退出时刷新收尾（初始化失败报错并以 2 退出，刷新失败输出警告并以 2 退出）。当前覆盖 `main.rs` 的 `cli` 粗粒度 span（所有命令）以及 `fmt`、`lint`、`check`、`build`、`lsp` 子命令各自 span；argv0 Proxy 路径与 `clap` 解析阶段不产生追踪。
+   - 已实现微基准：`divan` 基准目标包括 `jux_classfile/classfile_bench`、`jux_syntax/syntax_bench`、`jux_fmt/fmt_bench`、`jux_sema/sema_bench`，通过 `cargo bench -p <crate> --bench <bench>` 运行（`classfile_bench` 需 `JAVA_HOME` 指向 JDK 21 或 25）。
+   - 尚未实现（计划 M4 / `v1.0.0`）：引入 `tracing` 对关键阶段打点（`parse`、`stub`、`classfile_index`、`resolve`、`salsa_query`、`javacd`）并基于这些细粒度 span 定位慢查询或慢模块；当前未引入 `tracing` / `tracing-chrome` 依赖。
 
 ---
 

@@ -5,7 +5,7 @@ use jux_base::FileId;
 use jux_sema::{AnalysisHost, CompilationViewInput};
 use notify::{RecursiveMode, Watcher};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -30,6 +30,10 @@ pub(crate) fn build_file(path: &Path) -> bool {
                 | "lombok.config"
         )
     )
+}
+
+pub(crate) fn java_source_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "java")
 }
 
 pub(crate) struct Project {
@@ -108,28 +112,105 @@ impl Project {
         self.files.insert(path.to_owned(), file);
         file
     }
+    pub(crate) fn sync_disk_java(&mut self, raw_path: &Path, open_docs: &HashSet<PathBuf>) -> bool {
+        let path = normalize(raw_path);
+        if open_docs.contains(&path) {
+            return false;
+        }
+        if path.is_file() {
+            if !java_source_file(&path) && !self.files.contains_key(&path) {
+                return false;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                return false;
+            };
+            if u32::try_from(text.len()).is_err() {
+                return false;
+            }
+            if let Some(&id) = self.files.get(&path) {
+                let unchanged = {
+                    let snapshot = self.host.snapshot();
+                    snapshot.session().text(id) == text.as_str()
+                };
+                if unchanged {
+                    return false;
+                }
+                self.host.update_file(id, text.into());
+                return true;
+            }
+            let Some((_, module)) = self
+                .roots
+                .iter()
+                .filter(|(root, _)| path.starts_with(root))
+                .max_by_key(|(root, _)| root.components().count())
+            else {
+                return false;
+            };
+            let Ok(id) = self.host.try_add_file(*module, path.clone(), text.into()) else {
+                return false;
+            };
+            self.files.insert(path, id);
+            return true;
+        }
+        if let Some(id) = self.files.remove(&path) {
+            self.host.remove_file(id);
+            return true;
+        }
+        if java_source_file(&path) {
+            return false;
+        }
+        let removed: Vec<_> = self
+            .files
+            .keys()
+            .filter(|existing| {
+                existing.starts_with(&path) && !open_docs.contains(*existing) && !existing.is_file()
+            })
+            .cloned()
+            .collect();
+        let mut changed = false;
+        for existing in removed {
+            if let Some(id) = self.files.remove(&existing) {
+                self.host.remove_file(id);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 pub(crate) struct Loaded {
     pub(crate) sequence: u64,
     pub(crate) project: Result<Project, String>,
 }
+pub(crate) enum WatchEvent {
+    BuildFile,
+    JavaFiles(Vec<PathBuf>),
+}
 pub(crate) struct Reload {
     triggers: Sender<(u64, bool)>,
-    pub(crate) changes: Receiver<()>,
+    pub(crate) changes: Receiver<WatchEvent>,
     pub(crate) loaded: Receiver<Loaded>,
     pub(crate) sequence: u64,
     _watch: Option<notify::RecommendedWatcher>,
 }
 impl Reload {
     pub(crate) fn new(config: &ServerConfig, loader: Arc<dyn WorkspaceLoader>) -> Self {
-        let (events, changes) = crossbeam_channel::bounded(1);
+        let (events, changes) = unbounded::<WatchEvent>();
         let watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if let Ok(event) = event
-                && !event.kind.is_access()
-                && event.paths.iter().any(|p| build_file(p))
-            {
-                let _ = events.try_send(());
+            let Ok(event) = event else { return };
+            if event.kind.is_access() {
+                return;
+            }
+            if event.paths.iter().any(|path| build_file(path)) {
+                let _ = events.send(WatchEvent::BuildFile);
+            }
+            let java: Vec<_> = event
+                .paths
+                .into_iter()
+                .filter(|path| java_source_file(path) || !path.exists())
+                .collect();
+            if !java.is_empty() {
+                let _ = events.send(WatchEvent::JavaFiles(java));
             }
         })
         .and_then(|mut w| {

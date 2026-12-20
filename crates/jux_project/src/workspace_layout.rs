@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use jux_base::{PlatformApiMode, ReleaseTarget};
-use jux_sema::{CompilationView, SourceVisibility};
+use jux_base::{CompilationView, PlatformApiMode, ReleaseTarget, SourceVisibility};
 
 use crate::model::{
     BuildSystemKind, CompletenessStatus, ModuleModel, ProjectError, ProjectModel, SearchPathEntry,

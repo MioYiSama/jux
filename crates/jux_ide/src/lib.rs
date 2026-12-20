@@ -22,6 +22,7 @@ use jux_stub::{IdentifierFilter, StubIndex};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Features available at this revision, independent of model completeness.
@@ -37,10 +38,10 @@ pub enum ReadinessStage {
 }
 
 /// Reverse lookup data shared by concurrent requests.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Index {
     /// Searchable source declarations and binary directories.
-    pub stubs: StubIndex,
+    pub stubs: Arc<StubIndex>,
     /// Per-file spelling prefilter, never proof of identity.
     pub filters: HashMap<FileId, IdentifierFilter>,
 }
@@ -48,16 +49,15 @@ pub struct Index {
 impl Index {
     /// Indexes signatures without decoding every binary or inferring bodies.
     pub fn build(session: &AnalysisSession<'_>) -> Self {
-        let mut index = Self::default();
+        let mut stubs = StubIndex::default();
+        let mut filters = HashMap::new();
         let mut files: Vec<_> = session.files().collect();
         files.sort_unstable_by_key(|&id| session.path(id));
         let mut jars = HashSet::new();
         let mut platforms = HashSet::new();
         for file in files {
-            index.stubs.insert_file(file, session.decl_shape(file));
-            index
-                .filters
-                .insert(file, IdentifierFilter::new(session.text(file)));
+            stubs.insert_file(file, session.decl_shape(file));
+            filters.insert(file, IdentifierFilter::new(session.text(file)));
             let view = session.view(file);
             for path in view
                 .upgrade_modulepath
@@ -68,7 +68,7 @@ impl Index {
                 if jars.insert((path, view.release))
                     && let Ok(jar) = session.archives().jar(path)
                 {
-                    index.stubs.insert_jar(path, &jar, view.release);
+                    stubs.insert_jar(path, &jar, view.release);
                 }
             }
             if let (Some(home), Some(host)) = (&view.jdk_home, view.host_release)
@@ -82,7 +82,7 @@ impl Index {
                 let extra: Vec<_> = view.extra_add_modules.iter().map(String::as_str).collect();
                 if let Ok(names) = catalog.visible_class_names(view.mode, &extra) {
                     for name in names {
-                        index.stubs.insert_class(
+                        stubs.insert_class(
                             &name.replace('/', "."),
                             jux_stub::ClassOrigin::Binary {
                                 path: home.clone(),
@@ -93,7 +93,10 @@ impl Index {
                 }
             }
         }
-        index
+        Self {
+            stubs: Arc::new(stubs),
+            filters,
+        }
     }
 }
 

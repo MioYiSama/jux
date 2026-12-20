@@ -3,13 +3,13 @@ use jux_base::{Digest, SpecChannel};
 use rkyv::util::AlignedVec;
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 const HEADER: usize = 128;
 const MAGIC: &[u8; 8] = b"JUXSTUB\0";
 const SCHEMA: &[u8; 8] = b"JUXS0001";
-const MMAP_THRESHOLD: u64 = 64 * 1024;
+const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Content-addressed, validated persistent declaration cache.
 #[derive(Debug, Clone)]
@@ -84,6 +84,10 @@ impl StubStore {
             None
         }
     }
+    /// Returns whether a cached shape entry exists on disk for `content`.
+    pub fn contains(&self, content: Digest, channel: &SpecChannel) -> bool {
+        self.path(content, channel).is_file()
+    }
     /// Loads a cached shape, discarding corrupted or incompatible entries.
     pub fn load(&self, content: Digest, channel: &SpecChannel) -> Option<FileDeclShape> {
         let path = self.path(content, channel);
@@ -94,16 +98,16 @@ impl StubStore {
         result
     }
     fn read(path: &Path, content: Digest, channel: &SpecChannel) -> Option<FileDeclShape> {
-        let size = fs::metadata(path).ok()?.len();
-        if size >= MMAP_THRESHOLD {
-            let pack = StubPack::open(path).ok()?;
-            decode(pack.as_bytes(), content, channel)
-        } else {
-            let bytes = fs::read(path).ok()?;
-            let mut aligned = AlignedVec::<16>::new();
-            aligned.extend_from_slice(&bytes);
-            decode(&aligned, content, channel)
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len > MAX_ENTRY_BYTES {
+            return None;
         }
+        let len = usize::try_from(len).ok()?;
+        let mut aligned = AlignedVec::<16>::with_capacity(len);
+        aligned.resize(len, 0);
+        file.read_exact(&mut aligned).ok()?;
+        decode(&aligned, content, channel)
     }
     /// Atomically publishes a validated content-addressed entry.
     ///
@@ -132,9 +136,12 @@ impl StubStore {
             .copy_from_slice(Digest::hash(channel.cache_namespace().as_bytes()).as_bytes());
         header[51..83].copy_from_slice(content.as_bytes());
         header[83..115].copy_from_slice(Digest::hash(&payload).as_bytes());
-        temp.write_all(&header)?;
-        temp.write_all(&payload)?;
-        temp.as_file().sync_all()?;
+        {
+            let mut writer = BufWriter::new(&mut temp);
+            writer.write_all(&header)?;
+            writer.write_all(&payload)?;
+            writer.flush()?;
+        }
         temp.persist(path).map_err(|e| e.error)?;
         Ok(())
     }

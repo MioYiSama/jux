@@ -16,13 +16,12 @@ fn file_url(path: &Path) -> String {
 fn publish(repo: &Path, group: &str, name: &str, version: &str, dependencies: &str) {
     let dir = repo.join(group.replace('.', "/")).join(name).join(version);
     fs::create_dir_all(&dir).expect("create local artifact directory");
-    let prefix = dir.join(format!("{name}-{version}"));
     let pom = format!(
         "<project><modelVersion>4.0.0</modelVersion><groupId>{group}</groupId><artifactId>{name}</artifactId><version>{version}</version><dependencies>{dependencies}</dependencies></project>"
     );
-    fs::write(prefix.with_extension("pom"), pom).expect("write POM");
+    fs::write(dir.join(format!("{name}-{version}.pom")), pom).expect("write POM");
     let bytes = format!("jar {name} {version}");
-    let jar = prefix.with_extension("jar");
+    let jar = dir.join(format!("{name}-{version}.jar"));
     fs::write(&jar, &bytes).expect("write artifact");
     fs::write(
         format!("{}.sha256", jar.display()),
@@ -873,5 +872,130 @@ fn artifact_identity_origin_replays_from_each_repository() {
     assert!(
         jux_resolver::ensure_locked_artifacts(&lock, &empty, false).is_err(),
         "missing artifact must fail"
+    );
+}
+
+fn variant_fixture(root: &Path) -> (RepositoryClient, &'static str) {
+    let repo = root.join("repo");
+    let group = "demo";
+    let version = "1.0.0";
+    publish(&repo, group, "lib", version, "");
+    let dir = repo.join("demo/lib").join(version);
+    let write_variant = |name: &str, bytes: &[u8]| -> String {
+        fs::write(dir.join(name), bytes).expect("write variant artifact");
+        let digest = Sha256Digest::hash(bytes).to_string();
+        fs::write(dir.join(format!("{name}.sha256")), &digest).expect("write checksum");
+        digest
+    };
+    let android = write_variant("lib-android-1.0.0.jar", b"android");
+    let sources = write_variant("lib-sources-1.0.0.jar", b"sources");
+    let test_fixtures = write_variant("lib-test-fixtures-1.0.0.jar", b"test-fixtures");
+    let jdk21 = write_variant("lib-jdk21-1.0.0.jar", b"jdk21");
+    let jre = write_variant("lib-jre-1.0.0.jar", b"jre");
+    write_variant("lib-1.0.0-linux-x86_64.jar", b"linux-x86_64");
+    let module = format!(
+        r#"{{"formatVersion":"1.1","variants":[
+{{"name":"androidApiElements","attributes":{{"org.gradle.usage":"java-api","org.gradle.jvm.environment":"android"}},"files":[{{"name":"lib-android-1.0.0.jar","url":"lib-android-1.0.0.jar","sha256":"{android}"}}]}},
+{{"name":"sourcesElements","attributes":{{"org.gradle.usage":"java-runtime","org.gradle.category":"documentation"}},"files":[{{"name":"lib-sources-1.0.0.jar","url":"lib-sources-1.0.0.jar","sha256":"{sources}"}}]}},
+{{"name":"testFixturesApiElements","attributes":{{"org.gradle.usage":"java-api","org.gradle.category":"library"}},"capabilities":[{{"group":"demo","name":"lib-test-fixtures","version":"1.0.0"}}],"files":[{{"name":"lib-test-fixtures-1.0.0.jar","url":"lib-test-fixtures-1.0.0.jar","sha256":"{test_fixtures}"}}]}},
+{{"name":"jdk21ApiElements","attributes":{{"org.gradle.usage":"java-api","org.gradle.category":"library","org.gradle.jvm.environment":"standard-jvm","org.gradle.jvm.version":21}},"files":[{{"name":"lib-jdk21-1.0.0.jar","url":"lib-jdk21-1.0.0.jar","sha256":"{jdk21}"}}]}},
+{{"name":"jreApiElements","attributes":{{"org.gradle.usage":"java-api","org.gradle.category":"library","org.gradle.jvm.environment":"standard-jvm","org.gradle.jvm.version":"11"}},"files":[{{"name":"lib-jre-1.0.0.jar","url":"lib-jre-1.0.0.jar","sha256":"{jre}"}}]}}
+]}}"#
+    );
+    fs::write(dir.join("lib-1.0.0.module"), module).expect("write Gradle metadata");
+    let client = RepositoryClient::new(
+        vec![Repository {
+            id: "fixture".into(),
+            url: file_url(&repo),
+            releases: true,
+            snapshots: false,
+        }],
+        root.join("cache"),
+    )
+    .expect("create client");
+    (client, group)
+}
+
+#[test]
+fn pubgrub_disambiguates_android_docs_test_fixtures_and_jvm_version_variants() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let (client, group) = variant_fixture(temp.path());
+    let resolve = |target_release: Option<u16>| {
+        let request = ModuleRequest {
+            id: "root".into(),
+            dependencies: vec![dep(group, "lib", "1.0.0", "compile")],
+            target_release,
+            ..ModuleRequest::default()
+        };
+        resolve_module(&client, ResolutionProfile::PubGrub, &request)
+            .expect("resolve Gradle variants")
+            .graph
+    };
+    let release17 = resolve(Some(17));
+    assert_eq!(names(&release17.compile), ["lib-jre-1.0.0.jar"]);
+    assert_eq!(
+        names(&release17.runtime),
+        ["lib-1.0.0.jar"],
+        "documentation-only runtime variant must fall back to the POM"
+    );
+    let release21 = resolve(Some(21));
+    assert_eq!(names(&release21.compile), ["lib-jdk21-1.0.0.jar"]);
+    let unspecified = resolve(None);
+    assert_eq!(names(&unspecified.compile), ["lib-jre-1.0.0.jar"]);
+    for (index, (compile, expected)) in [
+        ("[compile]\nrelease='17'", "lib-jre-1.0.0.jar"),
+        ("[compile]\ntarget='21'", "lib-jdk21-1.0.0.jar"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let project = temp.path().join(format!("project-{index}"));
+        fs::create_dir(&project).expect("create project");
+        fs::write(
+            project.join("jux.toml"),
+            format!(
+                "[package]\nname='app'\n{compile}\n[dependencies]\n'demo:lib'='1.0.0'\n[[repositories]]\nid='fixture'\nurl='{}'\n",
+                file_url(&temp.path().join("repo"))
+            ),
+        )
+        .expect("write manifest");
+        let workspace = LoadedWorkspace::load(&project).expect("load workspace");
+        let dirs =
+            JuxDirs::from_root(temp.path().join(format!("home-{index}"))).expect("isolated cache");
+        let lock = jux_resolver::resolve_workspace(&workspace, &dirs).expect("resolve workspace");
+        let lock =
+            Lockfile::from_toml(&lock.to_toml().expect("serialize lock")).expect("reload lock");
+        let graph = jux_resolver::restore_locked_module(
+            &lock,
+            &workspace.modules[0].id,
+            &CasStore::new(dirs.cas_dir()),
+        )
+        .expect("restore lock");
+        assert_eq!(names(&graph.compile), [expected], "manifest {compile}");
+    }
+}
+
+#[test]
+fn pubgrub_preserves_explicit_classifier_over_default_gradle_variant_files() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let (client, group) = variant_fixture(temp.path());
+    let request = ModuleRequest {
+        id: "root".into(),
+        dependencies: vec![Dependency::External(MavenDependency {
+            group: group.into(),
+            artifact: "lib".into(),
+            version: Some("1.0.0".into()),
+            scope: Some("compile".into()),
+            classifier: Some("linux-x86_64".into()),
+            ..MavenDependency::default()
+        })],
+        target_release: Some(17),
+        ..ModuleRequest::default()
+    };
+    let resolved = resolve_module(&client, ResolutionProfile::PubGrub, &request)
+        .expect("resolve classified artifact");
+    assert_eq!(
+        names(&resolved.graph.compile),
+        ["lib-1.0.0-linux-x86_64.jar"]
     );
 }

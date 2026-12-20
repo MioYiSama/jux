@@ -791,7 +791,7 @@ mod tests {
         let snapshot = host.snapshot();
         let session = snapshot.session();
         let mut index = crate::Index::build(&session);
-        index.stubs.insert_class(
+        Arc::make_mut(&mut index.stubs).insert_class(
             "external.ArrayBinary",
             jux_stub::ClassOrigin::Binary {
                 path: PathBuf::from("/test/library.jar"),

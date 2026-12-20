@@ -197,6 +197,8 @@ pub(crate) fn outcome(data: &[u8]) -> io::Result<CompileOutcome> {
         ));
     }
     let mut diagnostics = Vec::new();
+    let mut files: std::collections::HashMap<PathBuf, Option<LineIndex>> =
+        std::collections::HashMap::new();
     for _ in 0..count {
         let path = string_at(&mut input)?;
         let kind = string_at(&mut input)?;
@@ -210,19 +212,26 @@ pub(crate) fn outcome(data: &[u8]) -> io::Result<CompileOutcome> {
         } else {
             Some(PathBuf::from(path))
         };
-        let range = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|source| {
-                let start = if start < 0 { position } else { start };
-                let end = if end < start { start } else { end };
-                let start = u32::try_from(start).ok()?;
-                let end = u32::try_from(end).ok()?;
-                LineIndex::new(&source).utf16_range_to_utf8(Utf16Range::new(
-                    Utf16Offset::new(start),
-                    Utf16Offset::new(end),
-                ))
-            });
+        let range = path.as_ref().and_then(|p| {
+            files
+                .entry(p.clone())
+                .or_insert_with(|| {
+                    std::fs::read_to_string(p)
+                        .ok()
+                        .map(|source| LineIndex::new(&source))
+                })
+                .as_ref()
+                .and_then(|index| {
+                    let start = if start < 0 { position } else { start };
+                    let end = if end < start { start } else { end };
+                    let start = u32::try_from(start).ok()?;
+                    let end = u32::try_from(end).ok()?;
+                    index.utf16_range_to_utf8(Utf16Range::new(
+                        Utf16Offset::new(start),
+                        Utf16Offset::new(end),
+                    ))
+                })
+        });
         diagnostics.push(CompileDiagnostic {
             path,
             kind: match kind.as_str() {
@@ -287,6 +296,50 @@ mod tests {
         assert_eq!(
             range,
             jux_base::Utf8Range::new(jux_base::Utf8Offset::new(7), jux_base::Utf8Offset::new(10))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn converts_repeated_diagnostics_with_cached_line_index() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Repeated.java");
+        std::fs::write(&path, "abc\n中😀bad\nxyz")?;
+        let mut frame = vec![0];
+        put_string(&mut frame, "")?;
+        put_u32(&mut frame, 3)?;
+        for (start, end) in [(4_i64, 7_i64), (7, 10), (11, 14)] {
+            put_string(&mut frame, &path.to_string_lossy())?;
+            put_string(&mut frame, "ERROR")?;
+            put_string(&mut frame, "compiler.err.test")?;
+            put_string(&mut frame, "problem")?;
+            frame.extend_from_slice(&start.to_be_bytes());
+            frame.extend_from_slice(&start.to_be_bytes());
+            frame.extend_from_slice(&end.to_be_bytes());
+        }
+        put_u32(&mut frame, 0)?;
+        let result = outcome(&frame)?;
+        let ranges: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.range)
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![
+                Some(jux_base::Utf8Range::new(
+                    jux_base::Utf8Offset::new(4),
+                    jux_base::Utf8Offset::new(11)
+                )),
+                Some(jux_base::Utf8Range::new(
+                    jux_base::Utf8Offset::new(11),
+                    jux_base::Utf8Offset::new(14)
+                )),
+                Some(jux_base::Utf8Range::new(
+                    jux_base::Utf8Offset::new(15),
+                    jux_base::Utf8Offset::new(18)
+                )),
+            ]
         );
         Ok(())
     }

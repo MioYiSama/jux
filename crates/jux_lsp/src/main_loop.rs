@@ -2,10 +2,10 @@
 use crate::{
     RequestContext, Result, ServerConfig, WorkspaceLoader, allocator, failed, invalid, path,
     position::Encoding,
-    protocol::{capabilities, error},
+    protocol::{capabilities, error, normalize},
     scheduler::{Finished, Flag, Output, Pool, Stamp},
     uri,
-    watcher::{Loaded, Project, Reload, build_file},
+    watcher::{Loaded, Project, Reload, WatchEvent, build_file},
 };
 use crossbeam_channel::select;
 use jux_base::{FileId, LineIndex};
@@ -111,7 +111,22 @@ pub(crate) fn run(
             },
             recv(state.pool.finished)->msg=>state.finish(msg.map_err(io::Error::other)?),
             recv(state.reload.loaded)->event=>state.loaded(event.map_err(io::Error::other)?),
-            recv(state.reload.changes)->event=>{event.map_err(io::Error::other)?;state.reload(false);},
+            recv(state.reload.changes)->event=>{
+                let event=event.map_err(io::Error::other)?;
+                let mut java=Vec::new();
+                let mut build=false;
+                for next in std::iter::once(event).chain(state.reload.changes.try_iter()) {
+                    match next {
+                        WatchEvent::BuildFile=>build=true,
+                        WatchEvent::JavaFiles(paths)=>java.extend(paths),
+                    }
+                }
+                if build {
+                    state.reload(false);
+                } else if !java.is_empty() {
+                    state.apply_disk_paths(java);
+                }
+            },
         }
     }
 }
@@ -211,15 +226,24 @@ impl MainLoop {
                 }
             }
             "workspace/didChangeWatchedFiles" => {
-                if p["changes"].as_array().is_some_and(|items| {
-                    items.iter().any(|v| {
-                        v["uri"]
-                            .as_str()
-                            .and_then(|u| path(u).ok())
-                            .is_some_and(|p| build_file(&p))
-                    })
-                }) {
+                let mut paths = Vec::new();
+                let mut build = false;
+                if let Some(items) = p["changes"].as_array() {
+                    for item in items {
+                        let Some(file) = item["uri"].as_str().and_then(|u| path(u).ok()) else {
+                            continue;
+                        };
+                        if build_file(&file) {
+                            build = true;
+                            break;
+                        }
+                        paths.push(file);
+                    }
+                }
+                if build {
                     self.reload(false);
+                } else if !paths.is_empty() {
+                    self.apply_disk_paths(paths);
                 }
             }
             "textDocument/didOpen" | "textDocument/didChange" => {
@@ -284,8 +308,8 @@ impl MainLoop {
         let id = self.project.overlay(&file, text.clone());
         let unchanged = old_shape
             .is_some_and(|shape| self.project.host.snapshot().session().decl_shape(id) == &shape);
-        if unchanged && let Some(index) = self.index.as_mut().and_then(Arc::get_mut) {
-            index
+        if unchanged && let Some(index) = self.index.as_mut() {
+            Arc::make_mut(index)
                 .filters
                 .insert(id, jux_stub::IdentifierFilter::new(&text));
         } else {
@@ -313,6 +337,52 @@ impl MainLoop {
         }
         self.refresh(unchanged.then_some(&file));
         Ok(())
+    }
+    fn apply_disk_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let open: HashSet<PathBuf> = self.documents.keys().cloned().collect();
+        let mut changed = false;
+        for raw_path in paths {
+            let path = normalize(&raw_path);
+            let old_id = self.project.files.get(&path).copied();
+            let old_shape = old_id.filter(|_| self.index.is_some()).map(|id| {
+                self.project
+                    .host
+                    .snapshot()
+                    .session()
+                    .decl_shape(id)
+                    .clone()
+            });
+            if !self.project.sync_disk_java(&raw_path, &open) {
+                continue;
+            }
+            changed = true;
+            let new_id = self.project.files.get(&path).copied();
+            let unchanged_shape = old_shape.is_some_and(|shape| {
+                let Some(id) = new_id else {
+                    return false;
+                };
+                let snapshot = self.project.host.snapshot();
+                snapshot.session().decl_shape(id) == &shape
+            });
+            if unchanged_shape
+                && let Some(id) = new_id
+                && self.index.is_some()
+            {
+                let filter = {
+                    let snapshot = self.project.host.snapshot();
+                    jux_stub::IdentifierFilter::new(snapshot.session().text(id))
+                };
+                if let Some(index) = self.index.as_mut() {
+                    Arc::make_mut(index).filters.insert(id, filter);
+                }
+            } else {
+                self.index = None;
+            }
+        }
+        if changed {
+            self.invalidate();
+            self.refresh(None);
+        }
     }
     fn refresh(&mut self, only: Option<&Path>) {
         if let Some(path) = only {

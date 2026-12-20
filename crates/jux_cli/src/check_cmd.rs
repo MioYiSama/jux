@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -220,6 +221,7 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
     if args.lint.list_rules {
         return lint_cmd::run(&args.lint);
     }
+    let _span = jux_base::trace::span("cli", "check");
     let stdin_source = if args.lint.stdin_filename.is_some() {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;
@@ -646,30 +648,54 @@ fn execute(args: &CheckArgs, mut host: AnalysisHost, files: Files) -> Result<Exi
         } else {
             args.lint.threads
         };
-        let results = Mutex::new(Vec::with_capacity(inputs.len()));
+        let workers = count.min(inputs.len());
+        let format = args.fmt;
+        let cursor = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let failure = Mutex::new(None::<anyhow::Error>);
+        let mut collected: Vec<(usize, CheckedFile)> = Vec::with_capacity(inputs.len());
         std::thread::scope(|scope| {
-            for chunk in inputs.chunks(inputs.len().div_ceil(count).max(1)) {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
                 let snapshot = &snapshot;
-                let results = &results;
-                scope.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for input in chunk {
-                        local.push(analyze(snapshot, input));
+                let inputs = &inputs;
+                let cursor = &cursor;
+                let failed = &failed;
+                let failure = &failure;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    let mut formatter = format.then(FormatSession::new);
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let index = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(input) = inputs.get(index) else {
+                            break;
+                        };
+                        let mut file = analyze(snapshot, input);
+                        if let Some(formatter) = formatter.as_mut()
+                            && let Err(error) = check_format(formatter, &mut file)
+                        {
+                            failed.store(true, Ordering::Relaxed);
+                            let mut slot = failure.lock().expect("check failure lock poisoned");
+                            slot.get_or_insert(error);
+                            break;
+                        }
+                        local.push((index, file));
                     }
-                    results
-                        .lock()
-                        .expect("check result lock poisoned")
-                        .extend(local);
-                });
+                    local
+                }));
+            }
+            for handle in handles {
+                collected.extend(handle.join().expect("check worker panicked"));
             }
         });
-        checked = results.into_inner().expect("check result lock poisoned");
-        if args.fmt {
-            let mut formatter = FormatSession::new();
-            for file in &mut checked {
-                check_format(&mut formatter, file)?;
-            }
+        if let Some(error) = failure.into_inner().expect("check failure lock poisoned") {
+            return Err(error);
         }
+        collected.sort_by_key(|(index, _)| *index);
+        checked = collected.into_iter().map(|(_, file)| file).collect();
     }
     include_references(&host, &mut checked, other_files);
     lint_cmd::report(

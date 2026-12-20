@@ -3,6 +3,7 @@
 use jux_base::{Digest, SpecChannel};
 use jux_stub::{StubStore, extract};
 use jux_syntax::{ParseMode, parse};
+use std::fmt::Write as _;
 
 #[test]
 fn declarations_and_anchors_match_across_parse_modes() {
@@ -85,6 +86,66 @@ fn module_pack_round_trips_and_recovers_corruption() {
     std::fs::write(&path, b"damaged").expect("damage pack");
     assert!(store.load_pack(key, &channel).is_none());
     assert!(!path.exists());
+}
+
+#[test]
+fn module_pack_rejects_payload_corruption_after_publication() {
+    let dir = tempfile::tempdir().expect("create cache directory");
+    let store = StubStore::new(dir.path().to_path_buf());
+    let channel = SpecChannel::default();
+    let source = "class A { int x() { return 1; } }";
+    let shape = extract(&parse(source, ParseMode::Chameleon).syntax(), source).0;
+    let digest = Digest::hash(source.as_bytes());
+    let key = store
+        .save_pack(&channel, &[(digest, &shape)])
+        .expect("save module pack");
+    let path = dir
+        .path()
+        .join(Digest::hash(channel.cache_namespace().as_bytes()).to_hex())
+        .join(key.to_hex())
+        .with_extension("pack");
+    let mut bytes = std::fs::read(&path).expect("read pack");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&path, bytes).expect("corrupt pack");
+    assert!(store.load_pack(key, &channel).is_none());
+    assert!(!path.exists(), "corrupt pack must be discarded");
+}
+
+#[test]
+fn large_single_stub_round_trips_and_recovers_payload_corruption() {
+    let dir = tempfile::tempdir().expect("create cache directory");
+    let store = StubStore::new(dir.path().to_path_buf());
+    let mut source = String::from("class Big {\n");
+    for index in 0..1200 {
+        writeln!(
+            source,
+            "  java.util.List<String> method{index}(int a, java.util.Map<String, Integer> b) {{ return null; }}"
+        )
+        .expect("write source");
+    }
+    source.push_str("}\n");
+    let shape = extract(&parse(&source, ParseMode::Chameleon).syntax(), &source).0;
+    let digest = Digest::hash(source.as_bytes());
+    let channel = SpecChannel::default();
+    store.save(digest, &channel, &shape).expect("save shape");
+    let entry = dir
+        .path()
+        .join(Digest::hash(channel.cache_namespace().as_bytes()).to_hex())
+        .join(digest.to_hex());
+    assert!(
+        std::fs::metadata(&entry).expect("stub metadata").len() >= 64 * 1024,
+        "fixture must exercise the large-entry read path"
+    );
+    assert_eq!(store.load(digest, &channel), Some(shape.clone()));
+    let mut bytes = std::fs::read(&entry).expect("read stub");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&entry, bytes).expect("corrupt stub");
+    assert_eq!(store.load(digest, &channel), None);
+    assert!(!entry.exists(), "corrupt single stub must be discarded");
+    store.save(digest, &channel, &shape).expect("rebuild shape");
+    assert_eq!(store.load(digest, &channel), Some(shape));
 }
 
 #[test]

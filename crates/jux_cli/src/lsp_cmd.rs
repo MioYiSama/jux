@@ -206,6 +206,7 @@ impl WorkspaceLoader for CliWorkspaceLoader {
 }
 
 pub(crate) fn run(args: &LspArgs) -> Result<ExitCode> {
+    let _span = jux_base::trace::span("cli", "lsp");
     let root = std::env::current_dir()?;
     let cache = jux_cache::JuxDirs::discover()?.cache_dir().to_owned();
     let transport = if let Some(address) = args.listen {

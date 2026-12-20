@@ -432,3 +432,76 @@ fn versions_and_truncated_inputs_are_rejected() {
         );
     }
 }
+
+#[test]
+fn public_abi_changes_on_bytecode_version_and_method_parameters() {
+    use jux_classfile::{
+        abi::fingerprint_class,
+        attributes::Attributes,
+        classfile::{BytecodeClassDef, Member},
+    };
+    use std::borrow::Cow;
+
+    let bytes = class(42, 1);
+    let base = decode_class(&bytes, &SpecChannel::Stable).expect("valid class");
+    let fingerprint = |class: &BytecodeClassDef<'_>| fingerprint_class(class, &SpecChannel::Stable);
+    let baseline = fingerprint(&base);
+
+    let mut major = base.clone();
+    major.major = 61;
+    let release_17 = fingerprint(&major);
+    assert_ne!(baseline, release_17);
+    major.major = 65;
+    assert_eq!(baseline, fingerprint(&major));
+
+    let mut preview = base.clone();
+    preview.minor = u16::MAX;
+    assert_ne!(baseline, fingerprint(&preview));
+
+    let with_parameters = |parameters: &[(&'static str, u16)]| {
+        let mut class = base.clone();
+        class.methods.push(Member {
+            name: Cow::Borrowed("lookup"),
+            descriptor: Cow::Borrowed("(Ljava/lang/String;)V"),
+            access_flags: 0x1,
+            attributes: Attributes {
+                method_parameters: parameters
+                    .iter()
+                    .map(|(name, flags)| (Some(Cow::Borrowed(*name)), *flags))
+                    .collect(),
+                ..Attributes::default()
+            },
+        });
+        fingerprint(&class)
+    };
+    let no_parameters = with_parameters(&[]);
+    let order_id = with_parameters(&[("orderId", 0)]);
+    assert_ne!(no_parameters, order_id);
+    assert_ne!(order_id, with_parameters(&[("userId", 0)]));
+    assert_ne!(order_id, with_parameters(&[("orderId", 0x1000)]));
+    assert_ne!(
+        with_parameters(&[("orderId", 0), ("userId", 0)]),
+        with_parameters(&[("userId", 0), ("orderId", 0)])
+    );
+    assert_eq!(order_id, with_parameters(&[("orderId", 0)]));
+
+    let mut private_method = base.clone();
+    private_method.methods.push(Member {
+        name: Cow::Borrowed("helper"),
+        descriptor: Cow::Borrowed("()V"),
+        access_flags: 0x2,
+        attributes: Attributes::default(),
+    });
+    let mut renamed_private = base.clone();
+    renamed_private.methods.push(Member {
+        name: Cow::Borrowed("renamedHelper"),
+        descriptor: Cow::Borrowed("(I)I"),
+        access_flags: 0x2,
+        attributes: Attributes {
+            method_parameters: vec![(Some(Cow::Borrowed("value")), 0)],
+            ..Attributes::default()
+        },
+    });
+    assert_eq!(baseline, fingerprint(&private_method));
+    assert_eq!(baseline, fingerprint(&renamed_private));
+}

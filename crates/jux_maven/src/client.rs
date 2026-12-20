@@ -14,7 +14,17 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Mutex, OnceLock},
+    time::Duration,
 };
+
+/// TCP/TLS handshake limit for repository HTTP connections, matching `jux_jdk`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle time between received response chunks before a stalled socket is aborted.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard ceiling for in-memory metadata responses (POM, `.module`, metadata XML, checksums).
+const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
+/// Hard ceiling for a single artifact download streamed to disk.
+const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// A Maven repository endpoint.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Repository {
@@ -84,19 +94,48 @@ impl Network {
     }
 
     async fn bytes(&self, request: reqwest::RequestBuilder) -> Result<Option<Vec<u8>>, MavenError> {
-        match self.response(request).await? {
-            Some((_permit, response)) => Ok(Some(response.bytes().await?.to_vec())),
-            None => Ok(None),
+        let Some((_permit, mut response)) = self.response(request).await? else {
+            return Ok(None);
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_METADATA_BYTES as u64)
+        {
+            return Err(MavenError::Invalid(
+                "metadata response exceeds size limit".into(),
+            ));
         }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_METADATA_BYTES - body.len() {
+                return Err(MavenError::Invalid(
+                    "metadata response exceeds size limit".into(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Some(body))
     }
 
     async fn file(&self, request: reqwest::RequestBuilder) -> Result<Option<fs::File>, MavenError> {
         let Some((_permit, mut response)) = self.response(request).await? else {
             return Ok(None);
         };
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_ARTIFACT_BYTES)
+        {
+            return Err(MavenError::Invalid("artifact exceeds size limit".into()));
+        }
         let mut file = tempfile::tempfile()?;
+        let mut written = 0_u64;
         while let Some(chunk) = response.chunk().await? {
+            let chunk_len = chunk.len() as u64;
+            if chunk_len > MAX_ARTIFACT_BYTES - written {
+                return Err(MavenError::Invalid("artifact exceeds size limit".into()));
+            }
             file.write_all(&chunk)?;
+            written += chunk_len;
         }
         file.seek(SeekFrom::Start(0))?;
         Ok(Some(file))
@@ -109,6 +148,7 @@ pub struct RepositoryClient {
     cache: PathBuf,
     settings: Settings,
     offline: bool,
+    read_timeout: Duration,
     network: OnceLock<Network>,
     refreshed: Mutex<HashSet<(String, [u8; 8])>>,
 }
@@ -239,6 +279,7 @@ impl RepositoryClient {
             cache: cache_dir,
             settings,
             offline: false,
+            read_timeout: READ_TIMEOUT,
             network: OnceLock::new(),
             refreshed: Mutex::new(HashSet::new()),
         })
@@ -249,6 +290,15 @@ impl RepositoryClient {
         self.offline = true;
         self
     }
+    /// Overrides the idle HTTP read timeout, primarily for tests.
+    ///
+    /// Has no effect once the network client has been initialized.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
     fn network(&self) -> Result<&Network, MavenError> {
         if let Some(n) = self.network.get() {
             return Ok(n);
@@ -257,6 +307,8 @@ impl RepositoryClient {
             .enable_all()
             .build()?;
         let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(self.read_timeout)
             .redirect(reqwest::redirect::Policy::custom(|a| {
                 if a.previous().len() >= 10
                     || !safe_url(a.url())
@@ -285,6 +337,16 @@ impl RepositoryClient {
             let p = url
                 .to_file_path()
                 .map_err(|()| MavenError::Invalid("invalid file URL".into()))?;
+            match fs::metadata(&p) {
+                Ok(metadata) if metadata.len() > MAX_METADATA_BYTES as u64 => {
+                    return Err(MavenError::Invalid(
+                        "metadata response exceeds size limit".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
             return match fs::read(p) {
                 Ok(b) => Ok(Some(b)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),

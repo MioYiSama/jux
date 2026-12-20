@@ -507,3 +507,221 @@ fn changing_jar_order_invalidates_inlined_classpath_winner() {
         plan.modules[0].classpath.reverse();
     }
 }
+
+#[test]
+fn upstream_release_upgrade_invalidates_older_downstream_target() {
+    let jdk = jdk();
+    assert!(
+        jdk.feature_release()
+            .is_ok_and(|release| release.feature() >= 21),
+        "test requires a JDK 21 or newer on PATH"
+    );
+    let workspace = |root: &Path, lib_release: &str| {
+        let lib_root = root.join("lib");
+        let app_root = root.join("app");
+        fs::create_dir_all(lib_root.join("src")).expect("library source");
+        fs::create_dir_all(app_root.join("src")).expect("application source");
+        write_old(
+            &lib_root.join("src/Library.java"),
+            "public class Library { public static int value() { return 1; } }",
+            1,
+        );
+        write_old(
+            &app_root.join("src/App.java"),
+            "public class App { int value = Library.value(); }",
+            1,
+        );
+        let mut lib = module("lib", &lib_root, vec![]);
+        lib.options = vec!["--release".into(), lib_release.into()];
+        let mut app = module(
+            "app",
+            &app_root,
+            vec![PathEntry::Module { id: "lib".into() }],
+        );
+        app.options = vec!["--release".into(), "17".into()];
+        (
+            BuildPlan {
+                modules: vec![lib, app],
+            },
+            lib_root,
+            app_root,
+        )
+    };
+
+    let incremental = tempfile::tempdir().expect("incremental workspace");
+    let (mut plan, lib_root, app_root) = workspace(incremental.path(), "17");
+    let dirs = JuxDirs::from_root(incremental.path().join("jux-home")).expect("dirs");
+    assert_eq!(
+        build(&plan, &jdk, None, &dirs)
+            .expect("release 17 build")
+            .stats
+            .javac_modules_invoked,
+        2
+    );
+    plan.modules[0].options = vec!["--release".into(), "21".into()];
+    let rebuilt = build(&plan, &jdk, None, &dirs).expect("release 21 rebuild");
+    assert_eq!(
+        rebuilt.stats.javac_modules_invoked, 2,
+        "upstream release upgrade must invalidate downstream compilation"
+    );
+    assert_eq!(rebuilt.stats.abi_avoided_downstream, 0);
+
+    let clean = tempfile::tempdir().expect("clean workspace");
+    let (clean_plan, clean_lib_root, clean_app_root) = workspace(clean.path(), "21");
+    let clean_dirs = JuxDirs::from_root(clean.path().join("jux-home")).expect("clean dirs");
+    assert_eq!(
+        build(&clean_plan, &jdk, None, &clean_dirs)
+            .expect("clean mixed-release build")
+            .stats
+            .javac_modules_invoked,
+        2
+    );
+    let lib_class = fs::read(lib_root.join("target/classes/Library.class")).expect("library class");
+    let app_class = fs::read(app_root.join("target/classes/App.class")).expect("app class");
+    assert_eq!(u16::from_be_bytes([lib_class[6], lib_class[7]]), 65);
+    assert_eq!(u16::from_be_bytes([app_class[6], app_class[7]]), 61);
+    assert_eq!(
+        lib_class,
+        fs::read(clean_lib_root.join("target/classes/Library.class")).expect("clean library class")
+    );
+    assert_eq!(
+        app_class,
+        fs::read(clean_app_root.join("target/classes/App.class")).expect("clean app class")
+    );
+}
+
+#[test]
+fn asymmetric_dag_schedules_downstream_with_independent_sibling() {
+    let tmp = tempfile::tempdir().expect("workspace");
+    let root = tmp.path();
+    let fast = root.join("fast_lib");
+    let downstream = root.join("downstream_app");
+    let sibling = root.join("slow_sibling");
+    for dir in [&fast, &downstream, &sibling] {
+        fs::create_dir_all(dir.join("src")).expect("module source");
+    }
+    write_old(
+        &fast.join("src/Fast.java"),
+        "public class Fast { public static int value() { return 1; } }",
+        1,
+    );
+    write_old(
+        &downstream.join("src/App.java"),
+        "public class App { int value = Fast.value(); }",
+        1,
+    );
+    write_old(
+        &sibling.join("src/Sibling.java"),
+        "public class Sibling { public static int value() { return 2; } }",
+        1,
+    );
+    let plan = BuildPlan {
+        // Deliberately not topologically sorted: the scheduler must honor dependencies.
+        modules: vec![
+            module(
+                "downstream_app",
+                &downstream,
+                vec![PathEntry::Module {
+                    id: "fast_lib".into(),
+                }],
+            ),
+            module("slow_sibling", &sibling, vec![]),
+            module("fast_lib", &fast, vec![]),
+        ],
+    };
+    let jdk = jdk();
+    let dirs = JuxDirs::from_root(root.join("home")).expect("dirs");
+    let cold = build(&plan, &jdk, None, &dirs).expect("cold asymmetric build");
+    assert_eq!(cold.stats.javac_modules_invoked, 3);
+    assert!(fast.join("target/classes/Fast.class").is_file());
+    assert!(downstream.join("target/classes/App.class").is_file());
+    assert!(sibling.join("target/classes/Sibling.class").is_file());
+    let hot = build(&plan, &jdk, None, &dirs).expect("hot asymmetric build");
+    assert_eq!(
+        (hot.stats.javac_modules_invoked, hot.stats.bytes_read),
+        (0, 0)
+    );
+}
+
+#[test]
+fn failed_upstream_invalidates_unbuilt_dependent_and_preserves_independent() {
+    let tmp = tempfile::tempdir().expect("workspace");
+    let root = tmp.path();
+    let fast = root.join("fast_lib");
+    let downstream = root.join("downstream_app");
+    let independent = root.join("independent_ok");
+    for dir in [&fast, &downstream, &independent] {
+        fs::create_dir_all(dir.join("src")).expect("module source");
+    }
+    let fast_source = fast.join("src/Fast.java");
+    write_old(
+        &fast_source,
+        "public class Fast { public static int value() { return 1; } }",
+        1,
+    );
+    write_old(
+        &downstream.join("src/App.java"),
+        "public class App { int value = Fast.value(); }",
+        1,
+    );
+    write_old(
+        &independent.join("src/Independent.java"),
+        "public class Independent { int value = 3; }",
+        1,
+    );
+    let plan = BuildPlan {
+        modules: vec![
+            module(
+                "downstream_app",
+                &downstream,
+                vec![PathEntry::Module {
+                    id: "fast_lib".into(),
+                }],
+            ),
+            module("independent_ok", &independent, vec![]),
+            module("fast_lib", &fast, vec![]),
+        ],
+    };
+    let jdk = jdk();
+    let dirs = JuxDirs::from_root(root.join("home")).expect("dirs");
+    assert_eq!(
+        build(&plan, &jdk, None, &dirs)
+            .expect("initial build")
+            .stats
+            .javac_modules_invoked,
+        3
+    );
+    assert!(downstream.join("target/classes/App.class").is_file());
+    write_old(&fast_source, "public class Fast { broken syntax }", 2);
+    let error = build(&plan, &jdk, None, &dirs).expect_err("upstream compile must fail");
+    let jux_build::BuildError::Compile { module, .. } = error else {
+        panic!("expected compilation error");
+    };
+    assert_eq!(module, "fast_lib");
+    assert!(
+        !downstream.join("target/classes/App.class").exists(),
+        "unbuilt dependent must not keep stale class output"
+    );
+    let id = format!("{}-main", blake3::hash(b"downstream_app").to_hex());
+    assert!(
+        !downstream
+            .join("target/jux/state")
+            .join(format!("{id}.rkyv"))
+            .exists(),
+        "unbuilt dependent must not keep stale state"
+    );
+    assert!(
+        independent
+            .join("target/classes/Independent.class")
+            .is_file(),
+        "independent module output must survive sibling failure"
+    );
+    write_old(
+        &fast_source,
+        "public class Fast { public static int value() { return 4; } public static int extra() { return 5; } }",
+        3,
+    );
+    let rebuilt = build(&plan, &jdk, None, &dirs).expect("recovery build");
+    assert_eq!(rebuilt.stats.javac_modules_invoked, 2);
+    assert!(downstream.join("target/classes/App.class").is_file());
+}

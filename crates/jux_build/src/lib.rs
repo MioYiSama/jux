@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use jux_base::SpecChannel;
-use jux_cache::JuxDirs;
+use jux_cache::{JuxDirs, StagingDir};
 use jux_javacd::{CompileJob, compile};
 use jux_jdk::InstalledJdk;
 use serde::{Deserialize, Serialize};
@@ -452,6 +452,7 @@ fn entry_paths(
     entries: &[PathEntry],
     outputs: &BTreeMap<String, PathBuf>,
     abis: &BTreeMap<String, String>,
+    channel: &SpecChannel,
     dirs: &JuxDirs,
     module_path: bool,
     hasher: &mut blake3::Hasher,
@@ -488,7 +489,7 @@ fn entry_paths(
                 let abi = if let Some(abi) = abis.get(id) {
                     abi.clone()
                 } else {
-                    jux_classfile::abi::compute_dir_public_abi(path, &SpecChannel::Stable)
+                    jux_classfile::abi::compute_dir_public_abi(path, channel)
                         .map_err(|e| invalid(e.to_string()))?
                         .to_string()
                 };
@@ -507,6 +508,37 @@ fn path_arg(paths: &[PathBuf]) -> Result<String, BuildError> {
         .map_err(|e| invalid(e.to_string()))?
         .into_string()
         .map_err(|_| invalid("non-UTF-8 search path"))
+}
+fn dependencies_ready(module: &ModulePlan, outputs: &BTreeMap<String, PathBuf>) -> bool {
+    module
+        .classpath
+        .iter()
+        .chain(&module.modulepath)
+        .chain(&module.processor_path)
+        .all(|entry| match entry {
+            PathEntry::Module { id } => outputs.contains_key(id),
+            PathEntry::Jar { .. } => true,
+        })
+}
+fn dependency_snapshot(module: &ModulePlan, result: &BuildResult) -> BuildResult {
+    let mut dependencies = BuildResult::default();
+    for entry in module
+        .classpath
+        .iter()
+        .chain(&module.modulepath)
+        .chain(&module.processor_path)
+    {
+        let PathEntry::Module { id } = entry else {
+            continue;
+        };
+        if let Some(path) = result.outputs.get(id) {
+            dependencies.outputs.insert(id.clone(), path.clone());
+        }
+        if let Some(abi) = result.abis.get(id) {
+            dependencies.abis.insert(id.clone(), abi.clone());
+        }
+    }
+    dependencies
 }
 
 /// Compiles a workspace plan, always staging recompilations in empty directories.
@@ -628,130 +660,127 @@ pub fn build_with_options(
                 .ok_or_else(|| invalid(format!("unknown dependency {id}")))
         })
         .collect::<Result<_, _>>()?;
-    while !remaining.is_empty() {
-        let ready: Vec<_> = remaining
+    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let mut failures: Vec<(String, BuildError)> = Vec::new();
+    let built = std::thread::scope(|scope| -> Result<(), BuildError> {
+        let (sender, receiver) =
+            std::sync::mpsc::channel::<(String, Result<BuildResult, BuildError>)>();
+        let mut ready: BTreeSet<&str> = remaining
             .iter()
-            .filter(|(_, m)| {
-                m.classpath
-                    .iter()
-                    .chain(&m.modulepath)
-                    .chain(&m.processor_path)
-                    .all(|p| match p {
-                        PathEntry::Module { id } => result.outputs.contains_key(id),
-                        PathEntry::Jar { .. } => true,
-                    })
-            })
+            .filter(|(_, module)| dependencies_ready(module, &result.outputs))
             .map(|(id, _)| *id)
             .collect();
-        if ready.is_empty() {
+        let mut in_flight = 0usize;
+        let mut failed = false;
+        loop {
+            while !failed && in_flight < parallelism {
+                let Some(id) = ready.pop_first() else {
+                    break;
+                };
+                let module = remaining
+                    .remove(id)
+                    .ok_or_else(|| invalid("module disappeared"))?;
+                let snapshot = dependency_snapshot(module, &result);
+                let sender = sender.clone();
+                let host = if options.no_daemon { None } else { host_jdk };
+                in_flight += 1;
+                scope.spawn(move || {
+                    let local = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        build_module(module, jdk, host, dirs, &snapshot)
+                    }))
+                    .unwrap_or_else(|_| Err(invalid("build worker panicked")));
+                    let _ = sender.send((module.id.clone(), local));
+                });
+            }
+            if in_flight == 0 {
+                break;
+            }
+            let (id, local) = receiver
+                .recv()
+                .map_err(|_| invalid("build worker disconnected"))?;
+            in_flight -= 1;
+            let mut local = match local {
+                Ok(local) => local,
+                Err(error) => {
+                    failures.push((id, error));
+                    failed = true;
+                    continue;
+                }
+            };
+            result.outputs.insert(
+                id.clone(),
+                local
+                    .outputs
+                    .remove(&id)
+                    .ok_or_else(|| invalid("missing module output"))?,
+            );
+            result.abis.insert(
+                id.clone(),
+                local
+                    .abis
+                    .remove(&id)
+                    .ok_or_else(|| invalid("missing module ABI"))?,
+            );
+            result.stats.enumerated_paths += local.stats.enumerated_paths;
+            result.stats.files_stat_checked += local.stats.files_stat_checked;
+            result.stats.files_hashed += local.stats.files_hashed;
+            result.stats.bytes_read += local.stats.bytes_read;
+            result.stats.javac_modules_invoked += local.stats.javac_modules_invoked;
+            result.stats.cache_hits += local.stats.cache_hits;
+            result.stats.abi_avoided_downstream += local.stats.abi_avoided_downstream;
+            if !failed {
+                for (candidate, module) in &remaining {
+                    if dependencies_ready(module, &result.outputs) {
+                        ready.insert(*candidate);
+                    }
+                }
+            }
+        }
+        if !failed && !remaining.is_empty() {
             return Err(invalid("missing or cyclic module dependency"));
         }
-        let parallelism =
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        for chunk in ready.chunks(parallelism) {
-            let jobs: Vec<_> = chunk
+        Ok(())
+    });
+    built?;
+    if failures.is_empty() {
+        return Ok(result);
+    }
+    let mut invalidated: BTreeSet<String> = failures.iter().map(|(id, _)| id.clone()).collect();
+    loop {
+        let before = invalidated.len();
+        for module in remaining.values() {
+            if module
+                .classpath
                 .iter()
-                .map(|id| {
-                    remaining
-                        .remove(id)
-                        .ok_or_else(|| invalid("module disappeared"))
-                })
-                .collect::<Result<_, _>>()?;
-            let completed = std::thread::scope(|scope| {
-                let shared = &result;
-                let handles: Vec<_> = jobs
-                    .iter()
-                    .map(|module| {
-                        let handle = scope.spawn(move || {
-                            build_module(
-                                module,
-                                jdk,
-                                if options.no_daemon { None } else { host_jdk },
-                                dirs,
-                                shared,
-                            )
-                        });
-                        (module.id.clone(), handle)
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|(id, handle)| {
-                        (
-                            id,
-                            handle
-                                .join()
-                                .unwrap_or_else(|_| Err(invalid("build worker panicked"))),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let mut failures = Vec::new();
-            for (id, local) in completed {
-                let mut local = match local {
-                    Ok(local) => local,
-                    Err(error) => {
-                        failures.push((id, error));
-                        continue;
-                    }
-                };
-                result.outputs.insert(
-                    id.clone(),
-                    local
-                        .outputs
-                        .remove(&id)
-                        .ok_or_else(|| invalid("missing module output"))?,
-                );
-                result.abis.insert(
-                    id.clone(),
-                    local
-                        .abis
-                        .remove(&id)
-                        .ok_or_else(|| invalid("missing module ABI"))?,
-                );
-                result.stats.enumerated_paths += local.stats.enumerated_paths;
-                result.stats.files_stat_checked += local.stats.files_stat_checked;
-                result.stats.files_hashed += local.stats.files_hashed;
-                result.stats.bytes_read += local.stats.bytes_read;
-                result.stats.javac_modules_invoked += local.stats.javac_modules_invoked;
-                result.stats.cache_hits += local.stats.cache_hits;
-                result.stats.abi_avoided_downstream += local.stats.abi_avoided_downstream;
-            }
-            if !failures.is_empty() {
-                let mut invalidated: BTreeSet<String> =
-                    failures.iter().map(|(id, _)| id.clone()).collect();
-                loop {
-                    let before = invalidated.len();
-                    for module in remaining.values() {
-                        if module.classpath.iter().chain(&module.modulepath).chain(&module.processor_path).any(|entry| matches!(entry, PathEntry::Module { id } if invalidated.contains(id))) {
-                            invalidated.insert(module.id.clone());
-                        }
-                    }
-                    if before == invalidated.len() {
-                        break;
-                    }
-                }
-                for module in remaining.values().filter(|m| invalidated.contains(&m.id)) {
-                    ensure_managed_safe(&fs::canonicalize(&module.root)?)?;
-                    remove_tree(&output_dir(module))?;
-                    remove_tree(
-                        &module
-                            .root
-                            .join("target/jux/generated-sources/apt")
-                            .join(if module.test { "test" } else { "main" }),
-                    )?;
-                    remove_tree(
-                        &module
-                            .root
-                            .join("target/jux/state")
-                            .join(format!("{}.rkyv", target_id(module))),
-                    )?;
-                }
-                return Err(failures.remove(0).1);
+                .chain(&module.modulepath)
+                .chain(&module.processor_path)
+                .any(|entry| matches!(entry, PathEntry::Module { id } if invalidated.contains(id)))
+            {
+                invalidated.insert(module.id.clone());
             }
         }
+        if before == invalidated.len() {
+            break;
+        }
     }
-    Ok(result)
+    for module in remaining.values().filter(|m| invalidated.contains(&m.id)) {
+        ensure_managed_safe(&fs::canonicalize(&module.root)?)?;
+        remove_tree(&output_dir(module))?;
+        remove_tree(
+            &module
+                .root
+                .join("target/jux/generated-sources/apt")
+                .join(if module.test { "test" } else { "main" }),
+        )?;
+        remove_tree(
+            &module
+                .root
+                .join("target/jux/state")
+                .join(format!("{}.rkyv", target_id(module))),
+        )?;
+    }
+    failures.sort_by(|(left, _), (right, _)| left.cmp(right));
+    Err(failures.remove(0).1)
 }
 
 fn finish_state(
@@ -917,6 +946,7 @@ fn build_module(
         &module.classpath,
         &dependencies.outputs,
         &dependencies.abis,
+        &channel,
         dirs,
         false,
         &mut h,
@@ -926,6 +956,7 @@ fn build_module(
         &module.modulepath,
         &dependencies.outputs,
         &dependencies.abis,
+        &channel,
         dirs,
         true,
         &mut h,
@@ -935,6 +966,7 @@ fn build_module(
         &module.processor_path,
         &dependencies.outputs,
         &dependencies.abis,
+        &channel,
         dirs,
         false,
         &mut h,
@@ -1451,7 +1483,6 @@ pub fn run_tests(
     dirs: &JuxDirs,
     options: &TestRunOptions<'_>,
 ) -> Result<TestSuiteReport, BuildError> {
-    static NEXT_ARGFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut files = Vec::new();
     collect(classes, &mut BuildWorkloadStats::default(), &mut files)?;
     if !files
@@ -1476,6 +1507,8 @@ pub fn run_tests(
     )?;
     let mut paths = vec![runtime, classes.to_path_buf()];
     paths.extend_from_slice(classpath);
+    let scratch = StagingDir::new_in(dirs.runtime_dir(), "testrunner-")?;
+    let report_file = scratch.path().join("report.json");
     let mut args = options.jvm_args.to_vec();
     args.extend([
         "-classpath".into(),
@@ -1483,11 +1516,9 @@ pub fn run_tests(
         "dev.jux.testrunner.TestRunner".into(),
         path_text(dunce::simplified(classes))?.into(),
         options.filter.unwrap_or("").into(),
+        path_text(dunce::simplified(&report_file))?.into(),
     ]);
-    let sequence = NEXT_ARGFILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let argfile = dirs
-        .runtime_dir()
-        .join(format!("testrunner-{}-{sequence}.args", std::process::id()));
+    let argfile = scratch.path().join("testrunner.args");
     let argfile_supported = jdk
         .feature_release()
         .map_err(|e| invalid(e.to_string()))?
@@ -1496,9 +1527,6 @@ pub fn run_tests(
     let mut command = std::process::Command::new(executable(&jdk.home, "java"));
     command.current_dir(options.cwd);
     if argfile_supported {
-        if let Some(parent) = argfile.parent() {
-            fs::create_dir_all(parent)?;
-        }
         jux_cache::write_argfile(&argfile, &args)?;
         command.arg(format!("@{}", path_text(&argfile)?));
     } else {
@@ -1520,20 +1548,16 @@ pub fn run_tests(
         }
     }
     let output = command.output()?;
-    let _ = fs::remove_file(argfile);
-    let text = String::from_utf8_lossy(&output.stdout);
-    let start = text.rfind("{\"discovered_tests\":").ok_or_else(|| {
-        invalid(format!(
-            "test launcher failed: {}",
+    let report_bytes = fs::read(&report_file).map_err(|_| {
+        let diagnostics = if output.stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout)
+        } else {
             String::from_utf8_lossy(&output.stderr)
-        ))
+        };
+        invalid(format!("test launcher failed: {diagnostics}"))
     })?;
-    let line = text[start..]
-        .lines()
-        .next()
-        .ok_or_else(|| invalid("missing test report"))?;
-    let report: TestSuiteReport =
-        serde_json::from_str(line).map_err(|e| invalid(format!("invalid test report: {e}")))?;
+    let report: TestSuiteReport = serde_json::from_slice(&report_bytes)
+        .map_err(|e| invalid(format!("invalid test report: {e}")))?;
     if !output.status.success() && report.failed == 0 {
         return Err(invalid(format!(
             "test launcher exited with {}",
@@ -1543,24 +1567,95 @@ pub fn run_tests(
     Ok(report)
 }
 
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return text.is_empty();
-    }
-    if pattern[0] == b'*' {
-        let double = pattern.get(1) == Some(&b'*');
-        let rest = &pattern[if double { 2 } else { 1 }..];
-        if double && rest.first() == Some(&b'/') && glob_match(&rest[1..], text) {
-            return true;
+#[derive(Clone, Copy)]
+enum GlobToken {
+    DoubleStarSlash,
+    DoubleStar,
+    SingleStar,
+    Question,
+    Literal(u8),
+}
+
+fn tokenize_glob(pattern: &[u8]) -> Vec<GlobToken> {
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < pattern.len() {
+        let token = match pattern[index] {
+            b'*' if pattern.get(index + 1) == Some(&b'*') => {
+                if pattern.get(index + 2) == Some(&b'/') {
+                    index += 3;
+                    GlobToken::DoubleStarSlash
+                } else {
+                    index += 2;
+                    GlobToken::DoubleStar
+                }
+            }
+            b'*' => {
+                index += 1;
+                GlobToken::SingleStar
+            }
+            b'?' => {
+                index += 1;
+                GlobToken::Question
+            }
+            byte => {
+                index += 1;
+                GlobToken::Literal(byte)
+            }
+        };
+        if matches!(token, GlobToken::DoubleStar | GlobToken::DoubleStarSlash)
+            && matches!(
+                tokens.last(),
+                Some(GlobToken::DoubleStar | GlobToken::DoubleStarSlash)
+            )
+        {
+            continue;
         }
-        return glob_match(rest, text)
-            || (!text.is_empty()
-                && (double || text[0] != b'/')
-                && glob_match(pattern, &text[1..]));
+        tokens.push(token);
     }
-    !text.is_empty()
-        && (pattern[0] == text[0] || (pattern[0] == b'?' && text[0] != b'/'))
-        && glob_match(&pattern[1..], &text[1..])
+    tokens
+}
+
+// Matches `pattern` against `text` in `O(|pattern| * |text|)` time with a
+// rolling DP row, avoiding the exponential backtracking of recursive `*`.
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    let n = text.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    let mut next = vec![false; n + 1];
+    for token in tokenize_glob(pattern) {
+        match token {
+            GlobToken::Literal(expected) => {
+                next[0] = false;
+                for (j, &byte) in text.iter().enumerate() {
+                    next[j + 1] = dp[j] && byte == expected;
+                }
+            }
+            GlobToken::Question => {
+                next[0] = false;
+                for (j, &byte) in text.iter().enumerate() {
+                    next[j + 1] = dp[j] && byte != b'/';
+                }
+            }
+            GlobToken::SingleStar => {
+                next[0] = dp[0];
+                for (j, &byte) in text.iter().enumerate() {
+                    next[j + 1] = dp[j + 1] || (next[j] && byte != b'/');
+                }
+            }
+            // The old recursive matcher lets `**` consume any prefix and then
+            // retries the `**/` zero-segment shortcut at the resulting
+            // position, so `**/` behaves exactly like `**` for any remainder.
+            GlobToken::DoubleStar | GlobToken::DoubleStarSlash => {
+                next[0] = dp[0];
+                for (j, _) in text.iter().enumerate() {
+                    next[j + 1] = dp[j + 1] || next[j];
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+    dp[n]
 }
 fn task_digest(
     root: &Path,
@@ -1758,6 +1853,143 @@ mod runner_identity_tests {
         assert_ne!(
             runner_identity_for(&[("a", "bc")], 8),
             runner_identity_for(&[("ab", "c")], 8)
+        );
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use std::time::{Duration, Instant};
+
+    use super::glob_match;
+
+    fn reference_glob_match(pattern: &[u8], text: &[u8]) -> bool {
+        if pattern.is_empty() {
+            return text.is_empty();
+        }
+        if pattern[0] == b'*' {
+            let double = pattern.get(1) == Some(&b'*');
+            let rest = &pattern[if double { 2 } else { 1 }..];
+            if double && rest.first() == Some(&b'/') && reference_glob_match(&rest[1..], text) {
+                return true;
+            }
+            return reference_glob_match(rest, text)
+                || (!text.is_empty()
+                    && (double || text[0] != b'/')
+                    && reference_glob_match(pattern, &text[1..]));
+        }
+        !text.is_empty()
+            && (pattern[0] == text[0] || (pattern[0] == b'?' && text[0] != b'/'))
+            && reference_glob_match(&pattern[1..], &text[1..])
+    }
+
+    fn collect_byte_sequences(
+        alphabet: &[u8],
+        max_len: usize,
+        prefix: &mut Vec<u8>,
+        visit: &mut impl FnMut(&[u8]),
+    ) {
+        visit(prefix);
+        if prefix.len() == max_len {
+            return;
+        }
+        for &byte in alphabet {
+            prefix.push(byte);
+            collect_byte_sequences(alphabet, max_len, prefix, visit);
+            prefix.pop();
+        }
+    }
+
+    fn byte_sequences(alphabet: &[u8], max_len: usize) -> Vec<Vec<u8>> {
+        let mut sequences = Vec::new();
+        let mut prefix = Vec::new();
+        collect_byte_sequences(alphabet, max_len, &mut prefix, &mut |sequence| {
+            sequences.push(sequence.to_vec());
+        });
+        sequences
+    }
+
+    #[test]
+    fn matches_expected_task_glob_cases() {
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (b"", b"", true),
+            (b"", b"a", false),
+            (b"*", b"", true),
+            (b"*", b"abc", true),
+            (b"*", b"a/b", false),
+            (b"**", b"", true),
+            (b"**", b"a", true),
+            (b"**", b"a/b", true),
+            (b"**/", b"", true),
+            (b"**/", b"a/b", true),
+            (b"**/Foo.java", b"Foo.java", true),
+            (b"**/Foo.java", b"a/b/Foo.java", true),
+            (b"**/Foo.java", b"a/b/Foo.txt", false),
+            (b"src/**/test/*.java", b"src/test/A.java", true),
+            (b"src/**/test/*.java", b"src/a/b/test/A.java", true),
+            (b"src/**/test/*.java", b"src/a/b/test/sub/A.java", false),
+            (b"a/**/b", b"a/b", true),
+            (b"a/**/b", b"a/x/y/b", true),
+            (b"a/**/b", b"ab", false),
+            (b"a?c", b"abc", true),
+            (b"a?c", b"a/c", false),
+            (b"a?c", b"ac", false),
+            (b"a**b", b"a/x/b", true),
+            (b"a**b", b"ab", true),
+            (b"a**b", b"a/x/c", false),
+        ];
+        for &(pattern, text, expected) in cases {
+            assert_eq!(
+                glob_match(pattern, text),
+                expected,
+                "pattern {:?} against text {:?}",
+                String::from_utf8_lossy(pattern),
+                String::from_utf8_lossy(text),
+            );
+        }
+    }
+
+    #[test]
+    fn matches_reference_matcher_exhaustively() {
+        let patterns = byte_sequences(b"*/?ab", 4);
+        let texts = byte_sequences(b"a/b", 4);
+        for pattern in &patterns {
+            for text in &texts {
+                assert_eq!(
+                    glob_match(pattern, text),
+                    reference_glob_match(pattern, text),
+                    "pattern {:?}, text {:?}",
+                    String::from_utf8_lossy(pattern),
+                    String::from_utf8_lossy(text),
+                );
+            }
+        }
+
+        let longer_patterns = byte_sequences(b"*/a", 6);
+        let longer_texts = byte_sequences(b"a/", 4);
+        for pattern in &longer_patterns {
+            for text in &longer_texts {
+                assert_eq!(
+                    glob_match(pattern, text),
+                    reference_glob_match(pattern, text),
+                    "pattern {:?}, text {:?}",
+                    String::from_utf8_lossy(pattern),
+                    String::from_utf8_lossy(text),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_adversarial_backtracking_quickly() {
+        let pattern = b"**/*a*/*a*/*a*/*a*/*a*/*b";
+        let text = "a/".repeat(40) + &"a".repeat(60) + "c";
+        let start = Instant::now();
+        assert!(!glob_match(pattern, text.as_bytes()));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "glob_match on adversarial path took {elapsed:?}"
         );
     }
 }

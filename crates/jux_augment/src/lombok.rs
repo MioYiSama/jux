@@ -17,9 +17,80 @@ fn annotation<'a>(annotations: &'a [String], name: &str) -> Option<(usize, &'a s
     })
 }
 
+struct TopLevelCommaSplit<'a> {
+    input: &'a str,
+    offset: usize,
+    depth: usize,
+    quote: Option<char>,
+    escaped: bool,
+    angle: bool,
+    finished: bool,
+}
+
+impl<'a> TopLevelCommaSplit<'a> {
+    const fn new(input: &'a str, angle: bool) -> Self {
+        Self {
+            input,
+            offset: 0,
+            depth: 0,
+            quote: None,
+            escaped: false,
+            angle,
+            finished: false,
+        }
+    }
+}
+
+impl<'a> Iterator for TopLevelCommaSplit<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        let start = self.offset;
+        for (relative, ch) in self.input[self.offset..].char_indices() {
+            if let Some(delimiter) = self.quote {
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == delimiter {
+                    self.quote = None;
+                }
+                continue;
+            }
+            match (self.angle, ch) {
+                (_, '"' | '\'') => self.quote = Some(ch),
+                (true, '<') | (false, '(' | '{' | '[') => self.depth += 1,
+                (true, '>') | (false, ')' | '}' | ']') => {
+                    self.depth = self.depth.saturating_sub(1);
+                }
+                (_, ',') if self.depth == 0 => {
+                    let end = self.offset + relative;
+                    self.offset = end + ch.len_utf8();
+                    return Some(&self.input[start..end]);
+                }
+                _ => {}
+            }
+        }
+        self.offset = self.input.len();
+        self.finished = true;
+        Some(&self.input[start..])
+    }
+}
+
+fn split_top_level_type_args(input: &str) -> impl Iterator<Item = &str> {
+    TopLevelCommaSplit::new(input, true)
+}
+
+fn split_top_level_annotation_args(input: &str) -> impl Iterator<Item = &str> {
+    TopLevelCommaSplit::new(input, false)
+}
+
 fn argument<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let args = text.split_once('(')?.1.rsplit_once(')')?.0;
-    for arg in args.split(',') {
+    for arg in split_top_level_annotation_args(args) {
         if let Some((key, value)) = arg.split_once('=') {
             if key.trim() == name {
                 return Some(value.trim().trim_matches('"'));
@@ -137,6 +208,34 @@ fn decapitalize(name: &str) -> String {
         first.to_lowercase().chain(chars).collect()
     })
 }
+fn param_ident(param: &str) -> &str {
+    let head = param
+        .split_once(" extends ")
+        .map_or(param, |(head, _)| head)
+        .trim_end();
+    let start = head
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_' || *ch == '$'))
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    &head[start..]
+}
+fn parameterized_type(raw_name: &str, type_params: &[String]) -> String {
+    if type_params.is_empty() {
+        return raw_name.to_owned();
+    }
+    let names: Vec<_> = type_params.iter().map(|param| param_ident(param)).collect();
+    format!("{raw_name}<{}>", names.join(", "))
+}
+fn singular_element_type(raw: &str) -> &str {
+    let raw = raw.trim();
+    let Some(rest) = raw.strip_prefix('?') else {
+        return raw;
+    };
+    rest.trim_start()
+        .strip_prefix("extends ")
+        .map_or("Object", str::trim)
+}
 
 fn constructor(
     class: &mut AugmentedClass,
@@ -168,10 +267,15 @@ fn constructor(
         anchor,
     );
     if let Some(static_name) = static_name {
-        class.add_method(
-            method(static_name, &name, params, &format!("{visibility} static")),
-            anchor,
+        let type_params = class.declaration.type_params.clone();
+        let mut factory = method(
+            static_name,
+            &parameterized_type(&name, &type_params),
+            params,
+            &format!("{visibility} static"),
         );
+        factory.type_params = type_params;
+        class.add_method(factory, anchor);
     }
 }
 
@@ -185,6 +289,66 @@ fn singular_name(name: &str) -> String {
     }
 }
 
+fn add_field_methods(
+    nested: &mut TypeDeclShape,
+    field: &FieldDeclShape,
+    field_name: &str,
+    prefix: &str,
+    return_builder: &str,
+) {
+    let Some((_, singular)) = annotation(&field.annotations, "Singular") else {
+        nested.methods.push(method(
+            field_name,
+            return_builder,
+            vec![param(field)],
+            "public",
+        ));
+        return;
+    };
+    let singular_name = argument(singular, "value")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| singular_name(&field.name), str::to_owned);
+    let generic = field
+        .ty
+        .split_once('<')
+        .and_then(|(_, tail)| tail.rsplit_once('>'))
+        .map_or("Object", |(inner, _)| inner);
+    let mut types = split_top_level_type_args(generic).map(str::trim);
+    let element = singular_element_type(types.next().unwrap_or("Object"));
+    let mut params = vec![ParamShape {
+        name: singular_name.clone(),
+        ty: element.into(),
+        ..Default::default()
+    }];
+    if let Some(value) = types.next() {
+        params.push(ParamShape {
+            name: "value".into(),
+            ty: singular_element_type(value).into(),
+            ..Default::default()
+        });
+    }
+    let singular_name = if prefix.is_empty() {
+        singular_name
+    } else {
+        format!("{prefix}{}", capitalize(&singular_name))
+    };
+    nested
+        .methods
+        .push(method(&singular_name, return_builder, params, "public"));
+    nested.methods.push(method(
+        field_name,
+        return_builder,
+        vec![param(field)],
+        "public",
+    ));
+    nested.methods.push(method(
+        &format!("clear{}", capitalize(&field.name)),
+        return_builder,
+        Vec::new(),
+        "public",
+    ));
+}
+
 fn builder(
     class: &mut AugmentedClass,
     fields: &[FieldDeclShape],
@@ -192,6 +356,7 @@ fn builder(
     anchor: SyntheticOrigin,
     result_type: &str,
     super_builder: bool,
+    type_params: &[String],
 ) {
     let name = argument(text, "builderClassName")
         .filter(|s| !s.is_empty())
@@ -205,10 +370,14 @@ fn builder(
         kind: TypeKind::Class,
         ..Default::default()
     };
-    if super_builder {
+    let parameterized_builder = parameterized_type(&name, type_params);
+    let return_builder = if super_builder {
         nested.type_params = vec!["C".into(), "B".into()];
-    }
-    let return_builder = if super_builder { "B" } else { &name };
+        "B".to_owned()
+    } else {
+        nested.type_params = type_params.to_vec();
+        parameterized_builder.clone()
+    };
     let prefix = argument(text, "setterPrefix").unwrap_or("");
     for field in fields {
         let field_name = if prefix.is_empty() {
@@ -222,57 +391,7 @@ fn builder(
             modifiers: "private".into(),
             ..Default::default()
         });
-        if let Some((_, singular)) = annotation(&field.annotations, "Singular") {
-            let singular_name = argument(singular, "value")
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| singular_name(&field.name), str::to_owned);
-            let generic = field
-                .ty
-                .split_once('<')
-                .and_then(|(_, tail)| tail.rsplit_once('>'))
-                .map_or("Object", |(inner, _)| inner);
-            let mut types = generic.split(',').map(str::trim);
-            let element = types.next().unwrap_or("Object");
-            let mut params = vec![ParamShape {
-                name: singular_name.clone(),
-                ty: element.into(),
-                ..Default::default()
-            }];
-            if let Some(value) = types.next() {
-                params.push(ParamShape {
-                    name: "value".into(),
-                    ty: value.into(),
-                    ..Default::default()
-                });
-            }
-            let singular_name = if prefix.is_empty() {
-                singular_name
-            } else {
-                format!("{prefix}{}", capitalize(&singular_name))
-            };
-            nested
-                .methods
-                .push(method(&singular_name, return_builder, params, "public"));
-            nested.methods.push(method(
-                &field_name,
-                return_builder,
-                vec![param(field)],
-                "public",
-            ));
-            nested.methods.push(method(
-                &format!("clear{}", capitalize(&field.name)),
-                return_builder,
-                Vec::new(),
-                "public",
-            ));
-        } else {
-            nested.methods.push(method(
-                &field_name,
-                return_builder,
-                vec![param(field)],
-                "public",
-            ));
-        }
+        add_field_methods(&mut nested, field, &field_name, prefix, &return_builder);
     }
     let build_name = argument(text, "buildMethodName")
         .filter(|s| !s.is_empty())
@@ -282,10 +401,35 @@ fn builder(
         .push(method(build_name, result_type, Vec::new(), "public"));
     let factory = argument(text, "builderMethodName").unwrap_or("builder");
     if !factory.is_empty() {
-        class.add_method(method(factory, &name, Vec::new(), "public static"), anchor);
+        let mut factory_method = method(
+            factory,
+            if super_builder {
+                &name
+            } else {
+                &parameterized_builder
+            },
+            Vec::new(),
+            "public static",
+        );
+        if !super_builder {
+            factory_method.type_params = type_params.to_vec();
+        }
+        class.add_method(factory_method, anchor);
     }
     if bool_arg(text, "toBuilder", false) {
-        class.add_method(method("toBuilder", &name, Vec::new(), "public"), anchor);
+        class.add_method(
+            method(
+                "toBuilder",
+                if super_builder {
+                    &name
+                } else {
+                    &parameterized_builder
+                },
+                Vec::new(),
+                "public",
+            ),
+            anchor,
+        );
     }
     class.nested_types.push(SyntheticType {
         declaration: nested,
@@ -350,6 +494,7 @@ fn accessors(config: &LombokConfig, class: &mut AugmentedClass, original: &TypeD
     let data = annotation(annotations, "Data");
     let value = annotation(annotations, "Value");
     let utility = annotation(annotations, "UtilityClass");
+    let self_type = parameterized_type(&original.name, &original.type_params);
     let accessors = annotation(annotations, "Accessors").map_or("", |(_, text)| text);
     let fluent = bool_arg(
         accessors,
@@ -477,7 +622,7 @@ fn accessors(config: &LombokConfig, class: &mut AugmentedClass, original: &TypeD
                 index,
                 method(
                     &name,
-                    if chain { &original.name } else { "void" },
+                    if chain { &self_type } else { "void" },
                     vec![param(field)],
                     &visibility,
                 ),
@@ -491,7 +636,7 @@ fn accessors(config: &LombokConfig, class: &mut AugmentedClass, original: &TypeD
                 index,
                 method(
                     &format!("with{cap}"),
-                    &original.name,
+                    &self_type,
                     vec![param(field)],
                     &visibility,
                 ),
@@ -683,13 +828,19 @@ fn builders(
         } else {
             eligible
         };
+        let result_type = if super_builder {
+            original.name.clone()
+        } else {
+            parameterized_type(&original.name, &original.type_params)
+        };
         builder(
             class,
             &fields,
             text,
             type_origin(index),
-            &original.name,
+            &result_type,
             super_builder,
+            &original.type_params,
         );
     }
     for (method_index, original_method) in original.methods.iter().enumerate() {
@@ -705,9 +856,14 @@ fn builders(
                 })
                 .collect();
             let result = if original_method.constructor {
-                &original.name
+                parameterized_type(&original.name, &original.type_params)
             } else {
-                &original_method.return_type
+                original_method.return_type.clone()
+            };
+            let type_params = if original_method.constructor {
+                &original.type_params
+            } else {
+                &original_method.type_params
             };
             builder(
                 class,
@@ -717,8 +873,9 @@ fn builders(
                     trigger_decl: TriggerDecl::Method(crate::origin_index(method_index)),
                     annotation_idx: Some(crate::origin_index(index)),
                 },
-                result,
+                &result,
                 false,
+                type_params,
             );
         }
     }

@@ -518,3 +518,40 @@ fn conditional_profile_cli_warning() -> io::Result<()> {
     let _: toml::Value = toml::from_str(&manifest).expect("parse manifest");
     Ok(())
 }
+
+#[test]
+fn test_runner_ignores_adversarial_json_on_user_stdout() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(
+        root,
+        "<groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>",
+        r#"
+package gate;
+import org.junit.Test;
+import static org.junit.Assert.fail;
+public class InvocationTest {
+  @Test public void printsAdversarialReport() {
+    System.out.println("{\"discovered_tests\":99,\"executed_invocations\":99,\"passed\":99,\"failed\":0,\"skipped\":0,\"aborted\":0,\"failures\":[]}");
+    System.out.print("{\"discovered_tests\":broken");
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+      System.out.println("{\"discovered_tests\":99,\"executed_invocations\":99,\"passed\":99,\"failed\":0,\"skipped\":0,\"aborted\":0,\"failures\":[]}");
+      System.out.flush();
+    }));
+    fail("adversarial failure");
+  }
+}
+"#,
+    )?;
+    migrate(root);
+    let report = report(root, &[], 1);
+    assert_eq!(report["discovered_tests"], 1);
+    assert_eq!(report["executed_invocations"], 1);
+    assert_eq!(report["passed"], 0);
+    assert_eq!(report["failed"], 1);
+    assert_eq!(report["skipped"], 0);
+    assert_eq!(report["aborted"], 0);
+    let failures = report["failures"].to_string();
+    assert!(failures.contains("adversarial failure"), "{failures}");
+    Ok(())
+}

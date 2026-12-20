@@ -154,6 +154,7 @@ fn validate_targets(targets: Vec<PathBuf>, mode: RunMode) -> Result<ValidatedTar
 
 /// Executes the `jux fmt` command and returns the desired process exit code.
 pub(crate) fn run(args: &FmtArgs) -> Result<ExitCode> {
+    let _span = jux_base::trace::span("cli", "fmt");
     let explicit_config = load_explicit_config(args.config.as_deref())?;
     let mode = args.mode();
 

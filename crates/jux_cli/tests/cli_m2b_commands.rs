@@ -239,6 +239,14 @@ fn javac() -> PathBuf {
     )
 }
 
+fn java() -> PathBuf {
+    let name = format!("java{}", env::consts::EXE_SUFFIX);
+    env::var_os("JAVA_HOME").map_or_else(
+        || PathBuf::from(&name),
+        |home| Path::new(&home).join("bin").join(&name),
+    )
+}
+
 fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)?;
     fs::write(
@@ -650,6 +658,153 @@ fn empty_classpath_warm_parity() -> io::Result<()> {
             .arg("Main"));
         assert_eq!(output.stdout, b"7");
     }
+    Ok(())
+}
+
+#[test]
+fn native_lifecycle_init_add_remove_pack_preserves_comments_and_produces_deterministic_jar()
+-> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    let command = || {
+        let mut command = Command::new(JUX);
+        command
+            .current_dir(&project)
+            .env("JUX_HOME", root.join("home"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("JUX_JAVACD_IDLE_SECONDS", "2")
+            .env_remove("JUX_CONFIG_HOME")
+            .env_remove("JUX_CACHE")
+            .env_remove("JUX_CACHE_DIR")
+            .env_remove("JUX_JDK")
+            .env_remove("JUX_NO_DAEMON");
+        command
+    };
+
+    run(command().args(["init", "--group", "com.example", "--name", "demo"]));
+    let manifest_path = project.join("jux.toml");
+    let generated = fs::read_to_string(&manifest_path)?;
+    let manifest =
+        jux_manifest::Manifest::load(&manifest_path).expect("strict manifest validation");
+    let package = manifest.package.as_ref().expect("package metadata");
+    assert_eq!(package.group.as_deref(), Some("com.example"));
+    assert_eq!(package.name.as_deref(), Some("demo"));
+    assert_eq!(package.version.as_deref(), Some("0.1.0"));
+    assert_eq!(package.main.as_deref(), Some("com.example.App"));
+    let release = manifest
+        .compile
+        .release
+        .as_deref()
+        .expect("compile release");
+    assert!(matches!(release, "17" | "21" | "25"), "{release}");
+    assert!(project.join("src/main/java/com/example/App.java").is_file());
+    let gitignore = fs::read_to_string(project.join(".gitignore"))?;
+    assert!(
+        gitignore.lines().any(|line| line.trim() == "/target/"),
+        "{gitignore:?}"
+    );
+
+    let output = command()
+        .args(["init", "--group", "com.example", "--name", "demo"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
+    assert_eq!(fs::read_to_string(&manifest_path)?, generated);
+
+    fs::write(
+        &manifest_path,
+        format!("{generated}[dependencies]\n# keep this comment\n"),
+    )?;
+
+    let output = command()
+        .args(["add", "demo:missing", "--offline", "--no-sync"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("version"), "{stderr}");
+
+    run(command().args(["add", "demo:dep:1.0.0", "--no-sync"]));
+    let added = fs::read_to_string(&manifest_path)?;
+    assert!(added.contains("# keep this comment"), "{added}");
+    let manifest = jux_manifest::Manifest::load(&manifest_path).expect("strict manifest after add");
+    let dependency = manifest.dependencies.get("demo:dep").expect("demo:dep");
+    assert_eq!(dependency.version.as_deref(), Some("1.0.0"));
+
+    run(command().args(["remove", "demo:dep", "--no-sync"]));
+    let removed = fs::read_to_string(&manifest_path)?;
+    assert!(removed.contains("# keep this comment"), "{removed}");
+    assert!(!removed.contains("demo:dep"), "{removed}");
+    let manifest =
+        jux_manifest::Manifest::load(&manifest_path).expect("strict manifest after remove");
+    assert!(manifest.dependencies.is_empty());
+
+    run(command().args(["lock", "--offline"]));
+    assert!(project.join("jux.lock").is_file());
+
+    run(command().args(["pack", "--locked", "--offline"]));
+    let jar = project.join("target/demo-0.1.0.jar");
+    assert!(jar.is_file());
+    let first = Sha256Digest::hash(&fs::read(&jar)?).to_hex();
+
+    let output = run(Command::new(java())
+        .current_dir(&project)
+        .arg("-jar")
+        .arg(&jar));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "Hello from demo!"
+    );
+
+    run(command().args(["pack", "--locked", "--offline"]));
+    let second = Sha256Digest::hash(&fs::read(&jar)?).to_hex();
+    assert_eq!(first, second, "jux pack must be byte-identical across runs");
+    Ok(())
+}
+
+#[test]
+fn add_without_version_selects_highest_stable_release() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    let repo = root.join("repo");
+    let metadata = repo.join("local/dep");
+    fs::create_dir_all(&metadata)?;
+    fs::write(
+        metadata.join("maven-metadata.xml"),
+        "<metadata><versioning><versions><version>1.0.0</version><version>1.2.0</version><version>1.4.0-jre</version><version>2.0.0-RC1</version><version>2.1.0-SNAPSHOT</version></versions></versioning></metadata>",
+    )?;
+    fs::write(
+        project.join("jux.toml"),
+        format!(
+            "[package]\ngroup = \"com.example\"\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[repositories]]\nid = \"fixture\"\nurl = \"{}\"\nreleases = true\nsnapshots = false\n",
+            file_url(&repo)
+        ),
+    )?;
+    let mut command = Command::new(JUX);
+    command
+        .current_dir(&project)
+        .env("JUX_HOME", root.join("home"))
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env_remove("JUX_CONFIG_HOME")
+        .env_remove("JUX_CACHE")
+        .env_remove("JUX_CACHE_DIR")
+        .env_remove("JUX_JDK")
+        .args(["add", "local:dep", "--no-sync"]);
+    run(&mut command);
+    let manifest = jux_manifest::Manifest::load(&project.join("jux.toml"))
+        .expect("strict manifest validation");
+    assert_eq!(
+        manifest
+            .dependencies
+            .get("local:dep")
+            .and_then(|dependency| dependency.version.as_deref()),
+        Some("1.4.0-jre")
+    );
     Ok(())
 }
 

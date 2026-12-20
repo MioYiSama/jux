@@ -152,6 +152,7 @@ public final class TestRunner {
     public static void main(String[] args) throws Exception {
         if (args.length < 1) throw new IllegalArgumentException("expected test classes directory");
         Path root = Paths.get(args[0]); filter = args.length > 1 && !args[1].isEmpty() ? args[1] : null;
+        Path reportPath = args.length > 2 && !args[2].isEmpty() ? Paths.get(args[2]) : null;
         int separator = filter == null ? -1 : filter.indexOf('#');
         String selectedClass = separator < 0 ? null : filter.substring(0, separator);
         String methodName = separator < 0 ? null : filter.substring(separator + 1);
@@ -164,7 +165,12 @@ public final class TestRunner {
                 throw new IllegalStateException("no JUnit engine or JUnit 4 found");
             }
         }
-        System.out.println("{\"discovered_tests\":" + discovered + ",\"executed_invocations\":" + executed + ",\"passed\":" + passed + ",\"failed\":" + failed + ",\"skipped\":" + skipped + ",\"aborted\":" + aborted + ",\"failures\":[" + failures.stream().map(TestRunner::json).collect(Collectors.joining(",")) + "]}");
+        String payload = "{\"discovered_tests\":" + discovered + ",\"executed_invocations\":" + executed + ",\"passed\":" + passed + ",\"failed\":" + failed + ",\"skipped\":" + skipped + ",\"aborted\":" + aborted + ",\"failures\":[" + failures.stream().map(TestRunner::json).collect(Collectors.joining(",")) + "]}";
+        if (reportPath != null) {
+            Files.write(reportPath, payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } else {
+            System.out.println(payload);
+        }
         if (failed != 0) System.exit(1);
     }
 }

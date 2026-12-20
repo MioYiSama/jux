@@ -30,7 +30,7 @@ jobs:
         run: cargo tree --locked --workspace --duplicates
       - name: Check dependency policies
         if: ${{ !cancelled() }}
-        run: cargo deny --locked check bans sources
+        run: cargo deny --locked check advisories bans licenses sources
       - name: Audit dependencies
         if: ${{ !cancelled() }}
         run: cargo audit --file Cargo.lock
@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [fuzz_lexer, fuzz_parser, fuzz_classfile, fuzz_manifest, fuzz_maven]
+        target: [fuzz_lexer, fuzz_parser, fuzz_classfile, fuzz_manifest, fuzz_maven, fuzz_stub, fuzz_fmt]
     steps:
       - uses: actions/checkout@v7
         with:

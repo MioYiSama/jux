@@ -680,3 +680,150 @@ fn snapshot_metadata_and_gradle_redirect() {
     assert_eq!(artifact.logical_filename, "native.jar");
     assert_eq!(fs::read(artifact.path).expect("bytes"), b"content");
 }
+
+#[test]
+fn rejects_oversized_metadata_stream_before_exhausting_memory() -> std::io::Result<()> {
+    use std::{
+        io::{ErrorKind, Write},
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    const METADATA_LIMIT: usize = 32 * 1024 * 1024;
+    let temp = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let repository = Repository {
+        id: "loopback".into(),
+        url,
+        releases: true,
+        snapshots: false,
+    };
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let (mut socket, _) = listener.accept()?;
+        read_request_headers(&mut socket)?;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            METADATA_LIMIT + 1
+        )?;
+        drop(socket);
+        let (mut socket, _) = listener.accept()?;
+        read_request_headers(&mut socket)?;
+        socket.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )?;
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut write_body = || -> std::io::Result<()> {
+            for _ in 0..=(METADATA_LIMIT / chunk.len()) {
+                write!(socket, "{:x}\r\n", chunk.len())?;
+                socket.write_all(&chunk)?;
+                socket.write_all(b"\r\n")?;
+            }
+            socket.write_all(b"0\r\n\r\n")
+        };
+        match write_body() {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    });
+    let client =
+        RepositoryClient::new(vec![repository], temp.path().join("cache")).expect("create client");
+    let coord: ArtifactCoord = "g:a:1".parse().expect("coordinate");
+    let error = client.pom(&coord).expect_err("oversized content length");
+    assert!(
+        matches!(
+            &error,
+            jux_maven::MavenError::Invalid(message) if message.contains("exceeds size limit")
+        ),
+        "unexpected error: {error:?}"
+    );
+    let started = Instant::now();
+    let error = client.pom(&coord).expect_err("oversized stream");
+    assert!(
+        matches!(
+            &error,
+            jux_maven::MavenError::Invalid(message) if message.contains("exceeds size limit")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "oversized stream was not aborted promptly: {:?}",
+        started.elapsed()
+    );
+    server.join().expect("fixture server")?;
+    Ok(())
+}
+
+#[test]
+fn aborts_stalled_http_body_on_read_timeout() -> std::io::Result<()> {
+    use std::{
+        io::{ErrorKind, Read, Write},
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    let temp = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let repository = Repository {
+        id: "loopback".into(),
+        url,
+        releases: true,
+        snapshots: false,
+    };
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let (mut socket, _) = listener.accept()?;
+        read_request_headers(&mut socket)?;
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n")?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut byte = [0_u8; 1];
+        loop {
+            match socket.read(&mut byte) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::TimedOut
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    });
+    let client = RepositoryClient::new(vec![repository], temp.path().join("cache"))
+        .expect("create client")
+        .with_read_timeout(Duration::from_millis(100));
+    let coord: ArtifactCoord = "g:a:1".parse().expect("coordinate");
+    let started = Instant::now();
+    let error = client.pom(&coord).expect_err("stalled body");
+    let elapsed = started.elapsed();
+    let jux_maven::MavenError::Http(http) = &error else {
+        panic!("expected HTTP timeout, got {error:?}");
+    };
+    assert!(http.is_timeout(), "expected timeout, got {error:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stalled response did not abort promptly: {elapsed:?}"
+    );
+    drop(client);
+    server.join().expect("fixture server")?;
+    Ok(())
+}

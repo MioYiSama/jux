@@ -3,3 +3,7 @@
 /tests/fuzz/artifacts/
 /tests/fuzz/corpus/
 /tests/fuzz/coverage/
+/.corpus/
+.DS_Store
+*.swp
+*~

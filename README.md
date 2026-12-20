@@ -57,7 +57,7 @@ preset = "minimal"
 "suspicious/lowercase-long-suffix" = "error"
 ```
 
-源码默认位于 `src/main/java`，测试位于 `src/test/java`。在项目根目录运行 `jux check` 检查本地源码，或运行 `jux check --fix` 写入安全修复；这个示例不需要联网解析依赖。对于有外部依赖的原生项目，`jux sync` 会联网解析依赖并填充缓存。[声明式清单规范](docs/architecture/01-cli-and-manifest.md#2-juxtoml-声明式清单规范single-source-of-truth) 是架构设计目标，包含尚未实现的配置，并非当前版本的配置参考。
+源码默认位于 `src/main/java`，测试位于 `src/test/java`。在项目根目录运行 `jux check` 检查本地源码，或运行 `jux check --fix` 写入安全修复；这个示例不需要联网解析依赖。对于有外部依赖的原生项目，`jux sync` 会联网解析依赖并填充缓存。[声明式清单规范](docs/architecture/01-cli-and-manifest.md#2-juxtoml-声明式清单规范single-source-of-truth) 是架构设计目标，包含尚未实现的配置，并非当前版本的配置参考；当前版本实际支持的配置项见[当前版本 `jux.toml` 配置参考](docs/manifest-reference.md)。
 
 已有 Maven 项目可先预览迁移：
 

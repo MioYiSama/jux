@@ -1,8 +1,8 @@
-use crate::{Dependency, Manifest, ManifestError, Workspace};
-use jux_base::Sha256Digest;
+use crate::{Dependency, Manifest, ManifestError, Repository, ResolutionProfile, Workspace};
+use indexmap::IndexMap;
+use jux_base::{Sha256Digest, Sha256Hasher};
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write as _,
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -160,19 +160,28 @@ impl LoadedWorkspace {
         result.topological_order()?;
         Ok(result)
     }
-    /// Return a stable SHA-256 over parsed, resolved manifests and relative member paths.
+    /// Return a stable SHA-256 over dependency-resolution inputs and relative member paths.
     pub fn manifest_hash(&self) -> Sha256Digest {
-        let mut normalized = format!("jux-manifest-v1\n{:?}\n", self.manifest);
+        let mut hasher = Sha256Hasher::new();
+        feed_str(&mut hasher, "jux-manifest-canonical-v2");
+        let workspace = self.manifest.workspace.as_ref();
+        let profile = workspace.map_or(ResolutionProfile::PubGrub, |workspace| workspace.resolver);
+        feed_str(
+            &mut hasher,
+            match profile {
+                ResolutionProfile::PubGrub => "pubgrub",
+                ResolutionProfile::MavenCompat => "maven-compat",
+            },
+        );
+        feed_repositories(&mut hasher, &self.manifest.repositories);
+        let empty = IndexMap::new();
+        let shared = workspace.map_or(&empty, |workspace| &workspace.dependencies);
+        feed_dependency_map(&mut hasher, "workspace-dependencies", shared);
+        feed_count(&mut hasher, self.modules.len());
         for module in &self.modules {
-            let relative = module.root.strip_prefix(&self.root).unwrap_or(&module.root);
-            let _ = writeln!(
-                normalized,
-                "{}\n{:?}",
-                relative.to_string_lossy().replace('\\', "/"),
-                module.manifest
-            );
+            feed_module(&mut hasher, &self.root, module);
         }
-        Sha256Digest::hash(normalized.as_bytes())
+        hasher.finalize()
     }
     /// Return modules in dependency-first topological order.
     ///
@@ -248,6 +257,100 @@ impl LoadedWorkspace {
         }
         Ok(out)
     }
+}
+fn feed_count(hasher: &mut Sha256Hasher, count: usize) {
+    hasher.update(&(count as u64).to_le_bytes());
+}
+fn feed_bytes(hasher: &mut Sha256Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+fn feed_str(hasher: &mut Sha256Hasher, value: &str) {
+    feed_bytes(hasher, value.as_bytes());
+}
+fn feed_opt_str(hasher: &mut Sha256Hasher, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update(&[1]);
+            feed_str(hasher, value);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+fn feed_bool(hasher: &mut Sha256Hasher, value: bool) {
+    hasher.update(&[u8::from(value)]);
+}
+fn feed_repositories(hasher: &mut Sha256Hasher, repositories: &[Repository]) {
+    feed_count(hasher, repositories.len());
+    for repository in repositories {
+        feed_str(hasher, &repository.id);
+        feed_str(hasher, &repository.url);
+        feed_bool(hasher, repository.releases);
+        feed_bool(hasher, repository.snapshots);
+    }
+}
+fn feed_dependency_map(
+    hasher: &mut Sha256Hasher,
+    label: &str,
+    dependencies: &IndexMap<String, Dependency>,
+) {
+    feed_str(hasher, label);
+    feed_count(hasher, dependencies.len());
+    for (coordinate, dependency) in dependencies {
+        feed_str(hasher, coordinate);
+        feed_opt_str(hasher, dependency.version.as_deref());
+        feed_opt_str(hasher, dependency.classifier.as_deref());
+        feed_opt_str(hasher, dependency.ext.as_deref());
+        feed_count(hasher, dependency.exclusions.len());
+        for exclusion in &dependency.exclusions {
+            feed_str(hasher, exclusion);
+        }
+        feed_bool(hasher, dependency.optional);
+        feed_bool(hasher, dependency.workspace);
+        feed_opt_str(hasher, dependency.path.as_deref());
+    }
+}
+fn feed_module(hasher: &mut Sha256Hasher, workspace_root: &Path, module: &WorkspaceModule) {
+    let relative = module
+        .root
+        .strip_prefix(workspace_root)
+        .unwrap_or(&module.root);
+    feed_str(hasher, &relative.to_string_lossy().replace('\\', "/"));
+    feed_str(hasher, &module.id);
+    let package = module.manifest.package.as_ref();
+    feed_opt_str(hasher, package.and_then(|package| package.group.as_deref()));
+    feed_opt_str(hasher, package.and_then(|package| package.name.as_deref()));
+    feed_opt_str(
+        hasher,
+        package.and_then(|package| package.version.as_deref()),
+    );
+    feed_repositories(hasher, &module.manifest.repositories);
+    feed_opt_str(hasher, module.manifest.compile.release.as_deref());
+    feed_opt_str(hasher, module.manifest.compile.target.as_deref());
+    feed_dependency_map(hasher, "dependencies", &module.manifest.dependencies);
+    feed_dependency_map(
+        hasher,
+        "provided-dependencies",
+        &module.manifest.provided_dependencies,
+    );
+    feed_dependency_map(
+        hasher,
+        "runtime-dependencies",
+        &module.manifest.runtime_dependencies,
+    );
+    feed_dependency_map(
+        hasher,
+        "test-dependencies",
+        &module.manifest.test_dependencies,
+    );
+    feed_dependency_map(
+        hasher,
+        "annotation-processors",
+        &module.manifest.annotation_processors,
+    );
+    feed_dependency_map(hasher, "boms", &module.manifest.boms);
 }
 fn discover_manifest(path: &Path) -> Result<(PathBuf, Manifest), ManifestError> {
     let start = if path.is_file() {

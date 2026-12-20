@@ -21,6 +21,8 @@ mod idx;
 mod line_index;
 mod spec;
 mod text;
+pub mod trace;
+mod view;
 
 pub use digest::{Digest, DigestHasher, ParseDigestError, Sha256Digest, Sha256Hasher};
 pub use idx::{Arena, ArenaIter, FileId, Idx, IdxOverflowError, IdxRange, IdxRangeIter};
@@ -33,6 +35,7 @@ pub use text::{
     DisplayCol, InvalidRangeError, LineCol, LspPosition, TextOffsetOverflowError, Utf8Offset,
     Utf8Range, Utf16Offset, Utf16Range,
 };
+pub use view::{CompilationView, SourceVisibility};
 
 #[cfg(test)]
 const _: () = {
@@ -53,6 +56,8 @@ const _: () = {
     assert_send_sync_static::<SpecChannel>();
     assert_send_sync_static::<ReleaseTarget>();
     assert_send_sync_static::<PlatformApiMode>();
+    assert_send_sync_static::<SourceVisibility>();
+    assert_send_sync_static::<CompilationView>();
     assert_send_sync_static::<Digest>();
     assert_send_sync_static::<Sha256Digest>();
 };

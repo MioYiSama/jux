@@ -411,7 +411,7 @@ fn concurrent_pin_and_migrate_preserve_both() {
         "writer completed while project lock was held"
     );
     let text = fs::read_to_string(config).expect("read config");
-    let value: toml::Value = text.parse().expect("valid TOML");
+    let value: toml::Value = toml::from_str(&text).expect("valid TOML");
     assert!(text.contains("# keep this comment"));
     assert_eq!(value["sentinel"].as_bool(), Some(true));
     assert_eq!(value["toolchain"]["jdk"].as_str(), Some("21"));
@@ -455,10 +455,9 @@ fn migration_lock_boundaries_and_first_creation() {
         .output()
         .expect("pin");
     check_status(&pin, 0);
-    let value: toml::Value = fs::read_to_string(root.join("jux.toml"))
-        .expect("config")
-        .parse()
-        .expect("valid TOML");
+    let value: toml::Value =
+        toml::from_str(&fs::read_to_string(root.join("jux.toml")).expect("config"))
+            .expect("valid TOML");
     assert_eq!(value["toolchain"]["jdk"].as_str(), Some("21"));
 }
 
@@ -488,10 +487,9 @@ fn pin_creates_missing_configuration() {
         .output()
         .expect("pin");
     check_status(&output, 0);
-    let value: toml::Value = fs::read_to_string(root.join("jux.toml"))
-        .expect("config")
-        .parse()
-        .expect("valid TOML");
+    let value: toml::Value =
+        toml::from_str(&fs::read_to_string(root.join("jux.toml")).expect("config"))
+            .expect("valid TOML");
     assert_eq!(value["toolchain"]["jdk"].as_str(), Some("21"));
 }
 
@@ -523,10 +521,8 @@ fn checkstyle_migration_preserves_existing_config_and_activates_rules() {
     check_status(&written, 0);
     let config = fs::read(root.join("jux.toml")).expect("written config");
     assert_eq!(config, dry.stdout);
-    let toml: toml::Value = String::from_utf8(config)
-        .expect("UTF-8 config")
-        .parse()
-        .expect("valid TOML");
+    let toml: toml::Value =
+        toml::from_str(&String::from_utf8(config).expect("UTF-8 config")).expect("valid TOML");
     assert_eq!(toml["fmt"]["line-width"].as_integer(), Some(92));
     assert_eq!(toml["fmt"]["indent-width"].as_integer(), Some(3));
     assert_eq!(toml["toolchain"]["java"].as_str(), Some("21"));

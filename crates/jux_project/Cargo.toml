@@ -17,7 +17,6 @@ jux_jdk.workspace = true
 jux_cache.workspace = true
 jux_manifest.workspace = true
 jux_resolver.workspace = true
-jux_sema.workspace = true
 indexmap.workspace = true
 quick-xml.workspace = true
 serde.workspace = true

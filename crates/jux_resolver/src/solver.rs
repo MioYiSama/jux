@@ -1,5 +1,7 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use jux_base::ReleaseTarget;
 use jux_cache::{CasStore, JuxDirs};
 use jux_manifest::{
     LoadedWorkspace, LockArtifact, LockModule, LockPackage, Lockfile, ResolutionProfile,
@@ -42,6 +44,8 @@ pub struct ModuleRequest {
     pub management: Vec<jux_maven::Dependency>,
     /// Direct dependencies exported by workspace modules, keyed by module ID.
     pub module_exports: BTreeMap<String, Vec<Dependency>>,
+    /// Java release target used to filter Gradle JVM variants.
+    pub target_release: Option<u16>,
 }
 
 /// Resolved paths and the corresponding lockfile records.
@@ -62,6 +66,14 @@ enum Role {
     TestCompile,
     TestRuntime,
     Processor,
+}
+
+#[derive(Clone, Copy)]
+struct RoleConfig<'a> {
+    profile: ResolutionProfile,
+    management: &'a [jux_maven::Dependency],
+    exports: &'a BTreeMap<String, Vec<Dependency>>,
+    target_release: Option<u16>,
 }
 
 fn visible(profile: ResolutionProfile, role: Role, scope: &str) -> bool {
@@ -131,10 +143,91 @@ pub(crate) struct GradleVariant {
     pub(crate) capabilities: Vec<jux_maven::GradleCapability>,
 }
 
+fn gradle_attribute<'a>(variant: &'a jux_maven::GradleVariant, key: &str) -> Option<&'a str> {
+    variant.attributes.get(key).and_then(|value| value.as_str())
+}
+
+fn gradle_jvm_version(variant: &jux_maven::GradleVariant) -> Option<u16> {
+    let value = variant.attributes.get("org.gradle.jvm.version")?;
+    value
+        .as_u64()
+        .and_then(|number| u16::try_from(number).ok())
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<u16>().ok())
+        })
+}
+
+/// Selects the standard JVM library variant matching the requested usage and target release.
+fn select_gradle_variant(
+    module: jux_maven::GradleModule,
+    coord: &ArtifactCoord,
+    compile: bool,
+    target_release: Option<u16>,
+) -> Option<jux_maven::GradleVariant> {
+    let usage = if compile { "java-api" } else { "java-runtime" };
+    module
+        .variants
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, variant)| {
+            if gradle_attribute(&variant, "org.gradle.usage") != Some(usage) {
+                return None;
+            }
+            if !matches!(
+                gradle_attribute(&variant, "org.gradle.category"),
+                None | Some("library")
+            ) {
+                return None;
+            }
+            if !matches!(
+                gradle_attribute(&variant, "org.gradle.libraryelements"),
+                None | Some("jar")
+            ) {
+                return None;
+            }
+            if !matches!(
+                gradle_attribute(&variant, "org.gradle.jvm.environment"),
+                None | Some("standard-jvm")
+            ) {
+                return None;
+            }
+            let jvm_version = gradle_jvm_version(&variant);
+            if let (Some(max), Some(version)) = (target_release, jvm_version)
+                && version > max
+            {
+                return None;
+            }
+            let has_default_capability = variant.capabilities.is_empty()
+                || variant.capabilities.iter().any(|capability| {
+                    capability.group == coord.group && capability.name == coord.artifact
+                });
+            let is_standard_jvm =
+                gradle_attribute(&variant, "org.gradle.jvm.environment") == Some("standard-jvm");
+            let version_score = match target_release {
+                Some(_) => i32::from(jvm_version.unwrap_or(0)),
+                None => -i32::from(jvm_version.unwrap_or(0)),
+            };
+            Some((
+                (
+                    has_default_capability,
+                    is_standard_jvm,
+                    version_score,
+                    Reverse(index),
+                ),
+                variant,
+            ))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, variant)| variant)
+}
+
 pub(crate) fn gradle_variant(
     client: &RepositoryClient,
     coord: &ArtifactCoord,
     compile: bool,
+    target_release: Option<u16>,
 ) -> Result<Option<GradleVariant>, jux_maven::MavenError> {
     let mut current = coord.clone();
     let mut visited = HashSet::new();
@@ -147,13 +240,7 @@ pub(crate) fn gradle_variant(
         let Some(module) = client.gradle_module(&current)? else {
             return Ok(None);
         };
-        let usage = if compile { "java-api" } else { "java-runtime" };
-        let Some(variant) = module.variants.into_iter().find(|v| {
-            v.attributes
-                .get("org.gradle.usage")
-                .and_then(|v| v.as_str())
-                == Some(usage)
-        }) else {
+        let Some(variant) = select_gradle_variant(module, &current, compile, target_release) else {
             return Ok(None);
         };
         if let Some(redirect) = variant.available_at {
@@ -220,13 +307,15 @@ struct Pending {
 )]
 fn role_graph(
     poms: &EffectivePomResolver<'_>,
-    profile: ResolutionProfile,
+    config: RoleConfig<'_>,
     roots: &[Dependency],
-    management: &[jux_maven::Dependency],
-    exports: &BTreeMap<String, Vec<Dependency>>,
     role: Role,
     packages: &mut BTreeMap<String, LockPackage>,
 ) -> Result<(Vec<ResolvedEntry>, Vec<String>), ResolveError> {
+    let profile = config.profile;
+    let management = config.management;
+    let exports = config.exports;
+    let target_release = config.target_release;
     let client = poms.repository();
     let selected = if matches!(profile, ResolutionProfile::PubGrub) {
         let mut selected_roots: Vec<_> = roots
@@ -318,6 +407,7 @@ fn role_graph(
             &selected_roots,
             management,
             matches!(role, Role::Compile | Role::TestCompile),
+            target_release,
         )?
     } else {
         BTreeMap::new()
@@ -530,15 +620,6 @@ fn role_graph(
             coord = relocation;
             pom = poms.resolve(&coord)?;
         }
-        let variant = if matches!(profile, ResolutionProfile::PubGrub) {
-            gradle_variant(
-                client,
-                &coord,
-                matches!(role, Role::Compile | Role::TestCompile),
-            )?
-        } else {
-            None
-        };
         let id = coord.to_string();
         resolved.insert(ga, id.clone());
         let extension = if dep.kind.as_deref() == Some("test-jar") {
@@ -546,6 +627,19 @@ fn role_graph(
             "jar".into()
         } else {
             dep.kind.clone().unwrap_or_else(|| "jar".into())
+        };
+        let variant = if matches!(profile, ResolutionProfile::PubGrub)
+            && dep.classifier.is_none()
+            && extension == "jar"
+        {
+            gradle_variant(
+                client,
+                &coord,
+                matches!(role, Role::Compile | Role::TestCompile),
+                target_release,
+            )?
+        } else {
+            None
         };
         if first && extension != "pom" {
             let spec = ArtifactFileSpec {
@@ -699,51 +793,29 @@ fn resolve_module_with_exports(
             dep.version.clone_from(&managed.version);
         }
     }
-    let (compile, lc) = role_graph(
-        poms,
+    let config = RoleConfig {
         profile,
-        &dependencies,
-        &request.management,
+        management: &request.management,
         exports,
-        Role::Compile,
-        &mut packages,
-    )?;
-    let (runtime, lr) = role_graph(
-        poms,
-        profile,
-        &dependencies,
-        &request.management,
-        exports,
-        Role::Runtime,
-        &mut packages,
-    )?;
+        target_release: request.target_release,
+    };
+    let (compile, lc) = role_graph(poms, config, &dependencies, Role::Compile, &mut packages)?;
+    let (runtime, lr) = role_graph(poms, config, &dependencies, Role::Runtime, &mut packages)?;
     let (test_compile, ltc) = role_graph(
         poms,
-        profile,
+        config,
         &dependencies,
-        &request.management,
-        exports,
         Role::TestCompile,
         &mut packages,
     )?;
     let (test_runtime, ltr) = role_graph(
         poms,
-        profile,
+        config,
         &dependencies,
-        &request.management,
-        exports,
         Role::TestRuntime,
         &mut packages,
     )?;
-    let (processor, lp) = role_graph(
-        poms,
-        profile,
-        &processors,
-        &request.management,
-        exports,
-        Role::Processor,
-        &mut packages,
-    )?;
+    let (processor, lp) = role_graph(poms, config, &processors, Role::Processor, &mut packages)?;
     Ok(Resolution {
         graph: ResolvedGraph {
             compile,
@@ -831,12 +903,17 @@ pub fn resolve_execution(
         exclusions: Vec::new(),
         system_path: None,
     };
+    let exports = BTreeMap::new();
+    let config = RoleConfig {
+        profile,
+        management: &[],
+        exports: &exports,
+        target_release: None,
+    };
     let (runtime, _) = role_graph(
         &EffectivePomResolver::new(client),
-        profile,
+        config,
         &[Dependency::External(dep)],
-        &[],
-        &BTreeMap::new(),
         Role::Runtime,
         &mut BTreeMap::new(),
     )?;
@@ -951,6 +1028,14 @@ fn lock_target(
     for module in &workspace.modules {
         let mut request = ModuleRequest {
             id: module.id.clone(),
+            target_release: module
+                .manifest
+                .compile
+                .release
+                .as_deref()
+                .or(module.manifest.compile.target.as_deref())
+                .and_then(|value| value.parse::<ReleaseTarget>().ok())
+                .map(ReleaseTarget::feature),
             ..ModuleRequest::default()
         };
         macro_rules! add_section {

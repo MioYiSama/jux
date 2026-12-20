@@ -253,3 +253,381 @@ fn workspace_inheritance_graph_and_hash_normalization() {
         .to_string();
     assert!(error.contains("g:a -> g:b -> g:a"), "{error}");
 }
+
+fn manifest_hash_text(text: &str) -> String {
+    let dir = tempfile::tempdir().expect("test setup or parsing should succeed");
+    let manifest = Manifest::from_toml(text).expect("test setup or parsing should succeed");
+    LoadedWorkspace::from_manifest(dir.path(), manifest)
+        .expect("test setup or parsing should succeed")
+        .manifest_hash()
+        .to_string()
+}
+
+#[test]
+fn manifest_hash_ignores_tasks_compile_flags_and_package_metadata() {
+    let base = r#"
+        [package]
+        group = "g"
+        name = "app"
+        version = "1.0.0"
+        description = "original description"
+        license = "MIT"
+        main = "g.Main"
+
+        [compile]
+        release = "21"
+        source = "17"
+        target = "17"
+        encoding = "UTF-8"
+        parameters = false
+        args = []
+
+        [toolchain]
+        java = "21"
+
+        [sources]
+        main = ["src/main/java"]
+
+        [test]
+        pure = false
+        jvm-args = ["-Xmx256m"]
+
+        [tasks.build]
+        run = "echo build"
+
+        [fmt]
+        style = "google"
+
+        [lint.rules]
+        "x/y" = "warn"
+
+        [dependencies]
+        "g:lib" = "1.0"
+    "#;
+    let edited = r#"
+        [package]
+        group = "g"
+        name = "app"
+        version = "1.0.0"
+        description = "edited description"
+        license = "Apache-2.0"
+        main = "g.Other"
+
+        [compile]
+        release = "21"
+        source = "11"
+        target = "17"
+        encoding = "US-ASCII"
+        parameters = true
+        args = ["-g", "-Xlint"]
+
+        [toolchain]
+        java = "17"
+
+        [sources]
+        main = ["src"]
+
+        [test]
+        pure = true
+        jvm-args = ["-Xss1m"]
+
+        [tasks.build]
+        run = "echo edited"
+
+        [tasks.check]
+        depends = ["build"]
+
+        [fmt]
+        style = "aosp"
+
+        [lint.rules]
+        "x/y" = "off"
+
+        [dependencies]
+        "g:lib" = "1.0"
+    "#;
+    let base_hash = manifest_hash_text(base);
+    assert_eq!(base_hash, manifest_hash_text(edited));
+    let release_changed = base.replace("release = \"21\"", "release = \"17\"");
+    assert_ne!(base_hash, manifest_hash_text(&release_changed));
+    let target_changed = base.replace("target = \"17\"", "target = \"11\"");
+    assert_ne!(base_hash, manifest_hash_text(&target_changed));
+}
+
+#[test]
+fn manifest_hash_tracks_dependency_order_versions_exclusions_and_resolver_profile() {
+    let base = r#"
+        [package]
+        name = "app"
+
+        [dependencies]
+        "g:a" = "1"
+        "g:b" = "2"
+    "#;
+    let base_hash = manifest_hash_text(base);
+    assert_ne!(
+        base_hash,
+        manifest_hash_text(&base.replace("\"g:a\" = \"1\"", "\"g:a\" = \"1.1\""))
+    );
+    assert_ne!(
+        base_hash,
+        manifest_hash_text(
+            r#"
+            [package]
+            name = "app"
+
+            [dependencies]
+            "g:b" = "2"
+            "g:a" = "1"
+            "#
+        )
+    );
+    assert_ne!(
+        base_hash,
+        manifest_hash_text(&base.replace(
+            "\"g:a\" = \"1\"",
+            "\"g:a\" = { version = \"1\", exclusions = [\"x:y\"] }"
+        ))
+    );
+    assert_ne!(
+        base_hash,
+        manifest_hash_text(&format!(
+            "{base}\n[workspace]\nresolver = \"maven-compat\"\n"
+        ))
+    );
+    assert_ne!(
+        base_hash,
+        manifest_hash_text(&format!(
+            "{base}\n[[repositories]]\nid = \"fixture\"\nurl = \"https://example.com/repo\"\n"
+        ))
+    );
+    let shared = r#"
+        [package]
+        name = "app"
+
+        [workspace]
+        [workspace.dependencies]
+        "g:shared" = "1"
+
+        [dependencies]
+        "g:a" = "1"
+        "g:b" = "2"
+    "#;
+    assert_ne!(
+        manifest_hash_text(shared),
+        manifest_hash_text(&shared.replace("\"g:shared\" = \"1\"", "\"g:shared\" = \"2\""))
+    );
+}
+
+#[test]
+fn accepts_documented_manifest_keys_and_keeps_fmt_and_lint_opaque() {
+    Manifest::from_toml(
+        r#"
+        [package]
+        group = "g"
+        name = "app"
+        version = "1.0.0"
+        description = "description"
+        license = "MIT"
+        main = "g.Main"
+
+        [toolchain]
+        java = "21"
+        vendor = "temurin"
+        preview = false
+        jux = ">=0.9, <1.0"
+        workspace = false
+
+        [compile]
+        release = "21"
+        source = "17"
+        target = "17"
+        encoding = "UTF-8"
+        parameters = true
+        args = ["-Xlint"]
+
+        [sources]
+        main = ["src/main/java"]
+        resources = ["src/main/resources"]
+        test = ["src/test/java"]
+        test-resources = ["src/test/resources"]
+
+        [test]
+        pure = true
+        env-allowlist = ["HOME"]
+        jvm-args = ["-Xmx1g"]
+
+        [tasks.build]
+        depends = []
+        inputs = []
+        outputs = []
+        run = "echo build"
+        cwd = "."
+        env = { KEY = "value" }
+
+        [[repositories]]
+        id = "fixture"
+        url = "https://example.com/repo"
+        releases = true
+        snapshots = false
+
+        [dependencies]
+        "g:a" = "1.0"
+        "g:b" = { version = "1", classifier = "tests", ext = "jar", exclusions = ["x:y"], optional = true, path = "modules/b", cache = "local", extra-inputs = ["x"] }
+
+        [provided-dependencies]
+        "g:p" = "1"
+
+        [runtime-dependencies]
+        "g:r" = "1"
+
+        [test-dependencies]
+        "g:t" = "1"
+
+        [boms]
+        "g:bom" = "1"
+
+        [annotation-processors]
+        "g:ap" = { version = "1", extra-inputs = ["generated"] }
+
+        [workspace]
+        members = []
+        exclude = []
+        resolver = "pubgrub"
+        boms = {}
+
+        [workspace.toolchain]
+        java = "21"
+        jux = ">=0.9, <1.0"
+
+        [workspace.dependencies]
+        "g:shared" = { version = "1", workspace = true }
+
+        [fmt]
+        style = "google"
+
+        [lint.rules]
+        "x/y" = "warn"
+        "#,
+    )
+    .expect("documented manifest fields with opaque fmt and lint tables should parse");
+}
+
+#[test]
+fn rejects_unknown_keys_across_all_sections_while_allowing_fmt_and_lint() {
+    for (text, needle) in [
+        ("relase = \"21\"", "relase"),
+        ("[compil]\nrelease = \"21\"", "compil"),
+        ("[compile]\nrelase = \"21\"", "compile.relase"),
+        ("[package]\ngroup = \"g\"\nbogus = true", "package.bogus"),
+        (
+            "[toolchain]\njava = \"21\"\nrelase = \"21\"",
+            "toolchain.relase",
+        ),
+        ("[sources]\ntest_resource = []", "sources.test_resource"),
+        ("[test]\nenv_allowlist = []", "test.env_allowlist"),
+        ("[tasks.build]\nrun = \"x\"\nbogus = 1", "tasks.build.bogus"),
+        (
+            "[[repositories]]\nid = \"x\"\nurl = \"https://example.com\"\nbogus = 1",
+            "repositories[0].bogus",
+        ),
+        ("[workspace]\nmember = []", "workspace.member"),
+        (
+            "[workspace.toolchain]\njava = \"21\"\nrelase = \"21\"",
+            "workspace.toolchain.relase",
+        ),
+        (
+            "[workspace.dependencies]\n\"a:b\" = { version = \"1\", exlusions = [] }",
+            "workspace.dependencies[\"a:b\"].exlusions",
+        ),
+        (
+            "[workspace.boms]\n\"a:b\" = { version = \"1\", extra_inputs = [] }",
+            "workspace.boms[\"a:b\"].extra_inputs",
+        ),
+        (
+            "[dependencies]\n\"a:b\" = { version = \"1.0\", exlusions = [] }",
+            "dependencies[\"a:b\"].exlusions",
+        ),
+        (
+            "[provided-dependencies]\n\"a:b\" = { version = \"1.0\", exlusions = [] }",
+            "provided-dependencies[\"a:b\"].exlusions",
+        ),
+        (
+            "[runtime-dependencies]\n\"a:b\" = { version = \"1.0\", exlusions = [] }",
+            "runtime-dependencies[\"a:b\"].exlusions",
+        ),
+        (
+            "[test-dependencies]\n\"a:b\" = { version = \"1.0\", exlusions = [] }",
+            "test-dependencies[\"a:b\"].exlusions",
+        ),
+        (
+            "[boms]\n\"a:b\" = { version = \"1.0\", exlusions = [] }",
+            "boms[\"a:b\"].exlusions",
+        ),
+        (
+            "[annotation-processors]\n\"a:b\" = { version = \"1.0\", extra_inputs = [\"x\"] }",
+            "annotation-processors[\"a:b\"].extra_inputs",
+        ),
+        ("fmt = \"google\"", "fmt"),
+        ("lint = []", "lint"),
+    ] {
+        let error = Manifest::from_toml(text)
+            .expect_err("unknown manifest keys should be rejected")
+            .to_string();
+        assert!(
+            error.contains(needle),
+            "expected {needle:?} in error for {text:?}: {error}"
+        );
+        assert!(
+            error.contains("unknown manifest key") || error.contains("must be a table"),
+            "{text:?}: {error}"
+        );
+    }
+
+    let error = Manifest::from_toml(
+        "repositories = [{ id = \"x\", url = \"https://example.com\", token = \"REDACTED\" }]",
+    )
+    .expect_err("repository credentials should still be rejected")
+    .to_string();
+    assert!(error.contains("credentials are not permitted"), "{error}");
+}
+
+#[test]
+fn enforces_toolchain_jux_version_constraints() {
+    let version = env!("CARGO_PKG_VERSION");
+    for req in [
+        "0.9",
+        "0.9.0",
+        ">=0.9, <1.0",
+        "^0.9",
+        "~0.9.0",
+        "=0.9.0",
+        "=0.9",
+    ] {
+        let text = format!("[toolchain]\njux = \"{req}\"\n");
+        Manifest::from_toml(&text).unwrap_or_else(|error| panic!("{req}: {error}"));
+        let text = format!("[workspace.toolchain]\njux = \"{req}\"\n");
+        Manifest::from_toml(&text).unwrap_or_else(|error| panic!("workspace {req}: {error}"));
+    }
+    let error = Manifest::from_toml("[toolchain]\njux = \">=99.0\"\n")
+        .expect_err("unsatisfied jux requirement should be rejected")
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "toolchain.jux: requires jux >=99.0, but running jux {version}"
+        )),
+        "{error}"
+    );
+    let error = Manifest::from_toml("[workspace.toolchain]\njux = \">=99.0\"\n")
+        .expect_err("unsatisfied workspace jux requirement should be rejected")
+        .to_string();
+    assert!(
+        error.contains("workspace.toolchain.jux: requires jux >=99.0"),
+        "{error}"
+    );
+    let error = Manifest::from_toml("[toolchain]\njux = \"invalid\"\n")
+        .expect_err("malformed jux requirement should be rejected")
+        .to_string();
+    assert!(error.contains("toolchain.jux"), "{error}");
+    assert!(error.contains("expected"), "{error}");
+}

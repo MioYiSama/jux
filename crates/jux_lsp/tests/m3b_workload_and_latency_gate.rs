@@ -238,6 +238,72 @@ fn edit_workload(extra_files: usize) -> (u64, Vec<Duration>) {
 }
 
 #[test]
+fn body_edit_with_inflight_request_retains_global_index_ready() {
+    use std::fmt::Write as _;
+    let initial_a = "class A { public int value() { return 1; } }\n";
+    let edited_a = "class A { public int value() { B b = null; return 1; } }\n";
+    let initial_b = "class B { int use(A a) { return a.value(); } }\n";
+    // One large unopened source keeps the first references scan busy long enough
+    // to remain in flight while the body edit reaches the main loop.
+    let mut big = String::from("class Big { B field;\nvoid heavy() {\n");
+    for index in 0..4000 {
+        writeln!(big, "int local{index} = {index};").expect("write big source");
+    }
+    big.push_str("}\n}\n");
+    let sources = [
+        ("A.java", initial_a.to_owned()),
+        ("B.java", initial_b.to_owned()),
+        ("other/Big.java", big),
+    ];
+    let refs: Vec<_> = sources
+        .iter()
+        .map(|(name, source)| (*name, source.as_str()))
+        .collect();
+    let fixture = Fixture::new(&refs);
+    let mut client = Client::start(&fixture, vec![], false, &fixture.dir.path().join("cache"));
+    client.open(&fixture.files[0], initial_a);
+    client.open(&fixture.files[1], initial_b);
+    client.ready();
+    client
+        .notifications
+        .retain(|note| note.method != "jux/status");
+    let b_position =
+        u32::try_from(initial_b.find("B ").expect("class B declaration")).expect("position fits");
+    let reference_params = || {
+        let mut params = Client::position(&fixture.files[1], 0, b_position);
+        params["context"] = json!({"includeDeclaration": false});
+        params
+    };
+    let inflight = client.send("textDocument/references", reference_params());
+    client.change(&fixture.files[0], 2, edited_a);
+    let found = client.ok("textDocument/references", reference_params());
+    let _ = client.response(&inflight);
+    client.wait_notification(|note| {
+        note.method == "textDocument/publishDiagnostics"
+            && note.params["uri"] == uri(&fixture.files[0])
+            && note.params["version"] == 2
+    });
+    let downgraded: Vec<_> = client
+        .notifications
+        .iter()
+        .filter(|note| note.method == "jux/status" && note.params["stage"] == "LocalSemanticReady")
+        .collect();
+    assert!(
+        downgraded.is_empty(),
+        "body-only edit with an in-flight request must not downgrade readiness: {downgraded:?}"
+    );
+    let edited_uri = uri(&fixture.files[0]);
+    assert!(
+        found.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["uri"].as_str() == Some(edited_uri.as_str()))
+        }),
+        "references on the new revision must find the usage added to the body: {found}"
+    );
+}
+
+#[test]
 fn body_edits_scale_with_delta_and_signature_changes_invalidate_callers() {
     let (small, mut latencies) = edit_workload(2);
     let (large, more) = edit_workload(20);

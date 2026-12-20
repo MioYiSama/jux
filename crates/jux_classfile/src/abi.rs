@@ -175,6 +175,12 @@ fn attrs(h: &mut DigestHasher, a: &Attributes<'_>) {
     }
     // Type annotation target indices refer to positions in this list.
     strings(h, &a.exceptions);
+    // MethodParameters is positional in JVMS §4.7.24; preserve declaration order.
+    h.update_u64(a.method_parameters.len() as u64);
+    for (name, flags) in &a.method_parameters {
+        optional(h, name.as_deref());
+        h.update_u16(*flags);
+    }
 }
 fn module(h: &mut DigestHasher, m: Option<&Module<'_>>) {
     match m {
@@ -229,7 +235,10 @@ fn members(h: &mut DigestHasher, items: &[Member<'_>], methods: bool) {
     }
 }
 fn hash_class(h: &mut DigestHasher, c: &BytecodeClassDef<'_>) {
-    h.update_u16(c.access_flags).update_str(&c.name);
+    h.update_u16(c.major)
+        .update_u16(c.minor)
+        .update_u16(c.access_flags)
+        .update_str(&c.name);
     optional(h, c.super_name.as_deref());
     strings(h, &c.interfaces);
     attrs(h, &c.attributes);
@@ -263,7 +272,7 @@ fn hash_class(h: &mut DigestHasher, c: &BytecodeClassDef<'_>) {
     members(h, &c.methods, true);
 }
 fn hasher(channel: &SpecChannel) -> DigestHasher {
-    let mut h = DigestHasher::new_domain("jux.public-abi.v1");
+    let mut h = DigestHasher::new_domain("jux.public-abi.v2");
     channel.hash_into(&mut h);
     h
 }
@@ -327,7 +336,7 @@ pub fn compute_dir_public_abi(
     let mut files = Vec::new();
     collect(root, root, &mut files)?;
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut h = DigestHasher::new_domain("jux.public-abi.container.v2");
+    let mut h = DigestHasher::new_domain("jux.public-abi.container.v3");
     channel.hash_into(&mut h);
     h.update_u64(files.len() as u64);
     for (name, path) in files {
@@ -348,7 +357,7 @@ pub fn compute_jar_public_abi(
 ) -> Result<PublicAbiFingerprint, ClassfileError> {
     let mut names: Vec<_> = jar.class_names().collect();
     names.sort_unstable();
-    let mut h = DigestHasher::new_domain("jux.public-abi.container.v2");
+    let mut h = DigestHasher::new_domain("jux.public-abi.container.v3");
     channel.hash_into(&mut h);
     let selected: Vec<_> = names
         .into_iter()

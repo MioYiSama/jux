@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use jux_base::{
-    Arena, Digest, DigestHasher, DisplayCol, FileId, Idx, IdxRange, InvalidRangeError,
-    InvalidReleaseTargetError, InvalidSpecChannelError, LineCol, LineIndex, LspPosition,
-    ParseDigestError, PlatformApiError, PlatformApiMode, ReleaseTarget, Sha256Digest, Sha256Hasher,
-    SpecChannel, Utf8Offset, Utf8Range, Utf16Offset, Utf16Range,
+    Arena, CompilationView, Digest, DigestHasher, DisplayCol, FileId, Idx, IdxRange,
+    InvalidRangeError, InvalidReleaseTargetError, InvalidSpecChannelError, LineCol, LineIndex,
+    LspPosition, ParseDigestError, PlatformApiError, PlatformApiMode, ReleaseTarget, Sha256Digest,
+    Sha256Hasher, SourceVisibility, SpecChannel, Utf8Offset, Utf8Range, Utf16Offset, Utf16Range,
 };
 
 fn assert_invalid_interior_offsets(
@@ -221,6 +221,20 @@ fn ranges_validate_invariants_and_operations() {
     assert_eq!(emoji_range.slice(text), Some("🚀"));
     let broken_range = Utf8Range::new(Utf8Offset::new(1), Utf8Offset::new(4));
     assert_eq!(broken_range.slice(text), None);
+}
+
+#[test]
+fn compilation_view_default_matches_java_25_contract() {
+    let view = CompilationView::default();
+    assert_eq!(view.release, ReleaseTarget::JAVA_25);
+    assert_eq!(view.source_level, ReleaseTarget::JAVA_25);
+    assert_eq!(
+        view.mode,
+        PlatformApiMode::CurrentRelease(ReleaseTarget::JAVA_25)
+    );
+    assert_eq!(view.source_visibility, SourceVisibility::Transitive);
+    assert!(!view.complete);
+    assert!(!view.lombok);
 }
 
 #[test]

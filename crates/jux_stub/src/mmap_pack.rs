@@ -41,9 +41,6 @@ impl StubPack {
             mmap: data.make_read_only()?,
         })
     }
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.mmap
-    }
     fn payload(&self, record: &[u8]) -> Option<&[u8]> {
         let offset =
             usize::try_from(u64::from_le_bytes(record.get(32..40)?.try_into().ok()?)).ok()?;
@@ -79,13 +76,7 @@ impl StubPack {
         {
             return false;
         }
-        self.records().is_some_and(|mut records| {
-            records.all(|record| {
-                self.payload(record).is_some_and(|payload| {
-                    rkyv::access::<ArchivedFileDeclShape, rkyv::rancor::Error>(payload).is_ok()
-                })
-            })
-        })
+        self.records().is_some()
     }
     /// Returns the declaration shape for a source digest in this pack.
     pub fn get(&self, content: Digest) -> Option<FileDeclShape> {
@@ -172,7 +163,6 @@ pub(crate) fn save(
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&data)?;
-    file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(true)
 }

@@ -112,86 +112,83 @@ pub fn prepare_rename(ctx: &Context<'_>, offset: Utf8Offset) -> Option<Utf8Range
     }
 }
 
-fn valid_name(name: &str) -> bool {
+/// Returns `true` when `name` is a legal Java identifier for its syntactic role.
+///
+/// Reserved keywords are always rejected. Restricted `TypeIdentifier`
+/// keywords (`record`, `sealed`, `permits`) are rejected only when `is_type`
+/// is true, while module and switch contextual keywords remain usable for
+/// types, methods, fields, and locals.
+fn valid_identifier(name: &str, is_type: bool) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
     };
-    (first == '_' || first == '$' || unicode_ident::is_xid_start(first))
-        && chars.all(|c| c == '$' || unicode_ident::is_xid_continue(c))
-        && !matches!(
-            name,
-            "_" | "abstract"
-                | "assert"
-                | "boolean"
-                | "break"
-                | "byte"
-                | "case"
-                | "catch"
-                | "char"
-                | "class"
-                | "const"
-                | "continue"
-                | "default"
-                | "do"
-                | "double"
-                | "else"
-                | "enum"
-                | "extends"
-                | "final"
-                | "finally"
-                | "float"
-                | "for"
-                | "goto"
-                | "if"
-                | "implements"
-                | "import"
-                | "instanceof"
-                | "int"
-                | "interface"
-                | "long"
-                | "native"
-                | "new"
-                | "package"
-                | "private"
-                | "protected"
-                | "public"
-                | "return"
-                | "short"
-                | "static"
-                | "strictfp"
-                | "super"
-                | "switch"
-                | "synchronized"
-                | "this"
-                | "throw"
-                | "throws"
-                | "transient"
-                | "try"
-                | "void"
-                | "volatile"
-                | "while"
-                | "true"
-                | "false"
-                | "null"
-                | "var"
-                | "yield"
-                | "record"
-                | "sealed"
-                | "permits"
-                | "non-sealed"
-                | "module"
-                | "open"
-                | "opens"
-                | "exports"
-                | "requires"
-                | "transitive"
-                | "to"
-                | "uses"
-                | "provides"
-                | "with"
-                | "when"
-        )
+    if !jux_lexer::is_java_identifier_start(first)
+        || !chars.all(|c| !c.is_control() && jux_lexer::is_java_identifier_part(c))
+    {
+        return false;
+    }
+    if matches!(
+        name,
+        "_" | "abstract"
+            | "assert"
+            | "boolean"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extends"
+            | "final"
+            | "finally"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "int"
+            | "interface"
+            | "long"
+            | "native"
+            | "new"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "short"
+            | "static"
+            | "strictfp"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "try"
+            | "void"
+            | "volatile"
+            | "while"
+            | "true"
+            | "false"
+            | "null"
+            | "var"
+            | "yield"
+    ) {
+        return false;
+    }
+    !(is_type && matches!(name, "record" | "sealed" | "permits"))
 }
 
 /// Plans a rename against the immutable analysis snapshot.
@@ -217,7 +214,7 @@ pub fn rename(
     if stage != ReadinessStage::GlobalIndexReady || ctx.index.is_none() {
         return Err(RewriteDenialReason::GlobalIndexWarmingUp);
     }
-    if !valid_name(new_name) {
+    if !valid_identifier(new_name, false) {
         return Err(RewriteDenialReason::InvalidIdentifier {
             new_name: new_name.to_owned(),
         });
@@ -294,6 +291,11 @@ pub fn rename(
             .is_some_and(|span| span.name_range == declaration_range)
         {
             known = true;
+            if !valid_identifier(new_name, true) {
+                return Err(RewriteDenialReason::InvalidIdentifier {
+                    new_name: new_name.to_owned(),
+                });
+            }
             for file in ctx.session.files() {
                 let other = ctx.session.decl_shape(file);
                 if other.package != shape.package
@@ -315,7 +317,13 @@ pub fn rename(
             if ty.parent.is_none() && ty.modifiers.split_whitespace().any(|m| m == "public") {
                 let path = ctx.session.path(declaration_file);
                 let dest = path.with_file_name(format!("{new_name}.java"));
-                if dest.exists() || ctx.session.files().any(|f| ctx.session.path(f) == dest) {
+                let disk_conflict =
+                    dest.exists() && !same_file::is_same_file(path, &dest).unwrap_or(false);
+                let vfs_conflict = ctx
+                    .session
+                    .files()
+                    .any(|f| f != declaration_file && ctx.session.path(f) == dest);
+                if disk_conflict || vfs_conflict {
                     return Err(conflict(
                         ctx.file,
                         Utf8Range::empty(offset),
@@ -516,15 +524,156 @@ pub fn rename(
 
 #[cfg(test)]
 mod tests {
-    use super::valid_name;
+    use super::*;
+    use jux_sema::{AnalysisHost, CompilationView};
+    use std::{collections::HashMap, path::Path, sync::Arc};
+
+    fn with_session(path: PathBuf, source: &str, check: impl FnOnce(&Context<'_>)) {
+        let mut host = AnalysisHost::default();
+        let module = host.add_module(CompilationView {
+            complete: true,
+            ..CompilationView::default()
+        });
+        let file = host.add_file(module, path, Arc::from(source));
+        let snapshot = host.snapshot();
+        let session = snapshot.session();
+        let index = crate::Index::build(&session);
+        let archives = HashMap::new();
+        let ctx = Context {
+            session: &session,
+            file,
+            index: Some(&index),
+            archives: &archives,
+            cache: Path::new("."),
+        };
+        check(&ctx);
+    }
+
+    fn offset_of(source: &str, needle: &str) -> Utf8Offset {
+        let start = source.find(needle).expect("needle appears in source");
+        Utf8Offset::try_from_usize(start).expect("offset fits")
+    }
 
     #[test]
     fn rejects_keywords_and_malformed_names() {
-        for name in ["", "1x", "class", "record", "a-b", "_"] {
-            assert!(!valid_name(name), "{name}");
+        for name in [
+            "", "1x", "class", "a-b", "_", "true", "null", "var", "yield", "a\0", "a\u{7f}",
+            "\u{0}",
+        ] {
+            assert!(!valid_identifier(name, false), "{name:?}");
+            assert!(!valid_identifier(name, true), "{name:?}");
         }
-        for name in ["alpha", "$value", "_value", "π"] {
-            assert!(valid_name(name), "{name}");
+        for name in ["record", "sealed", "permits"] {
+            assert!(valid_identifier(name, false), "{name}");
+            assert!(!valid_identifier(name, true), "{name}");
         }
+        for name in [
+            "alpha", "$value", "_value", "π", "€", "£", "¥", "open", "module", "when",
+        ] {
+            assert!(valid_identifier(name, false), "{name}");
+        }
+        // The lexer accepts ignorable control characters, but a rename spelling must not keep them.
+        assert!(jux_lexer::is_java_identifier_part('\0'));
+    }
+
+    #[test]
+    fn case_only_public_class_rename_succeeds_on_existing_disk_file() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let source = "public class HTTPClient {}\n";
+        let path = temp.path().join("HTTPClient.java");
+        std::fs::write(&path, source).expect("write source");
+        with_session(path.clone(), source, |ctx| {
+            let plan = rename(
+                ctx,
+                ReadinessStage::GlobalIndexReady,
+                offset_of(source, "HTTPClient"),
+                "HttpClient",
+                &[],
+            )
+            .expect("case-only rename targets the same file");
+            assert_eq!(plan.files.len(), 1);
+            assert_eq!(
+                plan.files[0].rename_file_to,
+                Some(path.with_file_name("HttpClient.java"))
+            );
+        });
+        let other_source = "public class Other {}\n";
+        let other_path = temp.path().join("Other.java");
+        std::fs::write(&other_path, other_source).expect("write other source");
+        with_session(path, source, |ctx| {
+            let error = rename(
+                ctx,
+                ReadinessStage::GlobalIndexReady,
+                offset_of(source, "HTTPClient"),
+                "Other",
+                &[],
+            )
+            .expect_err("a different existing file still conflicts");
+            assert!(
+                matches!(error, RewriteDenialReason::NameConflict { .. }),
+                "{error:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn allows_contextual_keywords_on_methods_and_fields_while_blocking_restricted_type_identifiers()
+    {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let source = concat!(
+            "public class Sample {\n",
+            "    int field;\n",
+            "    int method() {\n",
+            "        int local = field;\n",
+            "        return local;\n",
+            "    }\n",
+            "}\n",
+        );
+        let path = temp.path().join("Sample.java");
+        std::fs::write(&path, source).expect("write source");
+        with_session(path.clone(), source, |ctx| {
+            for new_name in ["open", "to", "with", "module", "when", "record"] {
+                for needle in ["method", "field", "local"] {
+                    rename(
+                        ctx,
+                        ReadinessStage::GlobalIndexReady,
+                        offset_of(source, needle),
+                        new_name,
+                        &[],
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("renaming {needle} to {new_name} must succeed: {error:?}")
+                    });
+                }
+            }
+            for new_name in ["record", "sealed", "permits", "var", "class", "_", "yield"] {
+                let error = rename(
+                    ctx,
+                    ReadinessStage::GlobalIndexReady,
+                    offset_of(source, "Sample"),
+                    new_name,
+                    &[],
+                )
+                .expect_err("class cannot use a reserved or restricted type identifier");
+                assert!(
+                    matches!(error, RewriteDenialReason::InvalidIdentifier { .. }),
+                    "{new_name}: {error:?}"
+                );
+            }
+            for new_name in ["class", "_", "yield"] {
+                let error = rename(
+                    ctx,
+                    ReadinessStage::GlobalIndexReady,
+                    offset_of(source, "method"),
+                    new_name,
+                    &[],
+                )
+                .expect_err("method cannot use a reserved keyword");
+                assert!(
+                    matches!(error, RewriteDenialReason::InvalidIdentifier { .. }),
+                    "{new_name}: {error:?}"
+                );
+            }
+        });
     }
 }
