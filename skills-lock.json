@@ -8,8 +8,8 @@
       "sourceType": "github"
     },
     "rust-best-practices": {
-      "commit": "b9718436d77ee7bcf17cdcb6aa27628feb95d97a",
-      "computedHash": "313bea7637531b7f6fe60798bed2108e49594914d4db44e303b7d2312868b3d1",
+      "commit": "355776404b0a115df476401f86e3cbe2bc9cd15d",
+      "computedHash": "98f6198b1bc00ccd4d81bfee80c496b43d4dbea4b4ce0635aa539b4351d103bb",
       "skillPath": "skills/rust-best-practices/SKILL.md",
       "source": "morganlinton/BeautifulRust",
       "sourceType": "github"
