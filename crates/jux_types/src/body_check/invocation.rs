@@ -1505,6 +1505,7 @@ fn qualify_declared_type(
                 && !decl.type_params.iter().any(|p| p == n)
                 && jux_hir::resolve_in_class(db, id, n).is_none()
                 && let Some((path, _)) = super::binary_type(db, id.file(db), n)
+                    .or_else(|| super::members::inherited_binary(db, id, n))
                 && !path.starts_with("java.lang.")
             {
                 *n = path;
@@ -1565,8 +1566,10 @@ fn qualify_member_params(
         if id.file(db) != caller {
             for param in &mut candidate.params {
                 method.owner.qualify_nested(db, param);
-                qualify_declared_type(db, id, method.declaration, param);
             }
+        }
+        for param in &mut candidate.params {
+            qualify_declared_type(db, id, method.declaration, param);
         }
         for (param, actual) in candidate.params.iter_mut().zip(site.actual) {
             qualify(db, method.owner, param, actual);

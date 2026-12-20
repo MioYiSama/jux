@@ -124,3 +124,79 @@ fn nested_binary_owner_in_static_import() {
     );
     assert!(errors(&report).is_empty(), "{:?}", report.diagnostics);
 }
+
+#[test]
+fn imported_source_parameter_resolves_inherited_binary_member_type() {
+    let dir = tempfile::tempdir().expect("create classpath directory");
+    let fixtures = [
+        (
+            "Library.java",
+            "package lib; public interface Library { interface Location {} }",
+        ),
+        (
+            "Mid.java",
+            "package lib; public class Mid implements Library {}",
+        ),
+        (
+            "Open.java",
+            "package lib; public enum Open implements Library.Location { A }",
+        ),
+    ];
+    let paths: Vec<_> = fixtures
+        .iter()
+        .map(|(name, text)| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).expect("write binary fixture");
+            path
+        })
+        .collect();
+    let home = std::env::var_os("JAVA_HOME").map(PathBuf::from);
+    let javac = home
+        .as_ref()
+        .map_or_else(|| PathBuf::from("javac"), |p| p.join("bin/javac"));
+    let output = Command::new(javac)
+        .args(["-proc:none", "-d"])
+        .arg(dir.path())
+        .args(&paths)
+        .output()
+        .expect("run javac");
+    assert!(
+        output.status.success(),
+        "javac: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView {
+        classpath: vec![dir.path().to_owned()],
+        complete: true,
+        ..CompilationView::default()
+    });
+    let mfm = host.add_file(
+        module,
+        "p/Mfm.java".into(),
+        Arc::from(
+            "package p; import lib.Mid; public class Mfm extends Mid { public void open(Location location) {} }",
+        ),
+    );
+    let usage = host.add_file(
+        module,
+        "app/Use.java".into(),
+        Arc::from(
+            "package app; import p.Mfm; import lib.Open; class Use { void f(Mfm m) { m.open(Open.A); } }",
+        ),
+    );
+    let same_file = host.add_file(
+        module,
+        "p/Same.java".into(),
+        Arc::from(
+            "package p; import lib.Mid; import lib.Open; class SameMfm extends Mid { void open(Location location) {} } class SameUse { void f(SameMfm m) { m.open(Open.A); } }",
+        ),
+    );
+    let snapshot = host.snapshot();
+    let session = snapshot.session();
+    session.check_file(mfm);
+    for file in [usage, same_file] {
+        let report = session.check_file(file);
+        assert!(errors(&report).is_empty(), "{:?}", report.diagnostics);
+    }
+}

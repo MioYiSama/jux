@@ -12,7 +12,7 @@ use jux_diagnostics::Severity;
 use jux_hir::{BytecodeId, ClassId, EnumConstantId, FieldId, MethodId, Symbol};
 use jux_stub::{MethodDeclShape, TypeDeclShape, TypeKind};
 use jux_syntax::{SyntaxKind, SyntaxNode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 fn subsumed(
@@ -136,7 +136,7 @@ pub(super) fn read_type(ty: Ty) -> Ty {
     }
 }
 
-fn inherited_binary(
+pub(super) fn inherited_binary(
     db: &dyn SourceDatabase,
     scope: ClassId,
     member: &str,
@@ -144,22 +144,38 @@ fn inherited_binary(
     if member.contains('.') || !member.chars().next()?.is_uppercase() {
         return None;
     }
-    let file = scope.file(db);
-    let shape = file_decl_shape(db, file);
-    let mut current = Some(scope.index(db));
-    while let Some(index) = current {
-        let decl = &shape.types[index as usize];
+    let mut pending = Vec::new();
+    let mut current = Some(scope);
+    while let Some(class) = current {
+        pending.push(class);
+        current = file_decl_shape(db, class.file(db))
+            .types
+            .get(class.index(db) as usize)
+            .and_then(|decl| decl.parent)
+            .map(|index| ClassId::new(db, class.file(db), index));
+    }
+    let mut seen = HashSet::new();
+    while let Some(class) = pending.pop() {
+        if !seen.insert(class) {
+            continue;
+        }
+        let file = class.file(db);
+        let shape = file_decl_shape(db, file);
+        let decl = &shape.types[class.index(db) as usize];
         for parent in decl.extends.iter().chain(&decl.implements) {
-            if let Some((base, _)) = binary_type(db, file, raw_type(parent)) {
-                let fqn = format!("{base}${member}");
-                if let Some(class) = jux_hir::bytecode_class_data(db, file.view(db), &fqn)
-                    && !has(&class.modifiers, "private")
-                {
-                    return Some((fqn, class));
-                }
+            let name = raw_type(parent);
+            if let Some(id) = jux_hir::header_type(db, class, name) {
+                pending.push(id);
+                continue;
+            }
+            if let Some((base, parent_shape)) = binary_type(db, file, name)
+                && let Some((fqn, member_class)) =
+                    super::inherited_member_type(db, file.view(db), &base, &parent_shape, member)
+                && !has(&member_class.modifiers, "private")
+            {
+                return Some((fqn, member_class));
             }
         }
-        current = decl.parent;
     }
     None
 }
@@ -390,6 +406,7 @@ impl<'db> Owner<'db> {
                                 .any(|p| param_name(p) == name)
                             && scoped_class(db, id.file(db), Some(id), name).is_none()
                             && let Some((fqn, _)) = binary_type(db, id.file(db), name)
+                                .or_else(|| inherited_binary(db, id, name))
                             && !fqn.starts_with("java.lang.")
                             && binary_type(db, caller, name).is_none_or(|(other, _)| other != fqn)
                         {
