@@ -78,7 +78,19 @@ npm run compile
 扩展位于 `editors/zed/`。
 
 - 单独安装 `jux`；
-- 在 Zed 中执行 **zed: install dev extension** 并选择 `editors/zed/` 目录（或通过扩展仓库发布渠道安装）；
+- 在 Zed 中执行 **zed: install dev extension** 并选择 `editors/zed/` 目录（或通过扩展仓库发布渠道安装）；扩展自带 Java 语言定义、tree-sitter-java 语法与查询，并注册 `jux` 语言服务器；
+- 若之前安装过 Zed 的 **Java** 扩展（`zed-extensions/java`），请卸载它，或在 `settings.json` 中只启用 `jux`，避免重复的 Java 语言定义与 `jdtls`：
+
+```json
+{
+  "languages": {
+    "Java": {
+      "language_servers": ["jux"]
+    }
+  }
+}
+```
+
 - 扩展在 worktree 的 `PATH` 中寻找 `jux`，也可在设置中配置 `lsp.jux.binary.path`；
 - 可按需配置 `lsp.jux.initialization_options` 与 `lsp.jux.settings`。
 

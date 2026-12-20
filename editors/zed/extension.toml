@@ -5,6 +5,10 @@ schema_version = 1
 authors = ["jux contributors"]
 description = "Java language support powered by jux"
 
+[grammars.java]
+repository = "https://github.com/tree-sitter/tree-sitter-java"
+commit = "94703d5a6bed02b98e438d7cad1136c01a60ba2c"
+
 [language_servers.jux]
 name = "jux"
 languages = ["Java"]
