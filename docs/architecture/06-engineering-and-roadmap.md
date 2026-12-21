@@ -53,7 +53,7 @@
 4. **内置可观测性与性能剖析**：
    - 已实现（`jux_base::trace`，零第三方依赖；未启用时每次 `span` 仅一次原子读、无分配无锁）：设置 `JUX_TRACE_CHROME=<path>` 后记录 Chrome Trace Event JSON `{"traceEvents":[...]}`，事件为完整 span（`"ph":"X"`），可直接由 Perfetto / `chrome://tracing` 打开；`jux_cli` 在 `proxy::try_dispatch_argv0()` 与 `Cli::parse()` 之后初始化追踪并在退出时刷新收尾（初始化失败报错并以 2 退出，刷新失败输出警告并以 2 退出）。当前覆盖 `main.rs` 的 `cli` 粗粒度 span（所有命令）以及 `fmt`、`lint`、`check`、`build`、`lsp` 子命令各自 span；argv0 Proxy 路径与 `clap` 解析阶段不产生追踪。
    - 已实现微基准：`divan` 基准目标包括 `jux_classfile/classfile_bench`、`jux_syntax/syntax_bench`、`jux_fmt/fmt_bench`、`jux_sema/sema_bench`，通过 `cargo bench -p <crate> --bench <bench>` 运行（`classfile_bench` 需 `JAVA_HOME` 指向 JDK 21 或 25）。
-   - 尚未实现（计划 M4 / `v1.0.0`）：引入 `tracing` 对关键阶段打点（`parse`、`stub`、`classfile_index`、`resolve`、`salsa_query`、`javacd`）并基于这些细粒度 span 定位慢查询或慢模块；当前未引入 `tracing` / `tracing-chrome` 依赖。
+   - 尚未实现（1.0.0 尚无 `tracing` 实现，也未引入 `tracing` / `tracing-chrome` 依赖；后续版本再评估）：对关键阶段（`parse`、`stub`、`classfile_index`、`resolve`、`salsa_query`、`javacd`）打点并基于这些细粒度 span 定位慢查询或慢模块。
 
 ---
 
@@ -94,7 +94,7 @@
 | **L3 属性与契约测试** | `proptest` + 核心契约黄金测例 | 1. Parser 100% 源码可逆 `to_full_string() == src`<br>2. Formatter 100% 幂等 `fmt(fmt(x)) == fmt(x)` 且零注释丢失、错误区原样保留<br>3. **非 ASCII 坐标系测例**：中文 + 4 字节 Emoji 位于报错 Token 前方，断言 `jux-javacd` 终端下划线、LSP 波浪线与 CodeFix 精准命中同一 Token<br>4. ABI 哈希：改实现不变、改 `public static final` 常量必变 |
 | **L4 模糊测试** | `cargo fuzz`（LibFuzzer） | 对 `jux_lexer`、`jux_syntax`、`jux_classfile`、`jux_maven` 注入随机/畸形字节流，保证 **零 Panic、零越界、零死循环、零 OOM** |
 | **L5 规范一致性** | `tests/conformance/` (OpenJDK `langtools`) | **稳定基线**锁定 JDK 17 / 21 / 25 LTS（CI 零 Regression）；**实验基线**独立追踪 Valhalla EA |
-| **L6 真实语料与工作量基准** | 夜间 CI 跑 Guava / Spring / Kafka + `divan` 微基准 | 跟踪工作量计数器与端到端延迟，拦截多余重算与内存回退 |
+| **L6 真实语料与工作量基准** | `corpus.yml` 在固定提交的 Guava / Spring Framework / Commons Lang / Spring Boot Admin 语料上运行只读语料门禁（push/PR 与每周计划）；定时任务另有每周 5 分钟 soak（`JUX_SOAK_SECONDS=300`）；`divan` 基准通过手动 `cargo bench -p <crate> --bench <name>` 运行，当前无 nightly 基准 workflow | 跟踪工作量计数器与端到端延迟，拦截多余重算与内存回退 |
 
 ---
 

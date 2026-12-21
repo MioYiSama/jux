@@ -1,14 +1,16 @@
 # Spike 021: Native project lifecycle CLI (`jux init`, `jux add`, `jux remove`, `jux pack`)
 
-- **Status**: design + prototype spike (awaiting maintainer sign-off)
+- **状态**：已实现（v1.0.0，验证提交 aae6782；设计契约保留如下）
 - **Date**: 2026-12-20
 - **Related**: [01-cli-and-manifest.md](./01-cli-and-manifest.md), plan 010 (strict manifest validation)
 
-This spike specifies and prototypes the four missing authoring commands promised by
-`docs/architecture/01-cli-and-manifest.md`: project scaffolding, Maven dependency
-editing, and packaging compiled classes into a thin JAR. Everything here is deliberately
-small enough to audit before the contracts are hardened. Uber/fat JARs, bytecode
-relocation, and SPI merging are explicitly out of scope (see "Open questions").
+This spike records the design rationale and original spike questions for the four authoring
+commands promised by `docs/architecture/01-cli-and-manifest.md`: project scaffolding, Maven
+dependency editing, and packaging compiled classes into a thin JAR. The commands are now
+implemented in `crates/jux_cli/src/pkg_cmd.rs` and exercised by
+`crates/jux_cli/tests/cli_m2b_commands.rs`; later “prototype” references describe the
+pre-implementation spike. Uber/fat JARs, bytecode relocation, and SPI merging remain
+explicitly out of scope (see "Open questions").
 
 ## CLI contracts
 

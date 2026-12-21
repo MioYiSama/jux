@@ -300,7 +300,8 @@ flowchart LR
 #### `v1.0.0` 核心收口项
 - [x] **Profile 驱动的性能调优**：基于真实百万行仓库（Spring / Kafka / Elasticsearch）的工作量计数器、`divan` 分配计数与火焰图数据，针对真实瓶颈做定点优化（仅当实测 Profile 证明必要时，才按需评估 `snmalloc-rs` 对照、`libdeflater`、`sonic-rs`、PGO/BOLT、额外批处理树表示或底层内存压缩）。
 - [x] **协议 v1 正式冻结**：经过 M2A–M3B 期间与 Maven/Gradle/Bazel 外部导出器的往返实战检验后，正式冻结 `jux.toml` v1、`jux.lock` v1 与 `jux-project.json` v1 长期兼容承诺。
-- [x] **长时稳定性与文档站**：7×24 连续编辑压力与内存泄漏检测、全平台安装器与完整用户/迁移文档站。
+- [x] **全平台安装器与文档站**：全平台安装器与完整用户/迁移文档站。
+- [ ] **7×24 长时稳定性**：7×24 连续编辑压力与内存泄漏检测（当前仅有每周 5 分钟定时门禁，7×24 连续运行尚未实现）。
 
 #### 独立可选发布轨道（不阻塞 `v1.0.0`，成熟即独立发布）
 - **轨道 A：Project Valhalla / JDK 29+ 规范晋升**：持续在 `SpecChannel::Experimental` 跟踪 OpenJDK EA 构建；待相关 JEP 正式定稿与 GA 发布后无重构晋升至稳定通道。

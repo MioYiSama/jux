@@ -1,17 +1,19 @@
 # Spike 023：v1 协议契约冻结（`jux.toml` / `jux.lock` / `jux-project.json`）与外部构建测试视图对齐
 
-- **状态**：Spike / 待维护者决策（只读设计，不修改生产代码）
+- **状态**：v1.0.0 已冻结并实现（历史设计记录，验证提交 aae6782）
 - **日期**：2026-12-20
 - **基线**：计划写于 `0282442`；本次在 `5ff3e42` 隔离工作树执行，`git diff --stat 0282442..HEAD -- crates/jux_project/src/model.rs crates/jux_project/src/workspace_layout.rs crates/jux_project/src/maven_export.rs crates/jux_project/src/gradle_export.rs crates/jux_manifest/src/` 为空（计划引用的行号与 live 代码一致）。Live 已包含 Plan 009（`jux-manifest-canonical-v2`，见 `crates/jux_manifest/src/workspace.rs:163-185`）和 Plan 010（严格未知键校验与 `toolchain.jux` 版本门禁，见 `crates/jux_manifest/src/manifest.rs:311-327,366-487,543-585`）。
 - **范围**：`docs/architecture/spike-023-v1-protocol-freeze.md`。不修改 `schema_version = 0`、锁文件生产逻辑或 `plans/`。
+
+**当前状态（2026-12-21）**：`0282442`/`5ff3e42` 及下文是冻结前的历史分析基线。当前树已是 `1.0.0`（`Cargo.toml:34`），包含 `SCHEMA_VERSION_V1`（`crates/jux_project/src/model.rs:14`），`jux metadata` 默认输出 v1（`crates/jux_cli/src/metadata_cmd.rs:26`），导出器与工作区布局已输出测试编译视图（`crates/jux_project/src/maven_export.rs`、`crates/jux_project/src/gradle_export.rs:332`、`crates/jux_project/src/workspace_layout.rs:162-171`；门禁见 `crates/jux_project/tests/exporter_gates.rs`、`crates/jux_project/tests/project_v1_gates.rs`、`crates/jux_cli/tests/cli_project.rs:164`）。正文保留为历史分析与设计契约；§6 开放问题仅作后续评审建议，不阻塞 v1。
 
 ---
 
 ## 1. 执行摘要与 Go/No-Go 标准
 
-### 1.1 现状一句话
+### 1.1 冻结前基线（历史，非当前状态）
 
-`v1.0.0` 要求冻结三份公开协议（`docs/ROADMAP.md:302`），但当前：
+`v1.0.0` 要求冻结三份公开协议（`docs/ROADMAP.md:302`），冻结前基线（`5ff3e42`）为：
 
 1. **`jux-project.json` 仍是实验性 v0**：`SCHEMA_VERSION_V0 = 0`（`crates/jux_project/src/model.rs:11`），`jux metadata` 只接受 `--format-version 0`（`crates/jux_cli/src/metadata_cmd.rs:26-45`），README 明确说明它不是稳定接口（`README.md:30`）；文档 01 §4.2 的“目标格式 1”与 live 结构存在多处字段漂移。
 2. **外部构建测试编译视图缺失**：`workspace_layout::module_layout` 用 `let native = model.build_system == BuildSystemKind::Jux;` 把测试视图隔离限定在原生项目（`crates/jux_project/src/workspace_layout.rs:130-136`）。Maven 导出只运行 `compile`（`crates/jux_project/src/maven_export.rs:26-33`），Gradle 初始化脚本只读取 `compileJava`（`crates/jux_project/src/gradle_init.gradle:16-81`）；两者的 `TestCompilation` 均为 `None`。结果是 Maven/Gradle 的 `src/test/java` 不会被拆成独立的 `#test` 编译视图，既可能缺少测试作用域依赖，也没有模块路径/测试编译参数隔离。
