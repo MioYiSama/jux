@@ -4,6 +4,41 @@ Param(
 
 $ErrorActionPreference = "Stop"
 
+function Assert-SafeAssetName {
+    param(
+        [string]$Name,
+        [string]$Target
+    )
+    if ([string]::IsNullOrEmpty($Name) -or
+        $Name -match '[/\\]' -or
+        $Name.Contains('..') -or
+        $Name.StartsWith('.') -or
+        $Name.StartsWith('-') -or
+        [System.IO.Path]::GetFileName($Name) -ne $Name) {
+        throw "Invalid release asset name: $Name"
+    }
+    $pattern = '^jux-[0-9A-Za-z][0-9A-Za-z0-9._+-]*-' + [regex]::Escape($Target) + '\.zip$'
+    if ($Name -cnotmatch $pattern) {
+        throw "Invalid release asset name: $Name"
+    }
+}
+
+function Assert-PathWithinDirectory {
+    param(
+        [string]$Path,
+        [string]$Directory
+    )
+    $trimChars = [char[]]@(
+        [System.IO.Path]::DirectorySeparatorChar,
+        [System.IO.Path]::AltDirectorySeparatorChar
+    )
+    $root = [System.IO.Path]::GetFullPath($Directory).TrimEnd($trimChars) + [System.IO.Path]::DirectorySeparatorChar
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if (-not $full.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to write outside temporary directory: $Path"
+    }
+}
+
 $version = if ($env:JUX_VERSION) { $env:JUX_VERSION } else { "latest" }
 $installDir = if ($env:JUX_INSTALL_DIR) { $env:JUX_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
 $baseUrl = if ($env:JUX_DOWNLOAD_BASE_URL) { $env:JUX_DOWNLOAD_BASE_URL } else { "https://github.com/MioYiSama/jux/releases" }
@@ -61,8 +96,11 @@ try {
         }
     }
 
+    Assert-SafeAssetName -Name $asset -Target $target
     $archivePath = Join-Path $tempDir $asset
     $checksumPath = Join-Path $tempDir ($asset + ".sha256")
+    Assert-PathWithinDirectory -Path $archivePath -Directory $tempDir
+    Assert-PathWithinDirectory -Path $checksumPath -Directory $tempDir
     Invoke-WebRequest -UseBasicParsing -Uri "${releaseUrl}/${asset}" -OutFile $archivePath
     Invoke-WebRequest -UseBasicParsing -Uri "${releaseUrl}/${asset}.sha256" -OutFile $checksumPath
 

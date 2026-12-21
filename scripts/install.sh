@@ -16,6 +16,35 @@ fail() {
   exit 1
 }
 
+validate_asset_name() {
+  candidate="$1"
+  case "$candidate" in
+    ""|*/*|*\\*|*..*|.*|-*)
+      fail "invalid archive name in SHA256SUMS.txt: $candidate"
+      ;;
+  esac
+  case "$candidate" in
+    *[!0-9A-Za-z._+-]*)
+      fail "invalid archive name in SHA256SUMS.txt: $candidate"
+      ;;
+  esac
+  if [ "${candidate##*/}" != "$candidate" ]; then
+    fail "invalid archive name in SHA256SUMS.txt: $candidate"
+  fi
+  suffix="-${target}.tar.gz"
+  case "$candidate" in
+    jux-*"$suffix") ;;
+    *) fail "invalid archive name in SHA256SUMS.txt: $candidate" ;;
+  esac
+  asset_version="${candidate#jux-}"
+  asset_version="${asset_version%$suffix}"
+  case "$asset_version" in
+    ""|*..*|[!0-9A-Za-z]*|*[!0-9A-Za-z0-9._+-]*)
+      fail "invalid archive name in SHA256SUMS.txt: $candidate"
+      ;;
+  esac
+}
+
 if command -v curl >/dev/null 2>&1; then
   downloader=curl
 elif command -v wget >/dev/null 2>&1; then
@@ -100,7 +129,7 @@ if [ "$requested_version" = "latest" ]; then
 else
   version="${requested_version#v}"
   case "$version" in
-    ""|*[!0-9A-Za-z._+-]*) fail "invalid JUX_VERSION: $requested_version" ;;
+    ""|*..*|.*|-*|[!0-9A-Za-z]*|*[!0-9A-Za-z._+-]*) fail "invalid JUX_VERSION: $requested_version" ;;
   esac
   release_url="$base_url/download/v$version"
   asset="jux-${version}-${target}.tar.gz"
@@ -127,6 +156,8 @@ if [ -z "$version" ]; then
     fail "no jux archive for $target found in SHA256SUMS.txt"
   fi
 fi
+
+validate_asset_name "$asset"
 
 archive_path="$stage/$asset"
 checksum_path="$stage/${asset}.sha256"

@@ -89,3 +89,7 @@ jux test --locked --format json
 ## JDK 管理
 
 受管 JDK 归档覆盖 macOS、Linux 和 Windows 的 x86_64 与 aarch64；具体版本和发行商以当前平台可用列表为准。标准 Linux 归档不含 musl。已有 JDK 可通过 `jux jdk adopt` 接纳而不修改原安装；传入路径可指定 JDK，省略路径则自动检测。可用子命令和参数见 `jux jdk --help`。
+
+## 许可证
+
+本项目以 [Apache License 2.0](LICENSE-APACHE) 或 [MIT License](LICENSE-MIT) 双重许可，使用时可任选其一（SPDX：`Apache-2.0 OR MIT`）。
