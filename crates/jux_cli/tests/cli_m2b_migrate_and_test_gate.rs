@@ -92,6 +92,8 @@ fn jux(root: &Path) -> Command {
     command
         .current_dir(root)
         .env("JUX_HOME", root.join("tool-home"))
+        // Legacy JUnit fixtures publish SHA-1 but no SHA-256 sidecars.
+        .env("JUX_MAVEN_ALLOW_SHA1", "1")
         .env_remove("JUX_CACHE")
         .env_remove("JUX_CACHE_DIR")
         .env_remove("JUX_JDK");
