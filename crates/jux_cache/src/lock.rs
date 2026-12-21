@@ -3,6 +3,23 @@ use same_file::Handle;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Number of one-millisecond retries for a delete-pending lock file on Windows.
+const DELETE_PENDING_RETRY_LIMIT: usize = 200;
+
+fn is_delete_pending_conflict(error: &io::Error) -> bool {
+    cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn retry_delete_pending(retries: &mut usize) -> bool {
+    if *retries >= DELETE_PENDING_RETRY_LIMIT {
+        return false;
+    }
+    *retries += 1;
+    std::thread::sleep(Duration::from_millis(1));
+    true
+}
 
 /// An exclusive cross-process lock, released and removed when dropped.
 #[derive(Debug)]
@@ -48,17 +65,40 @@ impl FileLockGuard {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
+        let mut retries = 0;
         loop {
-            let file = OpenOptions::new()
+            let file = match OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(path)?;
-            FileExt::lock(&file)?;
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error)
+                    if is_delete_pending_conflict(&error) && retry_delete_pending(&mut retries) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = FileExt::lock(&file) {
+                if is_delete_pending_conflict(&error) && retry_delete_pending(&mut retries) {
+                    continue;
+                }
+                return Err(error);
+            }
             let current = match Handle::from_path(path) {
                 Ok(current) => current,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    retries = 0;
+                    continue;
+                }
+                Err(error)
+                    if is_delete_pending_conflict(&error) && retry_delete_pending(&mut retries) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let opened = Handle::from_file(file.try_clone()?)?;
@@ -70,6 +110,7 @@ impl FileLockGuard {
             }
             // The previous holder unlinked this inode while releasing the lock.
             // Retry against the current directory entry.
+            retries = 0;
         }
     }
 }
