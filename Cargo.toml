@@ -34,7 +34,7 @@ exclude = ["tests/fuzz", "editors/zed"]
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
-license = "Apache-2.0 OR MIT"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates

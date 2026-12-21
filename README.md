@@ -1,6 +1,6 @@
 # jux
 
-jux 是面向 Java 项目的原生工具链。除了 `fmt`、`lint`、`jdk`、`metadata` 和 `explain`，它还可通过 `jux.toml` 管理依赖、编译和运行测试。完整规划见 [路线图](docs/ROADMAP.md)，完整中文文档站见 [mdBook 文档](https://mioyisama.github.io/jux/)（源码位于 [`book/`](book/)）。
+jux 是面向 Java 项目的原生工具链。除了 `fmt`、`lint`、`jdk`、`metadata` 和 `explain`，它还可通过 `jux.toml` 管理依赖、编译和运行测试。完整规划见 [路线图](docs/ROADMAP.md)，完整中文文档站见 [mdBook 文档](https://mioyisama.github.io/jux/)（源码位于 [`docs/book/`](docs/book/)）。
 
 ## 构建
 
@@ -92,4 +92,4 @@ jux test --locked --format json
 
 ## 许可证
 
-本项目以 [Apache License 2.0](LICENSE-APACHE) 或 [MIT License](LICENSE-MIT) 双重许可，使用时可任选其一（SPDX：`Apache-2.0 OR MIT`）。
+本项目以 [Apache License 2.0](LICENSE-APACHE) 许可（SPDX：`Apache-2.0`）。

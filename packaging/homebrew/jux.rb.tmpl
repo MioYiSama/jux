@@ -2,7 +2,7 @@ class Jux < Formula
   desc "The Unified Java Toolchain"
   homepage "https://github.com/MioYiSama/jux"
   version "@@VERSION@@"
-  license "Apache-2.0 OR MIT"
+  license "Apache-2.0"
 
   on_macos do
     if Hardware::CPU.arm?
@@ -27,9 +27,7 @@ class Jux < Formula
   def install
     bin.install "jux"
     doc.install "README.md"
-    %w[LICENSE-APACHE LICENSE-MIT].each do |license|
-      doc.install license if File.exist?(license)
-    end
+    doc.install "LICENSE-APACHE"
   end
 
   test do

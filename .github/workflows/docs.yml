@@ -5,12 +5,10 @@ on:
     branches: [main]
     tags: ['v*']
     paths:
-      - 'book/**'
       - 'docs/**'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
-      - 'book/**'
       - 'docs/**'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
@@ -37,7 +35,7 @@ jobs:
         with:
           tool: mdbook
       - name: Build documentation
-        run: mdbook build book
+        run: mdbook build docs/book
       - name: Configure GitHub Pages
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: actions/configure-pages@v5
@@ -45,7 +43,7 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: actions/upload-pages-artifact@v4
         with:
-          path: book/book
+          path: docs/book/book
 
   deploy:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
