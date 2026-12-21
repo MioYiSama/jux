@@ -219,6 +219,22 @@ fn ensure_managed_safe(root: &Path) -> Result<(), BuildError> {
     }
     Ok(())
 }
+fn ensure_task_state_safe(root: &Path, cache_path: &Path) -> Result<(), BuildError> {
+    ensure_managed_safe(root)?;
+    match fs::symlink_metadata(cache_path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(invalid(format!(
+            "symlink in task state path: {}",
+            cache_path.display()
+        ))),
+        Ok(meta) if !meta.is_file() => Err(invalid(format!(
+            "task state path is not a regular file: {}",
+            cache_path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
 fn output_dir(module: &ModulePlan) -> PathBuf {
     module.root.join(if module.test {
         "target/test-classes"
@@ -1865,6 +1881,7 @@ fn task_visit(
         "task-{}.txt",
         blake3::hash(name.as_bytes()).to_hex()
     ));
+    ensure_task_state_safe(&module.root, &cache_path)?;
     let key = format!(
         "{}:{}",
         input.finalize().to_hex(),
@@ -1898,6 +1915,7 @@ fn task_visit(
         if !no_cache && !task.inputs.is_empty() && !task.outputs.is_empty() {
             let mut output = blake3::Hasher::new();
             if task_digest(&module.root, &task.outputs, &mut output)? {
+                ensure_task_state_safe(&module.root, &cache_path)?;
                 if let Some(parent) = cache_path.parent() {
                     fs::create_dir_all(parent)?;
                 }

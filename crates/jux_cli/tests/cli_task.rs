@@ -223,3 +223,99 @@ fn task_globs_skip_symlinks_without_reading_outside() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn task_rejects_symlinked_state_directory() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    let outside = root.join("outside");
+    fs::create_dir(&project)?;
+    fs::create_dir(&outside)?;
+    fs::write(project.join("Main.java"), "input")?;
+    fs::write(
+        project.join("jux.toml"),
+        "[package]\nname='fixture'\n[tasks.generate]\nrun='echo ran >> runs.txt'\ninputs=['Main.java']\noutputs=['runs.txt']\n",
+    )?;
+    fs::create_dir_all(project.join("target/jux"))?;
+    symlink(&outside, project.join("target/jux/state"))?;
+    let output = invoke(root, &project, &[])?;
+    assert!(!output.status.success(), "accepted symlinked state dir");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("symlink in managed output path"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!project.join("runs.txt").exists());
+    assert_eq!(fs::read_dir(&outside)?.count(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn task_rejects_symlinked_cache_file() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    let outside = root.join("outside");
+    fs::create_dir(&project)?;
+    fs::create_dir(&outside)?;
+    fs::write(project.join("Main.java"), "input")?;
+    fs::write(
+        project.join("jux.toml"),
+        "[package]\nname='fixture'\n[tasks.generate]\nrun='echo ran >> runs.txt'\ninputs=['Main.java']\noutputs=['runs.txt']\n",
+    )?;
+    run_task(root, &project, &[])?;
+    assert_eq!(count_runs(&project)?, 1);
+    let state = project.join("target/jux/state");
+    let entries: Vec<_> = fs::read_dir(&state)?.collect::<io::Result<_>>()?;
+    assert_eq!(entries.len(), 1, "expected one task cache file");
+    let cache_path = entries[0].path();
+    fs::remove_file(&cache_path)?;
+    let secret = outside.join("secret.txt");
+    fs::write(&secret, "sentinel")?;
+    symlink(&secret, &cache_path)?;
+    let output = invoke(root, &project, &[])?;
+    assert!(!output.status.success(), "accepted symlinked cache file");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("symlink in task state path"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&secret)?, "sentinel");
+    assert_eq!(count_runs(&project)?, 1, "command must not run again");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn task_rejects_state_symlink_created_by_command() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    let outside = root.join("outside");
+    fs::create_dir(&project)?;
+    fs::create_dir(&outside)?;
+    fs::write(project.join("Main.java"), "input")?;
+    let outside_quoted = outside.to_string_lossy().replace('\'', "'\\''");
+    fs::write(
+        project.join("jux.toml"),
+        format!(
+            "[package]\nname='fixture'\n[tasks.generate]\nrun=\"mkdir -p target/jux && rm -rf target/jux/state && ln -s '{outside_quoted}' target/jux/state && echo ran >> runs.txt\"\ninputs=['Main.java']\noutputs=['runs.txt']\n"
+        ),
+    )?;
+    let output = invoke(root, &project, &[])?;
+    assert!(!output.status.success(), "accepted state symlink from task");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("symlink in managed output path"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_dir(&outside)?.count(), 0);
+    Ok(())
+}
