@@ -213,6 +213,113 @@ fn lombok_config_controls_accessor_prefix_and_boolean_is_prefix() {
 }
 
 #[test]
+fn prefix_does_not_drop_unmatched_field() {
+    let (db, file) = database(
+        "@Data class Prefixed { private String name; private String m_title; }",
+        "lombok.accessors.prefix += m_\n",
+    );
+    let class = class_id(&db, file, "Prefixed");
+    let declaration = &augmented_class(&db, class).declaration;
+    let names = method_names(declaration);
+
+    for expected in ["getName", "setName", "getTitle", "setTitle"] {
+        assert_eq!(
+            names.iter().filter(|name| **name == expected).count(),
+            1,
+            "expected one {expected}: {names:?}"
+        );
+    }
+    assert_eq!(find_method(declaration, "getName").return_type, "String");
+    assert_eq!(find_method(declaration, "setName").params[0].name, "name");
+    assert_eq!(
+        find_method(declaration, "setTitle").params[0].name,
+        "m_title"
+    );
+}
+
+#[test]
+fn accessors_array_prefix_keeps_unmatched_fields() {
+    let (db, file) = database(
+        "@Data @Accessors(prefix = {\"m_\", \"f_\"}) \
+         class Multi { private String plain; private String m_value; private String f_label; }",
+        "",
+    );
+    let class = class_id(&db, file, "Multi");
+    let declaration = &augmented_class(&db, class).declaration;
+    let names = method_names(declaration);
+
+    for expected in [
+        "getPlain", "setPlain", "getValue", "setValue", "getLabel", "setLabel",
+    ] {
+        assert_eq!(
+            names.iter().filter(|name| **name == expected).count(),
+            1,
+            "expected one {expected}: {names:?}"
+        );
+    }
+    assert!(!names.contains(&"getMValue"));
+    assert!(!names.contains(&"getFLabel"));
+}
+
+#[test]
+fn synthetic_members_dedup_equivalent_param_types() {
+    let (db, file) = database(
+        "@Data class Normalized { private java.lang.String name; \
+         public String getName() { return name; } \
+         public void setName(String value) { name = value; } \
+         public void setName(int value) { } }",
+        "",
+    );
+    let class = class_id(&db, file, "Normalized");
+    let augmented = augmented_class(&db, class);
+    let declaration = &augmented.declaration;
+    assert_eq!(augmented.method_origins.len(), declaration.methods.len());
+    assert_eq!(
+        declaration
+            .methods
+            .iter()
+            .filter(|method| method.name == "getName")
+            .count(),
+        1
+    );
+    assert_eq!(
+        declaration
+            .methods
+            .iter()
+            .filter(|method| method.name == "setName")
+            .count(),
+        2,
+        "the synthetic setter must dedup with setName(String) but keep setName(int)"
+    );
+    assert!(
+        declaration
+            .methods
+            .iter()
+            .any(|method| method.name == "setName" && method.params[0].ty == "int"),
+        "genuinely distinct overload must remain"
+    );
+}
+
+#[test]
+fn synthetic_constructor_dedup_normalizes_parameter_types() {
+    let (db, file) = database(
+        "@AllArgsConstructor class CtorDedup { private java.lang.String name; \
+         public CtorDedup(String name) { this.name = name; } }",
+        "",
+    );
+    let class = class_id(&db, file, "CtorDedup");
+    let declaration = &augmented_class(&db, class).declaration;
+    assert_eq!(
+        declaration
+            .methods
+            .iter()
+            .filter(|method| method.constructor)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn value_makes_class_final_fields_private_final_and_omits_can_equal() {
     let (db, file) = database("@Value public class Point { int x; String name; }", "");
     let class = class_id(&db, file, "Point");

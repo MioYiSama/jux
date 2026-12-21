@@ -74,3 +74,89 @@ fn reports_unsupported_options_and_refuses_external_entities() {
         .is_err()
     );
 }
+
+fn assert_classified_only(list: &[String], other: &[String], module: &str) {
+    assert!(
+        list.iter().any(|name| name == module),
+        "expected {module} in {list:?}"
+    );
+    assert!(
+        !other.iter().any(|name| name == module),
+        "{module} must not appear in both classifications: {other:?}"
+    );
+}
+
+#[test]
+fn complete_checkstyle_format_modules_are_covered_by_fmt() {
+    let xml = r#"<module name="Checker">
+  <module name="LineLength"><property name="max" value="120"/></module>
+  <module name="Indentation">
+    <property name="basicOffset" value="2"/>
+    <property name="lineWrappingIndentation" value="4"/>
+  </module>
+  <module name="FileTabCharacter"/>
+</module>"#;
+    let report = migrate(xml, None, None).expect("valid Checkstyle XML");
+    let config: Value = toml::from_str(&report.config).expect("valid TOML");
+    assert_eq!(config["fmt"]["line-width"].as_integer(), Some(120));
+    assert_eq!(config["fmt"]["indent-width"].as_integer(), Some(2));
+    assert_eq!(
+        config["fmt"]["continuation-indent-width"].as_integer(),
+        Some(4)
+    );
+    assert_eq!(config["fmt"]["indent-style"].as_str(), Some("spaces"));
+    for module in ["LineLength", "Indentation", "FileTabCharacter"] {
+        assert_classified_only(&report.covered_by_fmt, &report.unmapped_modules, module);
+    }
+}
+
+#[test]
+fn default_checkstyle_format_module_options_are_complete() {
+    let xml = r#"<module name="Checker">
+  <module name="LineLength"/>
+  <module name="Indentation"/>
+  <module name="FileTabCharacter"/>
+</module>"#;
+    let report = migrate(xml, None, None).expect("valid Checkstyle XML");
+    let config: Value = toml::from_str(&report.config).expect("valid TOML");
+    assert_eq!(config["fmt"]["line-width"].as_integer(), Some(80));
+    assert_eq!(config["fmt"]["indent-width"].as_integer(), Some(4));
+    assert_eq!(
+        config["fmt"]["continuation-indent-width"].as_integer(),
+        Some(4)
+    );
+    for module in ["LineLength", "Indentation", "FileTabCharacter"] {
+        assert_classified_only(&report.covered_by_fmt, &report.unmapped_modules, module);
+    }
+}
+
+#[test]
+fn invalid_or_unknown_checkstyle_format_options_are_unmapped() {
+    let cases = [
+        (
+            "LineLength",
+            r#"<module name="LineLength"><property name="max" value="abc"/></module>"#,
+        ),
+        (
+            "LineLength",
+            r#"<module name="LineLength"><property name="max" value="120"/><property name="ignorePattern" value="^import"/></module>"#,
+        ),
+        (
+            "Indentation",
+            r#"<module name="Indentation"><property name="basicOffset" value="0"/></module>"#,
+        ),
+        (
+            "Indentation",
+            r#"<module name="Indentation"><property name="forceStrictCondition" value="true"/></module>"#,
+        ),
+        (
+            "FileTabCharacter",
+            r#"<module name="FileTabCharacter"><property name="unknownOption" value="value"/></module>"#,
+        ),
+    ];
+    for (module, body) in cases {
+        let xml = format!(r#"<module name="Checker">{body}</module>"#);
+        let report = migrate(&xml, None, None).expect("valid Checkstyle XML");
+        assert_classified_only(&report.unmapped_modules, &report.covered_by_fmt, module);
+    }
+}
