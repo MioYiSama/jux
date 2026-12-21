@@ -2,7 +2,7 @@
   "name": "jux",
   "displayName": "Jux (The unified Java toolchain)",
   "description": "Fast Java language support powered by jux — diagnostics, completions, hover, navigation, formatting, quick fixes, and snapshot-verified rename.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "MioYiSama",
   "license": "Apache-2.0",
   "icon": "images/icon.png",

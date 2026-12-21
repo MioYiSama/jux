@@ -1,6 +1,6 @@
-# `jux.toml` v1 配置参考（jux 1.2.0）
+# `jux.toml` v1 配置参考（jux 1.2.1）
 
-> 本文档记录 `jux` 1.2.0 中实际解析并生效的 `jux.toml` v1 字段、默认值、校验规则，以及 `/// jux` 单文件脚本头格式。v1 协议自 jux 1.0 起冻结；1.1.0 保持清单字段与版本约束语法兼容，新增内容为兼容的 Lint 规则和行为说明。
+> 本文档记录 `jux` 1.2.1 中实际解析并生效的 `jux.toml` v1 字段、默认值、校验规则，以及 `/// jux` 单文件脚本头格式。v1 协议自 jux 1.0 起冻结；1.1.0 保持清单字段与版本约束语法兼容，新增内容为兼容的 Lint 规则和行为说明。
 > 长期目标态架构蓝图见 [01-cli-and-manifest.md](architecture/01-cli-and-manifest.md)；该蓝图包含尚未实现的配置，实际可用字段以本文档为准。
 > 事实来源：`crates/jux_manifest/src/manifest.rs`、`crates/jux_manifest/src/script.rs`、`crates/jux_fmt/src/options.rs`、`crates/jux_lint/src/config.rs`、`crates/jux_cli/src/lint_cmd.rs`。
 
@@ -51,7 +51,7 @@ Workspace 中所有模块 ID（`group:name` 或 `name`）必须唯一，否则�
 - 省略操作符与 `^` 采用 caret 语义：`1.0` 等价于 `>=1.0.0, <2.0.0`；`0.0.3` 等价于 `>=0.0.3, <0.0.4`；`1.2` 等价于 `>=1.2.0, <2.0.0`。
 - `~`：指定 1 段时允许到下一个 major（`~1` 为 `>=1.0.0, <2.0.0`），否则允许到下一个 minor（`~1.0.0` 为 `>=1.0.0, <1.1.0`）。
 - `=`：3 段精确匹配；2 段匹配同一 major.minor（`=1.0` 匹配 `1.0.x`）；1 段匹配同一 major。
-- 当前 `jux` 版本为 `1.2.0`；v1 将 `toolchain.jux` 冻结为**清单解析期版本门禁**：约束不满足或语法非法时返回 `toolchain.jux` / `workspace.toolchain.jux` 诊断；透明代理或自动下载匹配版本的二进制属于 post-1.0 功能。
+- 当前 `jux` 版本为 `1.2.1`；v1 将 `toolchain.jux` 冻结为**清单解析期版本门禁**：约束不满足或语法非法时返回 `toolchain.jux` / `workspace.toolchain.jux` 诊断；透明代理或自动下载匹配版本的二进制属于 post-1.0 功能。
 
 ```toml
 [toolchain]

@@ -37,7 +37,7 @@ Or download a prebuilt archive from [GitHub Releases](https://github.com/MioYiSa
 Install the `.vsix` file from [GitHub Releases](https://github.com/MioYiSama/jux/releases):
 
 ```sh
-code --install-extension jux-1.2.0.vsix
+code --install-extension jux-1.2.1.vsix
 ```
 
 Or in VS Code: **Extensions** → `...` → **Install from VSIX...**.

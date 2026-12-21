@@ -1,4 +1,4 @@
-# jux CLI Reference (v1.2.0)
+# jux CLI Reference (v1.2.1)
 
 `jux` has **21 top-level subcommands** and **8 `jux jdk` subcommands**. All subcommands support `-h`/`--help` and `-V`/`--version`.
 
