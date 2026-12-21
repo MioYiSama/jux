@@ -110,6 +110,9 @@ fn validate_targets(targets: Vec<PathBuf>, mode: RunMode) -> Result<ValidatedTar
         };
 
         let is_symlink = symlink_meta.file_type().is_symlink();
+        if mode == RunMode::Write && is_symlink {
+            anyhow::bail!("refusing to write via symbolic link: {}", target.display());
+        }
         let target_meta = if is_symlink {
             match fs::metadata(&target) {
                 Ok(meta) => meta,
@@ -131,12 +134,6 @@ fn validate_targets(targets: Vec<PathBuf>, mode: RunMode) -> Result<ValidatedTar
             if !is_java_file(&target) {
                 anyhow::bail!(
                     "refusing to format non-Java file (expected .java extension): {}",
-                    target.display()
-                );
-            }
-            if mode == RunMode::Write && is_symlink {
-                anyhow::bail!(
-                    "refusing to write to symbolic link target: {}",
                     target.display()
                 );
             }
@@ -233,6 +230,7 @@ fn walk_directories(
     }
     builder
         .standard_filters(true)
+        .require_git(false)
         .add_custom_ignore_filename(".juxignore");
     if args.threads > 0 {
         builder.threads(args.threads);

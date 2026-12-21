@@ -186,6 +186,52 @@ fn cli_stdin_filename_resolves_jux_toml_and_formats_stdout() {
 }
 
 #[test]
+fn gitignore_applies_without_git_repository() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("ignored")).expect("mkdir ignored");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+
+    let messy = "class   Messy{int   x=1;}\n";
+    fs::write(root.join(".gitignore"), "ignored/\n").expect("write .gitignore");
+    fs::write(root.join("ignored/Skip.java"), messy).expect("write ignored Java");
+    fs::write(root.join("src/Main.java"), messy).expect("write source Java");
+
+    let out = Command::new(JUX_BIN)
+        .args(["fmt", "--check", "."])
+        .current_dir(root)
+        .output()
+        .expect("run jux fmt --check on non-git directory");
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected check to report unformatted source file; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("src/Main.java"),
+        "source file must be reported; stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("ignored/Skip.java"),
+        "gitignored file must not be reported outside a git repository; stdout={stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("ignored/Skip.java")).expect("read ignored Java"),
+        messy,
+        "gitignored file must remain unchanged"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/Main.java")).expect("read source Java"),
+        messy,
+        "check mode must remain read-only"
+    );
+}
+
+#[test]
 fn cli_parallel_directory_walk_respects_gitignore_and_juxignore() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path();
@@ -583,6 +629,69 @@ fn safe_target_preserves_unix_file_mode() {
             & 0o777,
         0o750,
         "Mode750.java permission bits must be preserved"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_rejects_symlinked_directory_target() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let outside = tmp.path().join("outside");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::create_dir_all(&project).expect("mkdir project");
+
+    let outside_file = outside.join("Keep.java");
+    let original = "class Keep{int x=1;}\n";
+    fs::write(&outside_file, original).expect("write Keep.java");
+    symlink(&outside, project.join("link")).expect("create directory symlink");
+
+    let write = Command::new(JUX_BIN)
+        .args(["fmt", "link"])
+        .current_dir(&project)
+        .output()
+        .expect("run jux fmt on symlinked directory");
+    assert_eq!(
+        write.status.code(),
+        Some(2),
+        "write mode must refuse a symlinked directory target; stdout={} stderr={}",
+        String::from_utf8_lossy(&write.stdout),
+        String::from_utf8_lossy(&write.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&write.stderr).contains("refusing to write via symbolic link"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&write.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_file).expect("read Keep.java after write"),
+        original,
+        "file behind symlinked directory must remain unchanged"
+    );
+
+    let check = Command::new(JUX_BIN)
+        .args(["fmt", "--check", "link"])
+        .current_dir(&project)
+        .output()
+        .expect("run jux fmt --check on symlinked directory");
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "check mode must inspect through symlinked directory; stdout={} stderr={}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&check.stdout).contains("Keep.java"),
+        "check mode must report file behind symlinked directory; stdout={}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_file).expect("read Keep.java after check"),
+        original,
+        "check mode must not modify symlink target"
     );
 }
 
