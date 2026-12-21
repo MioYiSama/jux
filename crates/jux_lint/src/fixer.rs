@@ -66,8 +66,60 @@ fn improves_counts(candidate: (usize, usize), best: (usize, usize)) -> bool {
     candidate.0 < best.0 || (candidate.0 == best.0 && candidate.1 < best.1)
 }
 
+fn no_worse_counts(candidate: (usize, usize), baseline: (usize, usize)) -> bool {
+    candidate.0 <= baseline.0 && candidate.1 <= baseline.1
+}
+
 fn improves_parse(errors: usize, best_errors: usize) -> bool {
     errors < best_errors
+}
+
+fn break_after_full_candidate<E>(first_candidate: bool, accepted: &[E]) -> bool {
+    first_candidate && accepted.len() > 1
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selection keeps its policy closures beside the candidate data"
+)]
+fn select_best<E, T, M: Copy>(
+    baseline: M,
+    initial: Option<(T, M)>,
+    candidates: impl IntoIterator<Item = Vec<E>>,
+    mut can_extend: impl FnMut(&[E], &[E]) -> bool,
+    mut evaluate: impl FnMut(&[E]) -> Option<(T, M)>,
+    no_worse: impl Fn(M, M) -> bool,
+    improves: impl Fn(M, M) -> bool,
+    should_break: impl Fn(bool, &[E]) -> bool,
+) -> Option<T> {
+    let mut accepted: Vec<E> = Vec::new();
+    let (mut best, mut best_metric) = match initial {
+        Some((value, metric)) => (Some(value), Some(metric)),
+        None => (None, None),
+    };
+    for edits in candidates {
+        let old_len = accepted.len();
+        if old_len != 0 && !can_extend(&accepted, &edits) {
+            continue;
+        }
+        accepted.extend(edits);
+        let Some((value, metric)) = evaluate(&accepted) else {
+            accepted.truncate(old_len);
+            continue;
+        };
+        if !no_worse(metric, baseline) {
+            accepted.truncate(old_len);
+            continue;
+        }
+        if best_metric.is_none_or(|best| improves(metric, best)) {
+            best_metric = Some(metric);
+            best = Some(value);
+            if should_break(old_len == 0, &accepted) {
+                break;
+            }
+        }
+    }
+    best
 }
 
 fn semantic_diagnostics(
@@ -142,43 +194,29 @@ impl LintEngine {
             if all.is_empty() {
                 break;
             }
-            let mut accepted = Vec::new();
-            let mut best = None;
-            let mut best_counts = baseline;
-            for edits in std::iter::once(all).chain(selected) {
-                let old_len = accepted.len();
-                if old_len != 0
-                    && edits
+            let best = select_best(
+                baseline,
+                None,
+                std::iter::once(all).chain(selected),
+                |accepted, edits| {
+                    !edits
                         .iter()
                         .any(|edit| accepted.iter().any(|other| conflicts(edit, other)))
-                {
-                    continue;
-                }
-                accepted.extend(edits);
-                let Ok(next) = apply_text_edits(&source, &accepted) else {
-                    accepted.truncate(old_len);
-                    continue;
-                };
-                if next == source {
-                    accepted.truncate(old_len);
-                    continue;
-                }
-                host.update_file(file_id, std::sync::Arc::from(next.as_str()));
-                let result = semantic_diagnostics(self, host, file_id);
-                let counts = error_counts(&result.1);
-                let no_worse = counts.0 <= baseline.0 && counts.1 <= baseline.1;
-                if no_worse {
-                    if best.is_none() || improves_counts(counts, best_counts) {
-                        best_counts = counts;
-                        best = Some(result);
-                        if old_len == 0 && accepted.len() > 1 {
-                            break;
-                        }
+                },
+                |accepted| {
+                    let next = apply_text_edits(&source, accepted).ok()?;
+                    if next == source {
+                        return None;
                     }
-                } else {
-                    accepted.truncate(old_len);
-                }
-            }
+                    host.update_file(file_id, std::sync::Arc::from(next.as_str()));
+                    let result = semantic_diagnostics(self, host, file_id);
+                    let counts = error_counts(&result.1);
+                    Some((result, counts))
+                },
+                no_worse_counts,
+                improves_counts,
+                break_after_full_candidate,
+            );
             if let Some((next, remaining)) = best {
                 host.update_file(file_id, std::sync::Arc::from(next.as_str()));
                 source = next;
@@ -240,25 +278,25 @@ impl LintEngine {
                 };
             }
             let baseline = parsed.errors().len();
-            let mut best = candidate(&source, &all, baseline, session);
-            let mut best_errors = best
-                .as_ref()
-                .map_or(usize::MAX, |value| value.1.errors().len());
-            let mut accepted = Vec::new();
-            for edits in selected {
-                let old_len = accepted.len();
-                accepted.extend(edits);
-                if let Some(next) = candidate(&source, &accepted, baseline, session) {
-                    let errors = next.1.errors().len();
-                    if improves_parse(errors, best_errors) {
-                        best_errors = errors;
-                        best = Some(next);
-                    }
-                } else {
-                    accepted.truncate(old_len);
-                }
-            }
-            let next = best;
+            let initial = candidate(&source, &all, baseline, session).map(|value| {
+                let errors = value.1.errors().len();
+                (value, errors)
+            });
+            let next = select_best(
+                baseline,
+                initial,
+                selected,
+                |_, _| true,
+                |accepted| {
+                    candidate(&source, accepted, baseline, session).map(|value| {
+                        let errors = value.1.errors().len();
+                        (value, errors)
+                    })
+                },
+                |errors, baseline| errors <= baseline,
+                improves_parse,
+                |_, _| false,
+            );
             let Some((next, next_parsed)) = next else {
                 return FixResult {
                     source,
@@ -287,31 +325,118 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semantic_selection_keeps_first_strictly_best_counts() {
-        let baseline = (1, 1);
-        let mut best = None;
-        let mut best_counts = baseline;
-        for counts in [(0, 0), (1, 1), (0, 0)] {
-            let no_worse = counts.0 <= baseline.0 && counts.1 <= baseline.1;
-            if no_worse && (best.is_none() || improves_counts(counts, best_counts)) {
-                best_counts = counts;
-                best = Some(counts);
-            }
-        }
-        assert_eq!(best, Some((0, 0)));
+    fn selection_keeps_first_strictly_best_counts() {
+        let metrics = [(0, 1), (1, 1), (0, 1)];
+        let mut next_metric = metrics.into_iter();
+        let best = select_best(
+            (1, 1),
+            None::<(usize, (usize, usize))>,
+            [vec![1], vec![2], vec![3]],
+            |_, _| true,
+            |accepted| {
+                let metric = next_metric.next().expect("metric per candidate");
+                Some((*accepted.last().expect("accepted edit"), metric))
+            },
+            no_worse_counts,
+            improves_counts,
+            |_, _| false,
+        );
+        assert_eq!(best, Some(1));
     }
 
     #[test]
-    fn parse_selection_keeps_first_strictly_best_count() {
-        let mut best_errors = usize::MAX;
-        let mut chosen = None;
-        for (candidate, errors) in [(0, 1), (1, 0), (2, 1)] {
-            if improves_parse(errors, best_errors) {
-                best_errors = errors;
-                chosen = Some(candidate);
-            }
-        }
-        assert_eq!(chosen, Some(1));
-        assert_eq!(best_errors, 0);
+    fn selection_truncates_rejected_candidates() {
+        let metrics = [Some((0, 0)), Some((0, 2)), None, Some((0, 1)), Some((0, 0))];
+        let mut next_metric = metrics.into_iter();
+        let mut seen = Vec::new();
+        let best = select_best(
+            (1, 1),
+            None::<(usize, (usize, usize))>,
+            [vec![1], vec![2], vec![3], vec![4], vec![5]],
+            |_, _| true,
+            |accepted| {
+                seen.push(accepted.to_vec());
+                let metric = next_metric.next().expect("metric per candidate")?;
+                Some((*accepted.last().expect("accepted edit"), metric))
+            },
+            no_worse_counts,
+            improves_counts,
+            |_, _| false,
+        );
+        assert_eq!(best, Some(1));
+        assert_eq!(
+            seen,
+            [vec![1], vec![1, 2], vec![1, 3], vec![1, 4], vec![1, 4, 5],]
+        );
+    }
+
+    #[test]
+    fn selection_breaks_after_accepted_full_candidate() {
+        let mut seen = Vec::new();
+        let best = select_best(
+            (1, 1),
+            None::<(usize, (usize, usize))>,
+            [vec![1, 2], vec![3, 4]],
+            |_, _| true,
+            |accepted| {
+                seen.push(accepted.to_vec());
+                Some((accepted[0], (0, 0)))
+            },
+            no_worse_counts,
+            improves_counts,
+            break_after_full_candidate,
+        );
+        assert_eq!(best, Some(1));
+        assert_eq!(seen, [vec![1, 2]]);
+
+        let mut seen = Vec::new();
+        let best = select_best(
+            (1, 1),
+            None::<(usize, (usize, usize))>,
+            [vec![1], vec![2]],
+            |_, _| true,
+            |accepted| {
+                seen.push(accepted.to_vec());
+                Some((accepted[0], (0, 0)))
+            },
+            no_worse_counts,
+            improves_counts,
+            break_after_full_candidate,
+        );
+        assert_eq!(best, Some(1));
+        assert_eq!(seen, [vec![1], vec![1, 2]]);
+    }
+
+    #[test]
+    fn selection_respects_initial_parse_candidate() {
+        let best = select_best(
+            0usize,
+            Some((99usize, 0usize)),
+            [vec![1], vec![2]],
+            |_, _| true,
+            |accepted| Some((*accepted.last().expect("accepted edit"), 0usize)),
+            |errors, baseline| errors <= baseline,
+            improves_parse,
+            |_, _| false,
+        );
+        assert_eq!(best, Some(99));
+
+        let mut errors = [1usize, 0, 1].into_iter();
+        let best = select_best(
+            1usize,
+            None::<(usize, usize)>,
+            [vec![1], vec![2], vec![3]],
+            |_, _| true,
+            |accepted| {
+                Some((
+                    *accepted.last().expect("accepted edit"),
+                    errors.next().expect("errors per candidate"),
+                ))
+            },
+            |errors, baseline| errors <= baseline,
+            improves_parse,
+            |_, _| false,
+        );
+        assert_eq!(best, Some(2));
     }
 }
