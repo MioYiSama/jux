@@ -145,7 +145,8 @@ impl JdkManager {
     /// # Errors
     /// Returns an error for an invalid request, failed download or unsafe archive.
     pub fn install(&self, spec: &str) -> Result<InstalledJdk> {
-        self.install_with_detector(spec, &index::SystemRegionDetector)
+        let detector = index::SystemRegionDetector::from_env()?;
+        self.install_with_detector(spec, &detector)
     }
 
     /// Installs a release using the supplied region detector.

@@ -200,6 +200,38 @@ fn test_key_prefix(runner: Digest) -> DigestHasher {
     hash
 }
 
+/// Appends a length-prefixed field; `DigestHasher::update_bytes` frames the length.
+fn hash_field(hash: &mut DigestHasher, bytes: &[u8]) {
+    hash.update_bytes(bytes);
+}
+
+fn hash_test_options(
+    hash: &mut DigestHasher,
+    jdk_home: &Path,
+    jdk_version: &str,
+    jvm_args: &[String],
+    filter: Option<&str>,
+    env_allowlist: &[String],
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<()> {
+    hash_field(hash, jdk_home.as_os_str().as_encoded_bytes());
+    hash_field(hash, jdk_version.as_bytes());
+    hash_field(hash, &serde_json::to_vec(&(jvm_args, filter))?);
+    for key in env_allowlist {
+        hash_field(hash, key.as_bytes());
+        match lookup(key) {
+            Some(value) => {
+                hash.update_u8(1);
+                hash_field(hash, value.as_encoded_bytes());
+            }
+            None => {
+                hash.update_u8(0);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn test_key(
     build: &WorkspaceBuild,
     module: &WorkspaceModule,
@@ -209,18 +241,15 @@ fn test_key(
 ) -> Result<Digest> {
     let mut hash = test_key_prefix(jux_build::runner_identity());
     let options = &module.manifest.test;
-    hash.update_bytes(build.jdk.home.as_os_str().as_encoded_bytes());
-    hash.update_bytes(build.jdk.version.as_bytes());
-    hash.update_bytes(&serde_json::to_vec(&(&options.jvm_args, filter))?);
-    for key in &options.env_allowlist {
-        hash.update_bytes(key.as_bytes());
-        if let Some(value) = env::var_os(key) {
-            hash.update_bytes(b"set");
-            hash.update_bytes(value.as_encoded_bytes());
-        } else {
-            hash.update_bytes(b"unset");
-        }
-    }
+    hash_test_options(
+        &mut hash,
+        &build.jdk.home,
+        &build.jdk.version,
+        &options.jvm_args,
+        filter,
+        &options.env_allowlist,
+        |key| env::var_os(key),
+    )?;
     for path in std::iter::once(classes).chain(paths.iter().map(PathBuf::as_path)) {
         hash_tree(&mut hash, path)?;
     }
@@ -228,9 +257,9 @@ fn test_key(
 }
 
 fn hash_tree(hash: &mut DigestHasher, path: &Path) -> io::Result<()> {
-    hash.update_bytes(path.as_os_str().as_encoded_bytes());
+    hash_field(hash, path.as_os_str().as_encoded_bytes());
     if path.is_dir() {
-        hash.update_bytes(b"dir");
+        hash.update_u8(b'D');
         let mut entries = fs::read_dir(path)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
@@ -239,7 +268,7 @@ fn hash_tree(hash: &mut DigestHasher, path: &Path) -> io::Result<()> {
             hash_tree(hash, &entry)?;
         }
     } else {
-        hash.update_bytes(b"file");
+        hash.update_u8(b'F');
         let mut file = File::open(path)?;
         let mut content = DigestHasher::new();
         let mut buffer = [0; 8192];
@@ -250,7 +279,7 @@ fn hash_tree(hash: &mut DigestHasher, path: &Path) -> io::Result<()> {
             }
             content.update_raw(&buffer[..count]);
         }
-        hash.update_bytes(content.finalize().as_bytes());
+        hash.update_digest(content.finalize());
     }
     Ok(())
 }
@@ -258,6 +287,86 @@ fn hash_tree(hash: &mut DigestHasher, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod runner_identity_tests {
     use super::*;
+
+    fn options_digest(
+        jvm_args: &[String],
+        filter: Option<&str>,
+        env_allowlist: &[String],
+        env: &[(&str, &str)],
+    ) -> Result<Digest> {
+        let mut hash = test_key_prefix(jux_build::runner_identity());
+        hash_test_options(
+            &mut hash,
+            Path::new("/jdk"),
+            "21",
+            jvm_args,
+            filter,
+            env_allowlist,
+            |key| {
+                env.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            },
+        )?;
+        Ok(hash.finalize())
+    }
+
+    #[test]
+    fn env_allowlist_boundaries_do_not_collide() -> Result<()> {
+        let one = |env: &[(&str, &str)]| options_digest(&[], None, &["A".to_owned()], env);
+        let two = |env: &[(&str, &str)]| options_digest(&[], None, &["AB".to_owned()], env);
+        assert_ne!(
+            one(&[("A", "setX")])?,
+            options_digest(&[], None, &["Aset".to_owned()], &[("Aset", "X")])?
+        );
+        assert_ne!(
+            two(&[("AB", "c")])?,
+            options_digest(&[], None, &["A".to_owned()], &[("A", "Bc")])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_and_jvm_args_change_key() -> Result<()> {
+        let baseline = options_digest(&["-Xmx64m".to_owned()], Some("a"), &[], &[])?;
+        let filtered = options_digest(&["-Xmx64m".to_owned()], Some("b"), &[], &[])?;
+        let args = options_digest(&["-Xmx128m".to_owned()], Some("a"), &[], &[])?;
+        assert_ne!(baseline, filtered);
+        assert_ne!(baseline, args);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_vs_empty_env_value_differ() -> Result<()> {
+        let missing = options_digest(&[], None, &["A".to_owned()], &[])?;
+        let empty = options_digest(&[], None, &["A".to_owned()], &[("A", "")])?;
+        assert_ne!(missing, empty);
+        Ok(())
+    }
+
+    #[test]
+    fn classfile_content_change_changes_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("Example.class");
+        let tree_digest = |hash: &mut DigestHasher| -> Result<Digest> {
+            hash_tree(hash, dir.path())?;
+            Ok(hash.finalize())
+        };
+        fs::write(&file, b"AAAA")?;
+        let first = tree_digest(&mut test_key_prefix(jux_build::runner_identity()))?;
+        assert_eq!(
+            first,
+            tree_digest(&mut test_key_prefix(jux_build::runner_identity()))?,
+            "unchanged tree must keep the key stable"
+        );
+        fs::write(&file, b"AAAB")?;
+        let changed = tree_digest(&mut test_key_prefix(jux_build::runner_identity()))?;
+        assert_ne!(
+            first, changed,
+            "same-length classfile change must invalidate the key"
+        );
+        Ok(())
+    }
 
     #[test]
     fn runner_identity_changes_cached_report_key() -> Result<()> {

@@ -45,6 +45,7 @@ jux explain    解释类或成员的解析来源
 | `JUX_CONFIG_HOME` | 仓库凭据文件 `credentials.toml` 所在目录；未设置时使用平台配置目录。 |
 | `JUX_JDK` | 工具链选择器（优先级低于显式 `--jdk` / `+spec`，高于项目声明）。 |
 | `JUX_JDK_MIRROR` | JDK 下载镜像：`cernet`、`upstream` / `off` / `none`，或自定义基础 URL。 |
+| `JUX_JDK_REGION_PROBE` | 显式设为 `network` 时允许在本地 locale/timezone 无法判断中国区域后联网查询国家代码（缓存 24 小时）；默认关闭，不发生网络探测。 |
 | `JUX_JDK_INDEX_URL` | 覆盖 JDK 稀疏索引地址。 |
 | `JUX_REPO_<ID>_TOKEN` | 仓库 `<ID>` 的 Bearer/令牌凭据（`<ID>` 转为大写，非字母数字字符替换为 `_`，如 `my-repo` → `JUX_REPO_MY_REPO_TOKEN`）。 |
 | `JUX_REPO_<ID>_USERNAME`、`JUX_REPO_<ID>_PASSWORD` | 仓库 `<ID>` 的基本认证凭据（转换规则同上；两者需同时设置）。 |
@@ -189,7 +190,7 @@ jux fmt [PATH...] [--check] [--diff] [--stdin-filename <PATH>]
         [--indent-width <N>] [--config <FILE>] [--threads <N>]
 ```
 
-格式化 Java 源文件（默认当前目录）。`--check` 与 `--diff` 不写盘，发现需要重排时返回 1；`--stdin-filename` 从 stdin 读取并按该路径解析配置；`--config` 指定配置文件；`--threads 0` 自动。详见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
+格式化 Java 源文件（默认当前目录）。`--check` 与 `--diff` 不写盘且互斥，发现需要重排时返回 1；`--stdin-filename` 从 stdin 读取并按该路径解析配置，不能与位置参数 `PATH` 同时使用；冲突组合以退出码 2 拒绝。`--config` 指定配置文件；`--threads 0` 自动。详见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
 
 ### `jux lint`
 

@@ -232,6 +232,55 @@ fn gitignore_applies_without_git_repository() {
 }
 
 #[test]
+fn cli_rejects_conflicting_fmt_flags_without_modifying_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let file = tmp.path().join("App.java");
+    fs::write(&file, "class App{void f(){int x=1;}}\n").expect("write fixture");
+
+    let check_diff = Command::new(JUX_BIN)
+        .current_dir(tmp.path())
+        .args(["fmt", "--check", "--diff"])
+        .arg(&file)
+        .output()
+        .expect("run jux fmt --check --diff");
+    assert_eq!(
+        check_diff.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_diff.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&check_diff.stderr);
+    assert!(
+        stderr.contains("--check") && stderr.contains("--diff"),
+        "conflict diagnostic must name both flags: {stderr}"
+    );
+
+    let stdin_with_path = Command::new(JUX_BIN)
+        .current_dir(tmp.path())
+        .args(["fmt", "--stdin-filename"])
+        .arg(tmp.path().join("Virtual.java"))
+        .arg(&file)
+        .output()
+        .expect("run jux fmt --stdin-filename with path");
+    assert_eq!(
+        stdin_with_path.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&stdin_with_path.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdin_with_path.stderr).contains("--stdin-filename"),
+        "conflict diagnostic must name --stdin-filename: {}",
+        String::from_utf8_lossy(&stdin_with_path.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&file).expect("read unchanged file"),
+        "class App{void f(){int x=1;}}\n",
+        "rejected flag combinations must not modify files"
+    );
+}
+
+#[test]
 fn cli_parallel_directory_walk_respects_gitignore_and_juxignore() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path();

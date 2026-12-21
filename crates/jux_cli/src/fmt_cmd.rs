@@ -26,15 +26,15 @@ pub(crate) struct FmtArgs {
     pub(crate) paths: Vec<PathBuf>,
 
     /// Check if files are formatted without writing to disk (exits non-zero if changes are needed).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "diff")]
     pub(crate) check: bool,
 
     /// Print unified diffs of formatting changes without writing to disk (exits non-zero if changes are needed).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "check")]
     pub(crate) diff: bool,
 
     /// Read Java source from stdin, resolving config relative to the provided path.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "paths")]
     pub(crate) stdin_filename: Option<PathBuf>,
 
     /// Override built-in formatting style preset (`google`, `palantir`, or `standard`).

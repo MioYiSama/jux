@@ -486,6 +486,75 @@ fn thin_jar_and_script_find_transitive_class_without_writing_project_files() -> 
     Ok(())
 }
 
+#[test]
+fn run_double_dash_selects_project_mode_and_without_separator_launches_script() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    fs::create_dir_all(project.join("src/main/java/example"))?;
+    fs::write(
+        project.join("jux.toml"),
+        "[package]\ngroup = \"example\"\nname = \"app\"\nversion = \"0.1.0\"\nmain = \"example.App\"\n",
+    )?;
+    fs::write(
+        project.join("src/main/java/example/App.java"),
+        "package example; public class App { public static void main(String[] args) { System.out.println(String.join(\",\", args)); } }",
+    )?;
+    fs::write(
+        project.join("Script.java"),
+        "class Script { public static void main(String[] args) { System.out.println(\"script:\" + args[0]); } }",
+    )?;
+    let tool_home = root.join("home");
+    let run_jux = |args: &[&str]| -> Output {
+        run(Command::new(JUX)
+            .current_dir(&project)
+            .env("JUX_HOME", &tool_home)
+            .env("JUX_JAVACD_IDLE_SECONDS", "2")
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env_remove("JUX_CONFIG_HOME")
+            .env_remove("JUX_CACHE")
+            .env_remove("JUX_CACHE_DIR")
+            .env_remove("JUX_JDK")
+            .args(args))
+    };
+    let output = run_jux(&["run", "--no-daemon", "--offline", "--", "App.java"]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "App.java",
+        "leading `--` must run the project with App.java as a program argument"
+    );
+    let output = run_jux(&["run", "--no-daemon", "--offline", "--", "--help"]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "--help",
+        "help-like arguments after `--` must reach project main"
+    );
+    let output = run_jux(&[
+        "run",
+        "--no-daemon",
+        "--offline",
+        "--main",
+        "example.App",
+        "--",
+        "App.java",
+    ]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "App.java");
+    let output = run_jux(&[
+        "run",
+        "--no-daemon",
+        "--offline",
+        "Script.java",
+        "script-arg",
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "script:script-arg",
+        "a .java path without a leading `--` must remain script mode"
+    );
+    Ok(())
+}
+
 fn compact_source(caller: &Path, repo: &Path, mut command: Command) -> io::Result<()> {
     let version = run(Command::new(javac()).arg("-version"));
     let feature = String::from_utf8_lossy(&version.stdout)

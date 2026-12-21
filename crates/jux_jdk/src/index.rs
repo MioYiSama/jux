@@ -54,37 +54,76 @@ impl RegionDetector for FixedRegionDetector {
 }
 
 /// Detects the region using local locale and timezone signals.
+///
+/// Network geolocation is opt-in through `JUX_JDK_REGION_PROBE=network` so
+/// default JDK operations never contact an external endpoint when local
+/// signals are inconclusive.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SystemRegionDetector;
-impl RegionDetector for SystemRegionDetector {
-    fn mainland_china(&self) -> bool {
-        const ZONES: &[&str] = &[
-            "Asia/Shanghai",
-            "Asia/Chongqing",
-            "Asia/Harbin",
-            "Asia/Urumqi",
-            "Asia/Chungking",
-            "Asia/PRC",
-        ];
-        if ["TZ", "LC_ALL", "LC_TIME", "LANG"].into_iter().any(|key| {
-            std::env::var(key).is_ok_and(|value| {
-                value.starts_with("zh_CN") || ZONES.iter().any(|zone| value.contains(zone))
-            })
-        }) || fs::read_link("/etc/localtime").is_ok_and(|path| {
-            let path = path.to_string_lossy();
-            ZONES.iter().any(|zone| path.ends_with(zone))
-        }) {
-            return true;
-        }
-        #[cfg(windows)]
-        if std::process::Command::new("tzutil")
+pub struct SystemRegionDetector {
+    network_probe: bool,
+}
+
+impl SystemRegionDetector {
+    /// Builds the detector, honoring the explicit `JUX_JDK_REGION_PROBE` opt-in.
+    ///
+    /// # Errors
+    /// Returns an error when `JUX_JDK_REGION_PROBE` has an unrecognized value.
+    pub fn from_env() -> Result<Self> {
+        let value = match std::env::var("JUX_JDK_REGION_PROBE") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(JdkError::Invalid(
+                    "JUX_JDK_REGION_PROBE must be valid UTF-8".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            network_probe: region_probe_enabled(value.as_deref())?,
+        })
+    }
+}
+
+fn region_probe_enabled(value: Option<&str>) -> Result<bool> {
+    let value = value.map(|value| value.trim().to_ascii_lowercase());
+    match value.as_deref() {
+        None | Some("" | "off" | "none" | "false" | "0") => Ok(false),
+        Some("network") => Ok(true),
+        Some(other) => Err(JdkError::Invalid(format!(
+            "invalid JUX_JDK_REGION_PROBE value {other:?}; expected 'network' or 'off'"
+        ))),
+    }
+}
+
+fn local_mainland_china() -> bool {
+    const ZONES: &[&str] = &[
+        "Asia/Shanghai",
+        "Asia/Chongqing",
+        "Asia/Harbin",
+        "Asia/Urumqi",
+        "Asia/Chungking",
+        "Asia/PRC",
+    ];
+    let detected = ["TZ", "LC_ALL", "LC_TIME", "LANG"].into_iter().any(|key| {
+        std::env::var(key).is_ok_and(|value| {
+            value.starts_with("zh_CN") || ZONES.iter().any(|zone| value.contains(zone))
+        })
+    }) || fs::read_link("/etc/localtime").is_ok_and(|path| {
+        let path = path.to_string_lossy();
+        ZONES.iter().any(|zone| path.ends_with(zone))
+    });
+    #[cfg(windows)]
+    let detected = detected
+        || std::process::Command::new("tzutil")
             .arg("/g")
             .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("China Standard Time"))
-        {
-            return true;
-        }
-        probe_region()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("China Standard Time"));
+    detected
+}
+
+impl RegionDetector for SystemRegionDetector {
+    fn mainland_china(&self) -> bool {
+        local_mainland_china() || (self.network_probe && probe_region())
     }
 }
 
@@ -432,6 +471,37 @@ mod tests {
     use jux_cache::JuxDirs;
 
     use super::{load, shard};
+
+    #[test]
+    fn region_probe_is_explicit_opt_in() {
+        assert!(
+            !super::SystemRegionDetector::default().network_probe,
+            "default detector must not perform network geolocation"
+        );
+        for disabled in [
+            None,
+            Some(""),
+            Some("off"),
+            Some("none"),
+            Some("0"),
+            Some("FALSE"),
+        ] {
+            assert!(
+                !super::region_probe_enabled(disabled).expect("disabled value"),
+                "{disabled:?}"
+            );
+        }
+        for enabled in [Some("network"), Some(" NETWORK ")] {
+            assert!(
+                super::region_probe_enabled(enabled).expect("enabled value"),
+                "{enabled:?}"
+            );
+        }
+        assert!(matches!(
+            super::region_probe_enabled(Some("ipapi")),
+            Err(crate::JdkError::Invalid(_))
+        ));
+    }
 
     #[test]
     fn index_transport_enforces_trust() {

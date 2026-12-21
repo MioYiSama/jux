@@ -35,8 +35,58 @@ pub(crate) struct RunArgs {
     command: Vec<OsString>,
 }
 
-pub(crate) fn run(args: &RunArgs) -> Result<ExitCode> {
+/// Classifies whether raw supercommand arguments put `--` before the first positional.
+///
+/// Clap consumes the delimiter before `run()` sees the parsed arguments, so the
+/// script-vs-project decision must inspect the original argv. Only the `run`
+/// subcommand syntax is recognized here; option values are skipped.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Invocation {
+    separator_before_positionals: bool,
+}
+
+impl Invocation {
+    pub(crate) fn from_raw_args(raw_args: &[OsString]) -> Self {
+        let run_args = raw_args
+            .get(1)
+            .filter(|arg| arg.as_os_str() == "run")
+            .and_then(|_| raw_args.get(2..))
+            .unwrap_or(&[]);
+        Self {
+            separator_before_positionals: separator_before_positionals(run_args),
+        }
+    }
+}
+
+fn separator_before_positionals(args: &[OsString]) -> bool {
+    let mut skip_value = false;
+    for arg in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            return false;
+        };
+        if text == "--" {
+            return true;
+        }
+        match text {
+            "--package" | "-p" | "--jdk" | "--main" => skip_value = true,
+            "--locked" | "--offline" | "--no-daemon" | "-h" | "--help" | "-V" | "--version" => {}
+            _ if text.starts_with("--package=")
+                || text.starts_with("--jdk=")
+                || text.starts_with("--main=")
+                || (text.starts_with("-p") && text.len() > 2) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub(crate) fn run(args: &RunArgs, invocation: Invocation) -> Result<ExitCode> {
     if let Some((first, argv)) = args.command.split_first()
+        && !invocation.separator_before_positionals
         && Path::new(first)
             .extension()
             .is_some_and(|ext| ext == "java")

@@ -112,7 +112,10 @@ fn main() -> ExitCode {
     let code = finish(match &cli.command {
         Commands::Build(args) => build_cmd::run(args),
         Commands::Test(args) => test_cmd::run(args),
-        Commands::Run(args) => run_cmd::run(args),
+        Commands::Run(args) => {
+            let raw_args: Vec<_> = std::env::args_os().collect();
+            run_cmd::run(args, run_cmd::Invocation::from_raw_args(&raw_args))
+        }
         Commands::X(args) => x_cmd::run(args),
         Commands::Task(args) => task_cmd::run(args),
         Commands::Init(args) => pkg_cmd::init(args),

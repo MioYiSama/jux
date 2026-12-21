@@ -91,7 +91,7 @@ export PATH="$(jux jdk setup-proxies):$PATH"
   - `cernet`：固定使用 CERNET MirrorZ；
   - `upstream` / `off` / `none`：禁用镜像，直接使用上游；
   - 其他非空字符串：视为自定义镜像基础 URL（与 CERNET 相同路径拼接）。
-  未显式配置时才会触发区域检测；设置 `JUX_JDK_MIRROR=upstream` 可完全跳过网络探测。
+  未显式配置时才进行区域检测。默认仅依据本地 locale/timezone 信号判断，不会发起网络请求；本地信号无法判断时按上游源处理。显式设置 `JUX_JDK_REGION_PROBE=network` 可在本地信号无法判断时联网查询国家代码（结果缓存 24 小时）以启用中国大陆自动镜像，或直接设置 `JUX_JDK_MIRROR=cernet` / `upstream`。
 - **稀疏索引覆盖**：`JUX_JDK_INDEX_URL`（优先）或 `config.toml` 中的 `jdk_index_url` 可指定远程稀疏索引地址，便于企业内网分发。
 - **自动安装**：全局 `config.toml` 中的 `auto_install = true` 允许需要解析工具链的命令（如 `jux jdk path`、`build`、`test`、`run`）在缺少目标 JDK 时按需安装；`--offline` 调用与代理路径不会联网安装，代理始终只使用本地已安装或已接管的 JDK。
 
