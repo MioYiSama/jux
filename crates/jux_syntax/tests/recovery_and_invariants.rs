@@ -657,6 +657,7 @@ fn missing_required_types_report_targeted_diagnostics() {
             "class C<T extends Object &> {}",
             "expected type after type bound `&`",
         ),
+        ("class C { Object o = new (); }", "expected type after new"),
         (
             "class C { java.util.List<? extends> x; }",
             "expected type after wildcard bound",

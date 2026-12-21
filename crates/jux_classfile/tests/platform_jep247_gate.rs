@@ -98,18 +98,41 @@ fn assert_current_image_without_signatures(home: &Path, directory: &Path, target
 
 #[test]
 fn invalid_source_target_modes_are_rejected() {
-    let home = java_home().expect("JAVA_HOME must identify a JDK with javac");
+    let Some(home) = resolve_java_home("invalid_source_target_modes_are_rejected") else {
+        return;
+    };
+    let version = host_release(&home).unwrap_or_else(|| {
+        panic!(
+            "JDK at {} has no parseable JAVA_VERSION in release metadata",
+            home.display()
+        )
+    });
+    let host = ReleaseTarget::try_new(version).expect("supported host JDK release");
+    let earlier = (version > 7)
+        .then(|| ReleaseTarget::try_new(version - 1).expect("valid earlier JDK release"));
+    let later = ReleaseTarget::try_new(version + 1).expect("valid later JDK release");
     let cache = PhysicalArchiveCache::new();
-    let catalog = PlatformCatalog::new(&home, 21, &cache).expect("open JDK 21 platform");
-    let java_17 = ReleaseTarget::try_new(17).expect("Java 17");
-    let java_21 = ReleaseTarget::try_new(21).expect("Java 21");
-    let java_25 = ReleaseTarget::try_new(25).expect("Java 25");
-    for (source, target) in [(java_25, java_25), (java_17, java_25), (java_21, java_17)] {
-        assert!(matches!(
-            catalog.lookup_class(
-                PlatformApiMode::SourceTargetOnly { source, target },
-                "java/lang/String",
-                &[]
+    let catalog = PlatformCatalog::new(&home, version, &cache).expect("open host JDK platform");
+    let mut invalid_modes = vec![
+        PlatformApiMode::HistoricalRelease(host),
+        PlatformApiMode::SourceTargetOnly {
+            source: later,
+            target: host,
+        },
+        PlatformApiMode::SourceTargetOnly {
+            source: host,
+            target: later,
+        },
+        PlatformApiMode::ExplicitBootClasspath,
+    ];
+    if let Some(earlier) = earlier {
+        invalid_modes.push(PlatformApiMode::CurrentRelease(earlier));
+    }
+    for mode in invalid_modes {
+        assert!(
+            matches!(
+                catalog.lookup_class(mode, "java/lang/String", &[]),
+                Err(PlatformError::InvalidMode)
             ),
             "expected {mode:?} to be rejected on host JDK {version}"
         );

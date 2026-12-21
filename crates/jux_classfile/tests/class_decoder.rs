@@ -505,3 +505,201 @@ fn public_abi_changes_on_bytecode_version_and_method_parameters() {
     assert_eq!(baseline, fingerprint(&private_method));
     assert_eq!(baseline, fingerprint(&renamed_private));
 }
+
+fn class_with_field_attr(name: &[u8], payload: &[u8], declared_len: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    u32be(&mut b, 0xcafe_babe);
+    u16be(&mut b, 0);
+    u16be(&mut b, 65);
+    u16be(&mut b, 9);
+    utf(&mut b, b"Test");
+    b.push(7);
+    u16be(&mut b, 1);
+    utf(&mut b, b"java/lang/Object");
+    b.push(7);
+    u16be(&mut b, 3);
+    utf(&mut b, b"field");
+    utf(&mut b, b"I");
+    utf(&mut b, name);
+    b.push(3);
+    u32be(&mut b, 7);
+    u16be(&mut b, 0x21);
+    u16be(&mut b, 2);
+    u16be(&mut b, 4);
+    u16be(&mut b, 0);
+    u16be(&mut b, 1);
+    u16be(&mut b, 0);
+    u16be(&mut b, 5);
+    u16be(&mut b, 6);
+    u16be(&mut b, 1);
+    u16be(&mut b, 7);
+    u32be(&mut b, declared_len);
+    b.extend_from_slice(payload);
+    u16be(&mut b, 0);
+    u16be(&mut b, 0);
+    b
+}
+
+fn class_with_method_attr(name: &[u8], payload: &[u8], declared_len: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    u32be(&mut b, 0xcafe_babe);
+    u16be(&mut b, 0);
+    u16be(&mut b, 65);
+    u16be(&mut b, 8);
+    utf(&mut b, b"Test");
+    b.push(7);
+    u16be(&mut b, 1);
+    utf(&mut b, b"java/lang/Object");
+    b.push(7);
+    u16be(&mut b, 3);
+    utf(&mut b, b"method");
+    utf(&mut b, b"()V");
+    utf(&mut b, name);
+    u16be(&mut b, 0x21);
+    u16be(&mut b, 2);
+    u16be(&mut b, 4);
+    u16be(&mut b, 0);
+    u16be(&mut b, 0);
+    u16be(&mut b, 1);
+    u16be(&mut b, 1);
+    u16be(&mut b, 5);
+    u16be(&mut b, 6);
+    u16be(&mut b, 1);
+    u16be(&mut b, 7);
+    u32be(&mut b, declared_len);
+    b.extend_from_slice(payload);
+    u16be(&mut b, 0);
+    b
+}
+
+fn malformed_message(bytes: &[u8]) -> &'static str {
+    match decode_class(bytes, &SpecChannel::Stable) {
+        Err(ClassfileError::Malformed(message)) => message,
+        other => panic!("expected malformed classfile error, got {other:?}"),
+    }
+}
+
+#[test]
+fn constant_pool_count_tag_and_utf8_boundaries_are_checked() {
+    let mut zero_count = class(42, 1);
+    zero_count[8..10].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(malformed_message(&zero_count), "zero constant pool count");
+
+    let mut huge_count = class(42, 1);
+    huge_count[8..10].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert!(matches!(
+        decode_class(&huge_count, &SpecChannel::Stable),
+        Err(ClassfileError::Malformed(_))
+    ));
+
+    for tag in [0u8, 2, 14, 21, 255] {
+        let mut invalid_tag = class(42, 1);
+        invalid_tag[10] = tag;
+        assert_eq!(
+            malformed_message(&invalid_tag),
+            "invalid constant pool tag",
+            "tag {tag}"
+        );
+    }
+
+    let mut last_slot_long = Vec::new();
+    u32be(&mut last_slot_long, 0xcafe_babe);
+    u16be(&mut last_slot_long, 0);
+    u16be(&mut last_slot_long, 65);
+    u16be(&mut last_slot_long, 2);
+    last_slot_long.push(5);
+    last_slot_long.extend_from_slice(&[0; 8]);
+    assert_eq!(
+        malformed_message(&last_slot_long),
+        "invalid wide constant pool slot"
+    );
+
+    // The first UTF-8 constant in `class` starts at tag offset 10, length at 11..13.
+    let mut huge_utf8 = class(42, 1);
+    huge_utf8[11..13].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert_eq!(malformed_message(&huge_utf8), "truncated classfile");
+
+    for short_len in [0u16, 1, 7] {
+        let mut short_utf8 = class(42, 1);
+        short_utf8[11..13].copy_from_slice(&short_len.to_be_bytes());
+        assert_eq!(
+            malformed_message(&short_utf8),
+            "invalid constant pool tag",
+            "utf8 length {short_len}"
+        );
+    }
+}
+
+#[test]
+fn attribute_and_skipped_frame_length_boundaries_are_checked() {
+    let valid_field = class_with_field_attr(b"ConstantValue", &[0, 8], 2);
+    assert!(decode_class(&valid_field, &SpecChannel::Stable).is_ok());
+    assert_eq!(
+        malformed_message(&class_with_field_attr(b"ConstantValue", &[0, 8, 0], 3)),
+        "invalid attribute length"
+    );
+    assert_eq!(
+        malformed_message(&class_with_field_attr(b"ConstantValue", &[0], 1)),
+        "truncated classfile"
+    );
+    assert_eq!(
+        malformed_message(&class_with_field_attr(b"ConstantValue", &[0, 8], 10)),
+        "truncated classfile"
+    );
+
+    // `Code` (with embedded stack/map frame bytes) is skipped as an unknown attribute,
+    // but its outer length and trailing bytes must still be bounded.
+    let frame_payload = [
+        0, 1, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 1, 0, 8, 0, 0, 0, 5, 0xff,
+    ];
+    let frame_len = u32::try_from(frame_payload.len()).expect("frame payload fits u32");
+    let valid_code = class_with_method_attr(b"Code", &frame_payload, frame_len);
+    let decoded = decode_class(&valid_code, &SpecChannel::Stable).expect("skipped Code attribute");
+    assert_eq!(decoded.methods.len(), 1);
+    assert!(matches!(
+        decode_class(
+            &class_with_method_attr(b"Code", &frame_payload, frame_len + 16),
+            &SpecChannel::Stable
+        ),
+        Err(ClassfileError::Malformed("truncated classfile"))
+    ));
+    assert!(matches!(
+        decode_class(
+            &class_with_method_attr(b"Code", &frame_payload, 1),
+            &SpecChannel::Stable
+        ),
+        Err(ClassfileError::Malformed(_))
+    ));
+    assert!(
+        decode_class(
+            &class_with_method_attr(b"StackMapTable", &frame_payload, frame_len),
+            &SpecChannel::Stable
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn deterministic_byte_mutations_and_truncations_are_rejected_without_panicking() {
+    let fixtures = [
+        class(42, 1),
+        string_class(b"ascii"),
+        class_with_field_attr(b"ConstantValue", &[0, 8], 2),
+        class_with_method_attr(b"Code", &[0, 1, 0, 2, 0, 3], 6),
+    ];
+    for (fixture_index, original) in fixtures.iter().enumerate() {
+        for (index, _) in original.iter().enumerate() {
+            for replacement in [0u8, 0x7f, 0xff] {
+                let mut mutated = original.clone();
+                mutated[index] = replacement;
+                let _ = decode_class(&mutated, &SpecChannel::Stable);
+            }
+        }
+        for cut in 0..original.len() {
+            assert!(
+                decode_class(&original[..cut], &SpecChannel::Stable).is_err(),
+                "fixture {fixture_index} prefix {cut}"
+            );
+        }
+    }
+}

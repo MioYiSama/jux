@@ -698,7 +698,28 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
 
     let lbrace_doc = lbrace.as_ref().map_or(Doc::Empty, |t| ctx.token(t));
 
-    if constants.is_empty() && members.is_empty() && semi.is_none() {
+    if constants.is_empty() && members.is_empty() && semi.is_none() && stray_tokens.is_empty() {
+        if !leading_commas.is_empty() {
+            let comma_parts: Vec<Doc<'a>> = leading_commas.iter().map(|t| ctx.token(t)).collect();
+            let rb_doc = if let Some(rb) = rbrace {
+                if ctx.comments.has_unformatted_leading_comments(&rb) {
+                    let dangling = ctx.format_dangling_comments(&rb);
+                    ctx.b
+                        .concat([dangling, ctx.b.hard_line(), ctx.token_without_leading(&rb)])
+                } else {
+                    ctx.token(&rb)
+                }
+            } else {
+                ctx.b.empty()
+            };
+            return ctx.b.concat([
+                lbrace_doc,
+                ctx.b
+                    .indent(ctx.b.concat([ctx.b.hard_line(), ctx.b.concat(comma_parts)])),
+                ctx.b.hard_line(),
+                rb_doc,
+            ]);
+        }
         if let Some(rb) = rbrace {
             if ctx.comments.has_unformatted_leading_comments(&rb) {
                 let dangling = ctx.format_dangling_comments(&rb);
@@ -772,8 +793,8 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
     }
     for (idx, (c, commas)) in constants.iter().enumerate() {
         if idx > 0 {
-            let (prev, prev_comma) = &constants[idx - 1];
-            let prev_token = prev_comma.clone().or_else(|| prev.last_token());
+            let (prev, prev_commas) = &constants[idx - 1];
+            let prev_token = prev_commas.last().cloned().or_else(|| prev.last_token());
             if prev_token
                 .zip(c.first_token())
                 .is_some_and(|(prev, curr)| has_blank_line_between_tokens_after(&prev, &curr, None))

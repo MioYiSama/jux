@@ -2630,6 +2630,122 @@ fn field_spacing_stable_annotation_type_elements() {
     }
 }
 
+#[test]
+fn leading_empty_list_commas_and_comments_are_preserved() {
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    for (src, marker) in [
+        ("enum E { , }", ","),
+        ("enum E { /* keep */ , }", "/* keep */"),
+        ("class C { int[] a = new int[] {,}; }", ","),
+        (
+            "class C { int[] a = new int[] { /* keep */ , }; }",
+            "/* keep */",
+        ),
+    ] {
+        let out = format_and_verify_idempotent(src, &opts);
+        assert!(
+            out.contains(marker),
+            "leading comma/comment marker `{marker}` dropped for {src:?}:\n{out}"
+        );
+        assert_eq!(
+            source_non_trivia_tokens(src),
+            source_non_trivia_tokens(&out),
+            "non-trivia tokens changed for {src:?}:\n{out}"
+        );
+    }
+
+    let enum_src = "enum E { /* keep */ , }";
+    let enum_out = format_source_checked(enum_src, &opts).expect("enum comment retained");
+    assert!(enum_out.output.contains("/* keep */"));
+    assert!(enum_out.output.contains(','));
+
+    let array_src = "class C { int[] a = new int[] { /* keep */ , }; }";
+    let array_out = format_and_verify_idempotent(array_src, &opts);
+    assert!(
+        array_out.contains("/* keep */") && array_out.contains(','),
+        "array initializer lost leading comma comment:\n{array_out}"
+    );
+    assert_eq!(
+        source_non_trivia_tokens(array_src),
+        source_non_trivia_tokens(&array_out)
+    );
+
+    let plain_array = "class C { int[] a = new int[] {,}; }";
+    let plain_out = format_and_verify_idempotent(plain_array, &opts);
+    assert_eq!(
+        source_non_trivia_tokens(plain_array),
+        source_non_trivia_tokens(&plain_out),
+        "leading comma changed in array initializer:\n{plain_out}"
+    );
+}
+
+#[test]
+fn javadoc_non_star_continuation_lines_preserve_indentation() {
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let top_level =
+        "/**\n * <pre>\n    indented code\n      deeper code\n * </pre>\n */\nclass C {}\n";
+    let out = format_and_verify_idempotent(top_level, &opts);
+    assert!(
+        out.contains("    indented code\n      deeper code"),
+        "top-level Javadoc <pre> indentation changed:\n{out}"
+    );
+    let checked = format_source_checked(top_level, &opts).expect("Javadoc comment retained");
+    assert!(checked.output.contains("indented code"));
+
+    let nested = "class Outer {\n  /**\n   * <pre>\n      indented code\n   * </pre>\n   */\n  class Inner {}\n}\n";
+    let nested_out = format_and_verify_idempotent(nested, &opts);
+    assert!(
+        nested_out.contains("      indented code"),
+        "nested Javadoc <pre> indentation changed:\n{nested_out}"
+    );
+    let nested_checked =
+        format_source_checked(nested, &opts).expect("nested Javadoc comment retained");
+    assert!(nested_checked.output.contains("indented code"));
+}
+
+#[test]
+fn seeded_malformed_snippets_are_comment_lossless() {
+    let opts = FormatOptions::from_preset(StylePreset::Google);
+    let base = "class C {\n  /** doc */\n  int x = 1; // tail\n  int[] a = {1, 2};\n}\n";
+    let replacements = b"{}()[];,<>\"'/*\\#@\n ";
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut snippets = vec![
+        "class C { /* unclosed".to_owned(),
+        "class C { String s = \"unterminated; } // tail".to_owned(),
+        "enum E { /* keep */ , }".to_owned(),
+        "class C { int[] a = { /* keep */ , }; }".to_owned(),
+        "class C { void f( { int x = ; } }".to_owned(),
+        "/**\n * <pre>\n   pre line\n */\nclass C { @@@ # }".to_owned(),
+        "\"\\u00zz\"; class C { # }".to_owned(),
+    ];
+    for _ in 0..48 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let base_len = u64::try_from(base.len()).expect("base length fits u64");
+        let replacement_count =
+            u64::try_from(replacements.len()).expect("replacement count fits u64");
+        let index = usize::try_from(state % base_len).expect("index fits usize");
+        let replacement_index =
+            usize::try_from((state >> 32) % replacement_count).expect("replacement fits usize");
+        let replacement = replacements[replacement_index];
+        let mut bytes = base.as_bytes().to_vec();
+        bytes[index] = replacement;
+        snippets.push(String::from_utf8(bytes).expect("ASCII mutation stays UTF-8"));
+    }
+    for (idx, src) in snippets.iter().enumerate() {
+        let first = format_source_checked(src, &opts)
+            .unwrap_or_else(|error| panic!("[{idx}] first pass dropped comments: {error}\n{src}"));
+        let second = format_source_checked(&first.output, &opts).unwrap_or_else(|error| {
+            panic!(
+                "[{idx}] second pass dropped comments: {error}\nINPUT:\n{src}\nFIRST:\n{}",
+                first.output
+            )
+        });
+        let _ = format_source(&second.output, &opts);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

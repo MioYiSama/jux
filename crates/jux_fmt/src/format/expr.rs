@@ -692,6 +692,33 @@ pub(super) fn format_array_init<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synt
     let open_doc = open.as_ref().map_or(Doc::Empty, |t| ctx.token(t));
 
     if entries.is_empty() {
+        if !leading_commas.is_empty() {
+            let mut item_docs = Vec::with_capacity(leading_commas.len() + 2);
+            for cm in &leading_commas {
+                item_docs.push(ctx.token(cm));
+            }
+            let close_doc = if let Some(cl) = close {
+                if ctx.comments.has_unformatted_leading_comments(&cl) {
+                    let dangling = ctx.format_dangling_comments(&cl);
+                    item_docs.push(ctx.b.hard_line());
+                    item_docs.push(dangling);
+                    ctx.token_without_leading(&cl)
+                } else {
+                    ctx.token(&cl)
+                }
+            } else {
+                ctx.b.empty()
+            };
+            return ctx.b.group(
+                ctx.b.concat([
+                    open_doc,
+                    ctx.b
+                        .indent(ctx.b.concat([ctx.b.soft_line(), ctx.b.concat(item_docs)])),
+                    ctx.b.soft_line(),
+                    close_doc,
+                ]),
+            );
+        }
         if let Some(cl) = close {
             if ctx.comments.has_unformatted_leading_comments(&cl) {
                 let dangling = ctx.format_dangling_comments(&cl);
