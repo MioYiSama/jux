@@ -194,10 +194,11 @@ fn binary(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     let l = text(left, ctx.source);
     let r = text(right, ctx.source);
     let equality = matches!(op.kind(), K::EqEq | K::BangEq);
-    if matches!(
-        op.kind(),
-        K::EqEq | K::BangEq | K::Lt | K::LtEq | K::Gt | K::GtEq
-    ) && simple_reference(left)
+    // `x != x` is the standard NaN-detection idiom for floating-point values.
+    // Without semantic types the rule cannot prove integral operands, so `!=`
+    // is excluded; equality and ordering self-comparisons remain reported.
+    if matches!(op.kind(), K::EqEq | K::Lt | K::LtEq | K::Gt | K::GtEq)
+        && simple_reference(left)
         && l == r
     {
         ctx.emit(
@@ -242,11 +243,8 @@ fn binary(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
         }
     }
     if matches!(op.kind(), K::Slash | K::Percent)
-        && right.kind() == K::LiteralExpr
-        && right
-            .first_token()
-            .is_some_and(|t| t.kind() == K::IntLiteral)
-        && integer_literal(r) == Some(0)
+        && definitely_integer(left)
+        && integer_zero_literal(right, ctx.source)
     {
         ctx.emit(
             "correctness/division-by-zero-literal",
@@ -300,6 +298,95 @@ fn side_effect_free(node: &SyntaxNode) -> bool {
             | K::BinaryExpr
             | K::FieldAccessExpr
     ) && node.children().all(|child| side_effect_free(&child))
+}
+
+fn is_integer_primitive(node: &SyntaxNode) -> bool {
+    node.kind() == K::PrimitiveType
+        && tokens(node).any(|token| {
+            matches!(
+                token.kind(),
+                K::ByteKw | K::ShortKw | K::CharKw | K::IntKw | K::LongKw
+            )
+        })
+}
+
+/// Returns true when the expression is provably an integer from syntax alone.
+///
+/// Identifiers and field accesses are deliberately excluded because the syntax
+/// linter has no type information; a later semantic tier can refine them.
+fn definitely_integer(node: &SyntaxNode) -> bool {
+    match node.kind() {
+        K::LiteralExpr => node
+            .first_token()
+            .is_some_and(|token| token.kind() == K::IntLiteral),
+        K::ParenExpr => node
+            .children()
+            .next()
+            .is_some_and(|inner| definitely_integer(&inner)),
+        K::PrefixExpr => {
+            matches!(
+                node.first_token().map(|token| token.kind()),
+                Some(K::Plus | K::Minus | K::Tilde)
+            ) && node
+                .children()
+                .next()
+                .is_some_and(|inner| definitely_integer(&inner))
+        }
+        K::CastExpr => {
+            child(node, K::PrimitiveType).is_some_and(|ty| is_integer_primitive(&ty))
+                && node.children().nth(1).is_some()
+        }
+        K::BinaryExpr => {
+            let mut operands = node.children();
+            let (Some(left), Some(right)) = (operands.next(), operands.next()) else {
+                return false;
+            };
+            operands.next().is_none()
+                && node.child_tokens().any(|token| {
+                    matches!(
+                        token.kind(),
+                        K::Plus
+                            | K::Minus
+                            | K::Star
+                            | K::Slash
+                            | K::Percent
+                            | K::Amp
+                            | K::Pipe
+                            | K::Caret
+                            | K::Shl
+                            | K::Shr
+                            | K::Ushr
+                    )
+                })
+                && definitely_integer(&left)
+                && definitely_integer(&right)
+        }
+        _ => false,
+    }
+}
+
+fn integer_zero_literal(node: &SyntaxNode, source: &str) -> bool {
+    match node.kind() {
+        K::LiteralExpr => {
+            node.first_token()
+                .is_some_and(|token| token.kind() == K::IntLiteral)
+                && integer_literal(text(node, source)) == Some(0)
+        }
+        K::ParenExpr => node
+            .children()
+            .next()
+            .is_some_and(|inner| integer_zero_literal(&inner, source)),
+        K::PrefixExpr => {
+            matches!(
+                node.first_token().map(|token| token.kind()),
+                Some(K::Plus | K::Minus)
+            ) && node
+                .children()
+                .next()
+                .is_some_and(|inner| integer_zero_literal(&inner, source))
+        }
+        _ => false,
+    }
 }
 
 fn integer_literal(raw: &str) -> Option<i64> {

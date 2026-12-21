@@ -12,12 +12,10 @@ workspace = true
 [dependencies]
 jux_base.workspace = true
 jux_diagnostics.workspace = true
-jux_lexer.workspace = true
 jux_sema.workspace = true
 jux_syntax.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
-smol_str.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 

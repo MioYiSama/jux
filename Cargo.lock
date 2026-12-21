@@ -1247,12 +1247,10 @@ dependencies = [
  "divan",
  "jux_base",
  "jux_diagnostics",
- "jux_lexer",
  "jux_sema",
  "jux_syntax",
  "rustc-hash",
  "serde",
- "smol_str",
  "thiserror",
  "toml",
 ]
