@@ -8,13 +8,56 @@ use jux_classfile::cache::PhysicalArchiveCache;
 use jux_classfile::classfile::decode_class;
 use jux_classfile::platform::{PlatformCatalog, PlatformError, PlatformLookup};
 
-fn java_tool() -> String {
-    format!("bin/javac{}", std::env::consts::EXE_SUFFIX)
+fn tool_name(tool: &str) -> String {
+    format!("{tool}{}", std::env::consts::EXE_SUFFIX)
 }
 
-fn java_home() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("JAVA_HOME")?);
-    home.join(java_tool()).is_file().then_some(home)
+fn java_tool() -> String {
+    format!("bin/{}", tool_name("javac"))
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "explicit skip diagnostic when a gate prerequisite JDK is absent"
+)]
+fn resolve_java_home(test_name: &str) -> Option<PathBuf> {
+    let Some(raw) = std::env::var_os("JAVA_HOME") else {
+        eprintln!("SKIP {test_name}: JAVA_HOME is not set; JEP 247 platform gate needs a JDK");
+        return None;
+    };
+    let home = PathBuf::from(raw);
+    let javac = home.join("bin").join(tool_name("javac"));
+    let java = home.join("bin").join(tool_name("java"));
+    match (javac.is_file(), java.is_file()) {
+        (true, true) => Some(home),
+        (true, false) => panic!(
+            "{test_name}: incomplete JDK at {}: found {} but missing {}",
+            home.display(),
+            javac.display(),
+            java.display()
+        ),
+        (false, true) => panic!(
+            "{test_name}: incomplete JDK at {}: found {} but missing {}",
+            home.display(),
+            java.display(),
+            javac.display()
+        ),
+        (false, false) => panic!(
+            "{test_name}: incomplete JDK at {}: missing both {} and {}",
+            home.display(),
+            javac.display(),
+            java.display()
+        ),
+    }
+}
+
+fn host_release(home: &Path) -> Option<u16> {
+    let release_file = std::fs::read_to_string(home.join("release")).ok()?;
+    release_file
+        .lines()
+        .find_map(|line| line.strip_prefix("JAVA_VERSION=\""))
+        .and_then(|line| line.split(['.', '"']).next())
+        .and_then(|major| major.parse::<u16>().ok())
 }
 
 fn javac(home: &Path, directory: &Path, args: &[String], source: &str) -> bool {
@@ -68,8 +111,8 @@ fn invalid_source_target_modes_are_rejected() {
                 "java/lang/String",
                 &[]
             ),
-            Err(PlatformError::InvalidMode)
-        ));
+            "expected {mode:?} to be rejected on host JDK {version}"
+        );
     }
 }
 
@@ -122,20 +165,24 @@ const PROBES: &[(&str, Option<&str>, &str)] = &[
     ),
 ];
 #[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "explicit skip diagnostic when the host JDK is outside the gate range"
+)]
 fn release_views_match_javac() {
-    let Some(home) = java_home() else {
+    let Some(home) = resolve_java_home("release_views_match_javac") else {
         return;
     };
-    let release_file =
-        std::fs::read_to_string(home.join("release")).expect("read JDK release metadata");
-    let version = release_file
-        .lines()
-        .find_map(|line| line.strip_prefix("JAVA_VERSION=\""))
-        .and_then(|line| line.split(['.', '"']).next())
-        .expect("JDK version")
-        .parse::<u16>()
-        .expect("numeric JDK feature version");
+    let version = host_release(&home).unwrap_or_else(|| {
+        panic!(
+            "JDK at {} has no parseable JAVA_VERSION in release metadata",
+            home.display()
+        )
+    });
     if !(9..=25).contains(&version) {
+        eprintln!(
+            "SKIP release_views_match_javac: host JDK {version} is outside the supported 9..=25 gate range"
+        );
         return;
     }
     let temp = tempfile::tempdir().expect("temporary probes");

@@ -537,6 +537,272 @@ public class AnnotationArrayValues {
     }
 }
 
+#[test]
+fn custom_sink_reports_lexical_errors() {
+    struct DiagnosticSink {
+        range_errors: Vec<(String, u32, u32)>,
+        other_errors: Vec<String>,
+    }
+
+    impl TreeSink for DiagnosticSink {
+        fn start_node(&mut self, _kind: SyntaxKind) {}
+        fn token(&mut self, _kind: SyntaxKind, _n_raw_tokens: u8) {}
+        fn lazy_block_content(&mut self, _n_raw_tokens: usize) {}
+        fn finish_node(&mut self) {}
+        fn error(&mut self, message: String) {
+            self.other_errors.push(message);
+        }
+        fn error_at(&mut self, message: String, offset: u32) {
+            self.other_errors.push(format!("{message}@{offset}"));
+        }
+        fn error_range(&mut self, message: String, start: u32, end: u32) {
+            self.range_errors.push((message, start, end));
+        }
+    }
+
+    struct ErrorOnlySink {
+        messages: Vec<String>,
+    }
+
+    impl TreeSink for ErrorOnlySink {
+        fn start_node(&mut self, _kind: SyntaxKind) {}
+        fn token(&mut self, _kind: SyntaxKind, _n_raw_tokens: u8) {}
+        fn lazy_block_content(&mut self, _n_raw_tokens: usize) {}
+        fn finish_node(&mut self) {}
+        fn error(&mut self, message: String) {
+            self.messages.push(message);
+        }
+    }
+
+    let src = concat!(
+        "class 测试 {\n",
+        "  String s = \"unterminated\n",
+        "  char c = '\\u00zz';\n",
+        "  int n = #;\n",
+        "}\n",
+    );
+    let mut sink = DiagnosticSink {
+        range_errors: Vec::new(),
+        other_errors: Vec::new(),
+    };
+    parse_into_sink(src, ParseMode::Full, &mut sink);
+
+    let lexical_messages = [
+        "malformed unicode escape sequence",
+        "unterminated string literal",
+        "unterminated text block literal",
+        "unterminated character literal",
+        "unterminated block comment",
+        "unterminated token",
+        "malformed literal",
+        "unexpected character",
+    ];
+    let parsed = parse(src, ParseMode::Full);
+    let expected: Vec<(String, u32, u32)> = parsed
+        .errors()
+        .iter()
+        .filter(|error| lexical_messages.contains(&error.message.as_str()))
+        .map(|error| {
+            (
+                error.message.clone(),
+                error.range.start().as_u32(),
+                error.range.end().as_u32(),
+            )
+        })
+        .collect();
+    assert!(
+        expected.len() >= 3,
+        "fixture must produce lexical diagnostics, got {:?}",
+        parsed.errors()
+    );
+    assert_eq!(sink.range_errors, expected);
+    for (_, start, end) in &sink.range_errors {
+        assert!(start < end, "lexical error range must be non-empty");
+        assert!(
+            src.get(*start as usize..*end as usize).is_some(),
+            "range {start}..{end} must align to source bytes"
+        );
+    }
+
+    // Sinks implementing only `error` still observe lexical diagnostics via the default path.
+    let mut fallback = ErrorOnlySink {
+        messages: Vec::new(),
+    };
+    parse_into_sink(src, ParseMode::Full, &mut fallback);
+    assert!(
+        fallback
+            .messages
+            .iter()
+            .any(|message| message == "unexpected character"),
+        "minimal sink missed lexical diagnostics: {:?}",
+        fallback.messages
+    );
+}
+
+#[test]
+fn missing_required_types_report_targeted_diagnostics() {
+    for (src, expected) in [
+        ("class C extends {}", "expected type after extends"),
+        ("class C implements {}", "expected type after implements"),
+        ("class C permits {}", "expected type after permits"),
+        (
+            "class C { void m() throws {} }",
+            "expected type after throws",
+        ),
+        (
+            "class C<T extends> {}",
+            "expected type after type parameter extends",
+        ),
+        (
+            "class C<T extends Object &> {}",
+            "expected type after type bound `&`",
+        ),
+        (
+            "class C { java.util.List<? extends> x; }",
+            "expected type after wildcard bound",
+        ),
+    ] {
+        for mode in [ParseMode::Full, ParseMode::Chameleon] {
+            let parsed = parse(src, mode);
+            assert!(
+                parsed
+                    .errors()
+                    .iter()
+                    .any(|error| error.message == expected),
+                "{src:?} {mode:?}: expected `{expected}`, got {:?}",
+                parsed.errors()
+            );
+            assert_eq!(parsed.syntax().to_full_string(), src);
+        }
+    }
+}
+
+#[test]
+fn reference_type_positions_reject_primitives_and_void() {
+    for (src, expected) in [
+        (
+            "class C<T extends int> {}",
+            "primitive type is not a valid reference type",
+        ),
+        (
+            "class C<T extends void> {}",
+            "void is not a valid reference type",
+        ),
+        (
+            "class C { java.util.List<int> x; }",
+            "primitive type is not a valid reference type",
+        ),
+        (
+            "class C<T extends Object & int> {}",
+            "primitive type is not a valid reference type",
+        ),
+        (
+            "class C { void m() { boolean b = x instanceof int; } }",
+            "primitive type is not a valid reference type",
+        ),
+        (
+            "class C { void m(void x) {} }",
+            "parameter type cannot be void",
+        ),
+        ("class C { void x; }", "field type cannot be void"),
+        (
+            "class C { void m() { int.foo; } }",
+            "expected `.class` or `::` after primitive type",
+        ),
+    ] {
+        let parsed = parse(src, ParseMode::Full);
+        assert!(
+            parsed
+                .errors()
+                .iter()
+                .any(|error| error.message == expected),
+            "{src:?}: expected `{expected}`, got {:?}",
+            parsed.errors()
+        );
+        assert_eq!(parsed.syntax().to_full_string(), src);
+    }
+
+    for src in [
+        "class C { int[] x; java.util.List<int[]> y; void m() {} }",
+        "class C { void m() { boolean b = x instanceof int[]; } }",
+        "class C { int.foo(); }",
+    ] {
+        let parsed = parse(src, ParseMode::Full);
+        if src.contains("int.foo") {
+            assert!(!parsed.ok(), "{src}");
+        } else {
+            assert!(parsed.ok(), "{src}: {:?}", parsed.errors());
+        }
+        assert_eq!(parsed.syntax().to_full_string(), src);
+    }
+}
+
+#[test]
+fn deeply_nested_malformed_input_is_bounded() {
+    let depth = 1200usize;
+    let nested_expr = format!(
+        "class C {{ int x = {}0{}; }}",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    let nested = format!("{}String{}", "List<".repeat(depth), ">".repeat(depth));
+    let nested_type = format!("class C {{ {nested}x; }}");
+    for src in [&nested_expr, &nested_type] {
+        for mode in [ParseMode::Full, ParseMode::Chameleon] {
+            let parsed = parse(src, mode);
+            assert!(
+                parsed
+                    .errors()
+                    .iter()
+                    .any(|error| error.message == "maximum nesting depth exceeded"),
+                "{mode:?}: expected bounded nesting diagnostic, got {:?}",
+                parsed.errors()
+            );
+            assert_eq!(parsed.syntax().to_full_string(), *src);
+        }
+    }
+}
+
+#[test]
+fn seeded_malformed_snippets_parse_losslessly_without_panicking() {
+    let base = "class C {\n  /** doc */\n  int x = 1; // tail\n  int[] a = {1, 2};\n}\n";
+    let replacements = b"{}()[];,<>\"'/*\\#@\n ";
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut snippets = vec![
+        "class C { /* unclosed".to_owned(),
+        "class C { String s = \"unterminated; } // tail".to_owned(),
+        "enum E { /* keep */ , }".to_owned(),
+        "class C { int[] a = { /* keep */ , }; }".to_owned(),
+        "class C { void f( { int x = ; } }".to_owned(),
+        "\"\\u00zz\"; class C { # }".to_owned(),
+    ];
+    for _ in 0..48 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let base_len = u64::try_from(base.len()).expect("base length fits u64");
+        let replacement_count =
+            u64::try_from(replacements.len()).expect("replacement count fits u64");
+        let index = usize::try_from(state % base_len).expect("index fits usize");
+        let replacement_index =
+            usize::try_from((state >> 32) % replacement_count).expect("replacement fits usize");
+        let replacement = replacements[replacement_index];
+        let mut bytes = base.as_bytes().to_vec();
+        bytes[index] = replacement;
+        snippets.push(String::from_utf8(bytes).expect("ASCII mutation stays UTF-8"));
+    }
+    for (idx, src) in snippets.iter().enumerate() {
+        for mode in [ParseMode::Full, ParseMode::Chameleon] {
+            let parsed = parse(src, mode);
+            assert_eq!(
+                parsed.syntax().to_full_string(),
+                *src,
+                "[{idx}] {mode:?} lost source bytes for {src:?}"
+            );
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 

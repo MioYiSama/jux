@@ -772,19 +772,43 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         parts.push(self.b.alloc_text(lines[0].trim_end_matches([' ', '\t'])));
 
         if star_aligned {
+            // Javadoc continuation lines conventionally start with an indented `*`.
+            // That star margin includes the comment's source base indentation; remove it
+            // from non-`*` lines so `<pre>` indentation survives unchanged relative to the
+            // formatted comment indentation.
+            let base_indent = if is_doc {
+                lines[1..]
+                    .iter()
+                    .filter(|l| !l.trim().is_empty() && l.trim_start().starts_with('*'))
+                    .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+                    .min()
+                    .map_or(0, |indent| indent.saturating_sub(1))
+            } else {
+                0
+            };
             for line in &lines[1..] {
                 parts.push(self.b.hard_line());
-                let trimmed_start = line.trim_start_matches([' ', '\t']);
-                let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
-                if trimmed.is_empty() {
+                if line.trim().is_empty() {
                     // Empty line inside Javadoc/star-block comment.
-                } else if trimmed.starts_with('*') {
+                    continue;
+                }
+                let trimmed_start = line.trim_start_matches([' ', '\t']);
+                if trimmed_start.starts_with('*') {
+                    let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
                     let mut aligned = String::with_capacity(trimmed.len() + 1);
                     aligned.push(' ');
                     aligned.push_str(trimmed);
                     parts.push(self.b.alloc_text(&aligned));
                 } else {
-                    parts.push(self.b.alloc_text(trimmed));
+                    // Legal non-`*` continuation line (for example `<pre>` content):
+                    // strip only the comment's source base indentation and keep the rest
+                    // of the line verbatim.
+                    let leading = line
+                        .bytes()
+                        .take_while(|&b| b == b' ' || b == b'\t')
+                        .count();
+                    let preserved = &line[base_indent.min(leading)..];
+                    parts.push(self.b.alloc_text(preserved));
                 }
             }
         } else {

@@ -655,6 +655,10 @@ pub(super) fn format_new_array_expr<'a>(
 
 /// Formats `{ a, b, c }` array initializer, using greedy [`Doc::Fill`] for long flat lists
 /// and preserving `@formatter:off` protection zones inside initializers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "array initializer handles empty, leading comma, nested, flat fill, and comment preservation"
+)]
 pub(super) fn format_array_init<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
     // Preserve `@formatter:off` zones cleanly when they start inside an array initializer.
     if ctx.comments.is_protected(node.full_range()) {
@@ -663,7 +667,8 @@ pub(super) fn format_array_init<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synt
 
     let mut open: Option<SyntaxToken> = None;
     let mut close: Option<SyntaxToken> = None;
-    let mut entries: Vec<(SyntaxElement, Option<SyntaxToken>)> = Vec::new();
+    let mut entries: Vec<(SyntaxElement, Vec<SyntaxToken>)> = Vec::new();
+    let mut leading_commas: Vec<SyntaxToken> = Vec::new();
 
     for elem in node.children_with_tokens() {
         match elem {
@@ -674,11 +679,13 @@ pub(super) fn format_array_init<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synt
                 close = Some(t);
             }
             SyntaxElement::Token(t) if t.kind() == SyntaxKind::Comma => {
-                if let Some(last) = entries.last_mut() {
-                    last.1 = Some(t);
+                if let Some((_, commas)) = entries.last_mut() {
+                    commas.push(t);
+                } else {
+                    leading_commas.push(t);
                 }
             }
-            other => entries.push((other, None)),
+            other => entries.push((other, Vec::new())),
         }
     }
 
@@ -706,9 +713,12 @@ pub(super) fn format_array_init<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synt
         .any(|(e, _)| e.kind() == SyntaxKind::ArrayInit);
 
     let mut item_docs = Vec::with_capacity(entries.len() * 2);
-    for (idx, (elem, comma)) in entries.into_iter().enumerate() {
+    for cm in &leading_commas {
+        item_docs.push(ctx.token(cm));
+    }
+    for (idx, (elem, commas)) in entries.into_iter().enumerate() {
         let mut entry_doc = ctx.element(&elem);
-        if let Some(cm) = comma {
+        for cm in commas {
             entry_doc = ctx.b.concat([entry_doc, ctx.token(&cm)]);
         }
         if has_nested_init {

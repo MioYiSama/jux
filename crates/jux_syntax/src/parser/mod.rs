@@ -202,26 +202,44 @@ pub fn parse(src: &str, mode: ParseMode) -> Parse {
 /// Parses Java 8–25 source text reusing a caller-provided bounded [`NodeCache`].
 pub fn parse_with_cache(src: &str, mode: ParseMode, cache: &mut NodeCache) -> Parse {
     let _span = jux_base::trace::span_with_arg("parse", "parse", || format!("bytes={}", src.len()));
-    let (raw_tokens, non_trivia, mut errors) = prepare_tokens(src);
+    let (raw_tokens, non_trivia, lexical_errors) = prepare_tokens(src);
     let mut parser = Parser::new(src, &raw_tokens, &non_trivia, mode);
     parser.parse_source_file();
-    let events = parser.finish();
+    let events = with_lexical_error_events(parser.finish(), lexical_errors);
 
     let mut sink = RedGreenSink::new(src, &raw_tokens, cache);
     process_events(events, &mut sink);
-    let (green, parse_errors) = sink.finish();
-    errors.extend(parse_errors);
+    let (green, errors) = sink.finish();
     Parse { green, errors }
 }
 
 /// Parses Java 8–25 source text and streams parser [`Event`]s directly into a custom [`TreeSink`].
+///
+/// Lexical diagnostics (unterminated literals/comments, malformed escapes, unexpected
+/// characters) are emitted as [`Event::ErrorRange`] events before parser events, so sinks
+/// overriding [`TreeSink::error_range`] observe the same ranges as [`parse_with_cache`].
 pub fn parse_into_sink(src: &str, mode: ParseMode, sink: &mut dyn TreeSink) {
     let _span = jux_base::trace::span("parse", "parse_into_sink");
-    let (raw_tokens, non_trivia, _) = prepare_tokens(src);
+    let (raw_tokens, non_trivia, lexical_errors) = prepare_tokens(src);
     let mut parser = Parser::new(src, &raw_tokens, &non_trivia, mode);
     parser.parse_source_file();
-    let events = parser.finish();
+    let events = with_lexical_error_events(parser.finish(), lexical_errors);
     process_events(events, sink);
+}
+
+/// Prepends exact-range lexical diagnostics to the parser event stream.
+fn with_lexical_error_events(events: Vec<Event>, lexical_errors: Vec<SyntaxError>) -> Vec<Event> {
+    if lexical_errors.is_empty() {
+        return events;
+    }
+    let mut all = Vec::with_capacity(lexical_errors.len() + events.len());
+    all.extend(lexical_errors.into_iter().map(|error| Event::ErrorRange {
+        message: error.message,
+        start: error.range.start().as_u32(),
+        end: error.range.end().as_u32(),
+    }));
+    all.extend(events);
+    all
 }
 
 /// Inflates a Chameleon [`SyntaxKind::LazyBlock`] node into a fully parsed
@@ -243,17 +261,16 @@ pub fn inflate_lazy_block_with_cache(lazy_block: &SyntaxNode, cache: &mut NodeCa
 /// Parses a standalone `{ ... }` block string into a [`SyntaxKind::Block`] [`Parse`].
 pub fn parse_block_text_with_cache(block_text: &str, cache: &mut NodeCache) -> Parse {
     let _span = jux_base::trace::span("parse", "parse_block");
-    let (raw_tokens, non_trivia, mut errors) = prepare_tokens(block_text);
+    let (raw_tokens, non_trivia, lexical_errors) = prepare_tokens(block_text);
     let mut parser = Parser::new(block_text, &raw_tokens, &non_trivia, ParseMode::Full);
     parser.parse_standalone_block();
-    let events = parser.finish();
+    let events = with_lexical_error_events(parser.finish(), lexical_errors);
 
     let mut sink = RedGreenSink::new(block_text, &raw_tokens, cache);
     process_events(events, &mut sink);
-    let (green, parse_errors) = sink.finish();
+    let (green, errors) = sink.finish();
     // Strip trailing empty EOF token if it carries no trivia so spliced block nodes stay clean.
     let green = strip_empty_eof_from_block(green);
-    errors.extend(parse_errors);
     Parse { green, errors }
 }
 
@@ -726,6 +743,13 @@ impl<'src> Parser<'src> {
             self.bump();
         }
         m.complete(self, SyntaxKind::Error);
+    }
+
+    /// Reports a missing required type at the current token when `marker` is `None`.
+    pub(super) fn expect_type(&mut self, marker: Option<CompletedMarker>, context: &str) {
+        if marker.is_none() {
+            self.error(format!("expected type after {context}"));
+        }
     }
 
     /// Checks whether recursion depth is still within safe limits.

@@ -255,4 +255,15 @@ impl TreeSink for RedGreenSink<'_, '_> {
             Utf8Range::empty(Utf8Offset::new(offset)),
         ));
     }
+
+    fn error_range(&mut self, message: String, start: u32, end: u32) {
+        if let Ok(range) = Utf8Range::try_new(Utf8Offset::new(start), Utf8Offset::new(end)) {
+            self.errors.push(SyntaxError::new(message, range));
+        } else {
+            self.errors.push(SyntaxError::new(
+                message,
+                Utf8Range::empty(Utf8Offset::new(start)),
+            ));
+        }
+    }
 }

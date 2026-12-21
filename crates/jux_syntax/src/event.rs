@@ -50,6 +50,15 @@ pub enum Event {
         /// Byte offset in the source text.
         offset: u32,
     },
+    /// Records an error covering an explicit byte range in the parsed source.
+    ErrorRange {
+        /// Human-readable error message.
+        message: String,
+        /// Inclusive byte offset where the error starts.
+        start: u32,
+        /// Exclusive byte offset where the error ends.
+        end: u32,
+    },
     /// Placeholder event ignored during replay (used when resolving `forward_parent`
     /// chains or abandoning speculative markers).
     Tombstone,
@@ -75,6 +84,15 @@ pub trait TreeSink {
     /// Records an error at a byte offset, if supported by the sink.
     fn error_at(&mut self, message: String, _offset: u32) {
         self.error(message);
+    }
+
+    /// Records an error covering a byte range, if supported by the sink.
+    ///
+    /// The default forwards the start offset to [`TreeSink::error_at`] so existing
+    /// sinks still observe the diagnostic; sinks that track source ranges should
+    /// override this method.
+    fn error_range(&mut self, message: String, start: u32, _end: u32) {
+        self.error_at(message, start);
     }
 }
 
@@ -121,6 +139,11 @@ pub fn process_events(mut events: Vec<Event>, sink: &mut dyn TreeSink) {
             Event::FinishNode => sink.finish_node(),
             Event::Error { message } => sink.error(message),
             Event::ErrorAt { message, offset } => sink.error_at(message, offset),
+            Event::ErrorRange {
+                message,
+                start,
+                end,
+            } => sink.error_range(message, start, end),
             Event::Tombstone => {}
         }
     }

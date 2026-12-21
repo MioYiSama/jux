@@ -16,23 +16,36 @@ impl Parser<'_> {
     }
 
     /// Parses a reference type (class/interface type + optional array dimensions, or primitive array).
+    ///
+    /// Bare primitives and `void` are rejected with a targeted diagnostic; primitive array
+    /// types such as `int[]` remain valid reference types.
     pub(super) fn parse_reference_type(&mut self) -> Option<CompletedMarker> {
-        self.parse_type_inner(TypeOptions::STANDARD)
+        self.parse_type_inner(TypeOptions::REFERENCE)
     }
 
     fn parse_type_inner(&mut self, opts: TypeOptions) -> Option<CompletedMarker> {
         self.with_depth(None, |p| {
-            let is_void = p.kind_at(p.skip_annotations_from(p.pos())) == SyntaxKind::VoidKw;
-            let base = if p.current().is_primitive_type() || p.at(SyntaxKind::VoidKw) {
-                let m = p.start();
-                p.bump();
-                m.complete(p, SyntaxKind::PrimitiveType)
+            let after_annotations = p.skip_annotations_from(p.pos());
+            let is_void = p.kind_at(after_annotations) == SyntaxKind::VoidKw;
+            let primitive_base = p.current().is_primitive_type()
+                || p.at(SyntaxKind::VoidKw)
+                || (p.at(SyntaxKind::At)
+                    && (p.kind_at(after_annotations).is_primitive_type()
+                        || p.kind_at(after_annotations) == SyntaxKind::VoidKw));
+            let base = if primitive_base {
+                if p.current().is_primitive_type() || p.at(SyntaxKind::VoidKw) {
+                    let m = p.start();
+                    p.bump();
+                    m.complete(p, SyntaxKind::PrimitiveType)
+                } else {
+                    p.parse_annotated_primitive_type()
+                }
             } else if opts.allow_var && p.at_contextual_kw("var") && p.nth(1) != SyntaxKind::Dot {
                 let m = p.start();
                 p.bump_remap(SyntaxKind::VarKw);
                 m.complete(p, SyntaxKind::VarType)
             } else if p.at(SyntaxKind::At) || p.at_ident() {
-                p.parse_class_type_or_annotated_primitive()?
+                p.parse_class_type()?
             } else {
                 return None;
             };
@@ -48,27 +61,25 @@ impl Parser<'_> {
                 }
                 Some(m.complete(p, SyntaxKind::ArrayType))
             } else {
+                if !opts.allow_primitive && primitive_base {
+                    p.error(if is_void {
+                        "void is not a valid reference type"
+                    } else {
+                        "primitive type is not a valid reference type"
+                    });
+                }
                 Some(base)
             }
         })
     }
 
-    fn parse_class_type_or_annotated_primitive(&mut self) -> Option<CompletedMarker> {
-        // Handle leading type-use annotations on primitive types (`@NonNull int`).
-        if self.at(SyntaxKind::At) {
-            let after_anns = self.skip_annotations_from(self.pos);
-            if self.kind_at(after_anns).is_primitive_type()
-                || self.kind_at(after_anns) == SyntaxKind::VoidKw
-            {
-                let m = self.start();
-                while self.at(SyntaxKind::At) && self.nth(1) != SyntaxKind::InterfaceKw {
-                    self.parse_annotation();
-                }
-                self.bump();
-                return Some(m.complete(self, SyntaxKind::PrimitiveType));
-            }
+    fn parse_annotated_primitive_type(&mut self) -> CompletedMarker {
+        let m = self.start();
+        while self.at(SyntaxKind::At) && self.nth(1) != SyntaxKind::InterfaceKw {
+            self.parse_annotation();
         }
-        self.parse_class_type()
+        self.bump();
+        m.complete(self, SyntaxKind::PrimitiveType)
     }
 
     /// Parses a qualified class/interface type (`@A Outer<T>.@B Inner<U>`).
@@ -152,7 +163,8 @@ impl Parser<'_> {
             }
             self.expect(SyntaxKind::Question);
             if self.eat(SyntaxKind::ExtendsKw) || self.eat(SyntaxKind::SuperKw) {
-                self.parse_reference_type();
+                let bound = self.parse_reference_type();
+                self.expect_type(bound, "wildcard bound");
             }
             m.complete(self, SyntaxKind::WildcardType);
         } else if self.parse_reference_type().is_none() {
@@ -204,9 +216,11 @@ impl Parser<'_> {
         if self.at(SyntaxKind::ExtendsKw) {
             let bm = self.start();
             self.bump(); // `extends`
-            self.parse_reference_type();
+            let bound = self.parse_reference_type();
+            self.expect_type(bound, "type parameter extends");
             while self.eat(SyntaxKind::Amp) {
-                self.parse_reference_type();
+                let bound = self.parse_reference_type();
+                self.expect_type(bound, "type bound `&`");
             }
             bm.complete(self, SyntaxKind::TypeBound);
         }
@@ -417,9 +431,20 @@ impl Parser<'_> {
 #[derive(Debug, Clone, Copy)]
 struct TypeOptions {
     allow_var: bool,
+    allow_primitive: bool,
 }
 
 impl TypeOptions {
-    const STANDARD: Self = Self { allow_var: false };
-    const ALLOW_VAR: Self = Self { allow_var: true };
+    const STANDARD: Self = Self {
+        allow_var: false,
+        allow_primitive: true,
+    };
+    const ALLOW_VAR: Self = Self {
+        allow_var: true,
+        allow_primitive: true,
+    };
+    const REFERENCE: Self = Self {
+        allow_var: false,
+        allow_primitive: false,
+    };
 }

@@ -7,6 +7,7 @@
 //! and when compiled and executed with real `javac` + `java`.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use jux_fmt::{
@@ -115,20 +116,108 @@ fn extract_text_block_values(src: &str) -> Vec<String> {
         .collect()
 }
 
-fn compile_and_run_java(src: &str) -> Option<String> {
-    let javac_ok = Command::new("javac")
-        .arg("-version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !javac_ok {
-        return None;
-    }
+/// Paths to a matched `javac` + `java` pair from one JDK installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JdkTools {
+    javac: PathBuf,
+    java: PathBuf,
+}
 
+/// Outcome of resolving both JVM oracle tools together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JdkResolution {
+    Available(JdkTools),
+    NotInstalled(String),
+    Partial {
+        found: PathBuf,
+        missing: &'static str,
+    },
+}
+
+fn tool_file_name(tool: &str) -> String {
+    format!("{tool}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn resolve_jdk_tools_with(
+    java_home: Option<&Path>,
+    path_lookup: &dyn Fn(&str) -> Option<PathBuf>,
+) -> JdkResolution {
+    if let Some(home) = java_home {
+        let bin = home.join("bin");
+        let javac = bin.join(tool_file_name("javac"));
+        let java = bin.join(tool_file_name("java"));
+        match (javac.is_file(), java.is_file()) {
+            (true, true) => return JdkResolution::Available(JdkTools { javac, java }),
+            (true, false) => {
+                return JdkResolution::Partial {
+                    found: javac,
+                    missing: "java",
+                };
+            }
+            (false, true) => {
+                return JdkResolution::Partial {
+                    found: java,
+                    missing: "javac",
+                };
+            }
+            (false, false) => {}
+        }
+    }
+    match (path_lookup("javac"), path_lookup("java")) {
+        (Some(javac), Some(java)) => JdkResolution::Available(JdkTools { javac, java }),
+        (Some(found), None) => JdkResolution::Partial {
+            found,
+            missing: "java",
+        },
+        (None, Some(found)) => JdkResolution::Partial {
+            found,
+            missing: "javac",
+        },
+        (None, None) => JdkResolution::NotInstalled(
+            "neither JAVA_HOME nor PATH provides a matched javac and java pair".to_owned(),
+        ),
+    }
+}
+
+fn find_on_path(tool: &str) -> Option<PathBuf> {
+    let output = Command::new(tool).arg("-version").output().ok()?;
+    output.status.success().then(|| PathBuf::from(tool))
+}
+
+fn resolve_jdk_tools() -> JdkResolution {
+    let home = std::env::var_os("JAVA_HOME").map(PathBuf::from);
+    resolve_jdk_tools_with(home.as_deref(), &find_on_path)
+}
+
+/// Returns both tools, skips when no JDK is installed, or fails naming a partial JDK.
+#[expect(
+    clippy::print_stderr,
+    reason = "explicit skip diagnostic when a JVM oracle prerequisite is absent"
+)]
+fn require_jdk_tools(test_name: &str) -> Option<JdkTools> {
+    match resolve_jdk_tools() {
+        JdkResolution::Available(tools) => Some(tools),
+        JdkResolution::NotInstalled(reason) => {
+            eprintln!(
+                "SKIP {test_name}: JVM text-block oracle needs both javac and java; {reason}"
+            );
+            None
+        }
+        JdkResolution::Partial { found, missing } => {
+            panic!(
+                "{test_name}: incomplete JDK installation: found {} but missing {missing}",
+                found.display()
+            );
+        }
+    }
+}
+
+fn compile_and_run_java(tools: &JdkTools, src: &str) -> String {
     let tmp = TempDir::new().expect("tempdir");
     let java_file = tmp.path().join("TextBlockOracle.java");
     fs::write(&java_file, src).expect("write java file");
 
-    let compile = Command::new("javac")
+    let compile = Command::new(&tools.javac)
         .arg("-encoding")
         .arg("UTF-8")
         .arg(&java_file)
@@ -141,7 +230,7 @@ fn compile_and_run_java(src: &str) -> Option<String> {
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    let run = Command::new("java")
+    let run = Command::new(&tools.java)
         .arg("-cp")
         .arg(tmp.path())
         .arg("TextBlockOracle")
@@ -153,7 +242,53 @@ fn compile_and_run_java(src: &str) -> Option<String> {
         String::from_utf8_lossy(&run.stderr)
     );
 
-    Some(String::from_utf8(run.stdout).expect("utf-8 stdout"))
+    String::from_utf8(run.stdout).expect("utf-8 stdout")
+}
+
+#[test]
+fn jdk_tool_resolution_requires_a_matched_pair() {
+    let no_lookup = |_: &str| None;
+    assert!(matches!(
+        resolve_jdk_tools_with(None, &no_lookup),
+        JdkResolution::NotInstalled(_)
+    ));
+
+    let both_on_path = |tool: &str| Some(PathBuf::from(tool));
+    assert_eq!(
+        resolve_jdk_tools_with(None, &both_on_path),
+        JdkResolution::Available(JdkTools {
+            javac: PathBuf::from("javac"),
+            java: PathBuf::from("java"),
+        })
+    );
+
+    let only_javac = |tool: &str| (tool == "javac").then(|| PathBuf::from("javac"));
+    assert!(matches!(
+        resolve_jdk_tools_with(None, &only_javac),
+        JdkResolution::Partial {
+            missing: "java",
+            ..
+        }
+    ));
+
+    let temp = TempDir::new().expect("tempdir");
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&bin).expect("create fake JDK bin");
+    let javac = bin.join(tool_file_name("javac"));
+    let java = bin.join(tool_file_name("java"));
+    fs::write(&javac, b"").expect("create fake javac");
+    assert_eq!(
+        resolve_jdk_tools_with(Some(temp.path()), &no_lookup),
+        JdkResolution::Partial {
+            found: javac.clone(),
+            missing: "java",
+        }
+    );
+    fs::write(&java, b"").expect("create fake java");
+    assert_eq!(
+        resolve_jdk_tools_with(Some(temp.path()), &no_lookup),
+        JdkResolution::Available(JdkTools { javac, java })
+    );
 }
 
 #[test]
@@ -161,7 +296,12 @@ fn text_blocks_preserve_exact_runtime_string_values_across_all_styles() {
     let original_eval = extract_text_block_values(TEXT_BLOCK_FIXTURE);
     assert_eq!(original_eval.len(), 7);
 
-    let original_jvm = compile_and_run_java(TEXT_BLOCK_FIXTURE);
+    let Some(tools) =
+        require_jdk_tools("text_blocks_preserve_exact_runtime_string_values_across_all_styles")
+    else {
+        return;
+    };
+    let original_jvm = compile_and_run_java(&tools, TEXT_BLOCK_FIXTURE);
 
     let mut tab_opts = FormatOptions::from_preset(StylePreset::Google);
     tab_opts.indent_style = IndentStyle::Tabs;
@@ -197,16 +337,13 @@ fn text_blocks_preserve_exact_runtime_string_values_across_all_styles() {
             first.output
         );
 
-        // 2. Real `javac` + `java` runtime comparison when JDK is installed (always in CI!).
-        if let Some(ref orig_stdout) = original_jvm {
-            let formatted_stdout = compile_and_run_java(&first.output)
-                .expect("javac was available for original source");
-            assert_eq!(
-                &formatted_stdout, orig_stdout,
-                "[{label}] real JVM runtime String value changed after formatting!\nFORMATTED:\n{}",
-                first.output
-            );
-        }
+        // 2. Real `javac` + `java` runtime comparison using the matched JDK pair.
+        let formatted_stdout = compile_and_run_java(&tools, &first.output);
+        assert_eq!(
+            &formatted_stdout, &original_jvm,
+            "[{label}] real JVM runtime String value changed after formatting!\nFORMATTED:\n{}",
+            first.output
+        );
     }
 }
 
@@ -392,10 +529,13 @@ fn unicode_escape_text_block_preserves_jvm_runtime_values_across_styles() {
         ("crlf", &crlf_fixture),
     ];
 
+    let Some(tools) =
+        require_jdk_tools("unicode_escape_text_block_preserves_jvm_runtime_values_across_styles")
+    else {
+        return;
+    };
     for (eol_label, src) in inputs {
-        let Some(orig_stdout) = compile_and_run_java(src) else {
-            return;
-        };
+        let orig_stdout = compile_and_run_java(&tools, src);
         assert!(
             orig_stdout.contains("CASE_0_LEN=15"),
             "[{eol_label}] expected CASE_0 (`x\\u000a y` with 12-space indent) to have length 15, got:\n{orig_stdout}"
@@ -408,8 +548,7 @@ fn unicode_escape_text_block_preserves_jvm_runtime_values_across_styles() {
         for (style_label, opts) in unicode_escape_style_configs() {
             let first = format_source_checked(src, &opts)
                 .unwrap_or_else(|e| panic!("[{eol_label}/{style_label}] dropped comments: {e}"));
-            let formatted_stdout = compile_and_run_java(&first.output)
-                .expect("javac was available for original source");
+            let formatted_stdout = compile_and_run_java(&tools, &first.output);
             assert_eq!(
                 formatted_stdout.as_bytes(),
                 orig_stdout.as_bytes(),

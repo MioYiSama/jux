@@ -457,7 +457,8 @@ impl Parser<'_> {
         if self.at(SyntaxKind::ExtendsKw) {
             let em = self.start();
             self.bump();
-            self.parse_class_type();
+            let superclass = self.parse_class_type();
+            self.expect_type(superclass, "extends");
             em.complete(self, SyntaxKind::ExtendsClause);
         }
         if self.at(SyntaxKind::ImplementsKw) {
@@ -483,9 +484,11 @@ impl Parser<'_> {
         if self.at(SyntaxKind::ExtendsKw) {
             let em = self.start();
             self.bump();
-            self.parse_class_type();
+            let superinterface = self.parse_class_type();
+            self.expect_type(superinterface, "extends");
             while self.eat(SyntaxKind::Comma) {
-                self.parse_class_type();
+                let superinterface = self.parse_class_type();
+                self.expect_type(superinterface, "`,` in extends clause");
             }
             em.complete(self, SyntaxKind::ExtendsClause);
         }
@@ -543,9 +546,11 @@ impl Parser<'_> {
     fn parse_implements_clause(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::ImplementsKw);
-        self.parse_class_type();
+        let interface = self.parse_class_type();
+        self.expect_type(interface, "implements");
         while self.eat(SyntaxKind::Comma) {
-            self.parse_class_type();
+            let interface = self.parse_class_type();
+            self.expect_type(interface, "`,` in implements clause");
         }
         m.complete(self, SyntaxKind::ImplementsClause);
     }
@@ -553,9 +558,11 @@ impl Parser<'_> {
     fn parse_permits_clause(&mut self) {
         let m = self.start();
         self.bump_remap(SyntaxKind::PermitsKw);
-        self.parse_class_type();
+        let permitted = self.parse_class_type();
+        self.expect_type(permitted, "permits");
         while self.eat(SyntaxKind::Comma) {
-            self.parse_class_type();
+            let permitted = self.parse_class_type();
+            self.expect_type(permitted, "`,` in permits clause");
         }
         m.complete(self, SyntaxKind::PermitsClause);
     }
@@ -908,6 +915,9 @@ impl Parser<'_> {
     fn parse_param(&mut self) {
         let m = self.start();
         self.parse_modifiers();
+        if self.kind_at(self.skip_annotations_from(self.pos())) == SyntaxKind::VoidKw {
+            self.error("parameter type cannot be void");
+        }
         if self.parse_type().is_none() {
             self.error("expected parameter type");
             if !self.is_eof() && !matches!(self.current(), SyntaxKind::RParen | SyntaxKind::Comma) {
@@ -961,9 +971,11 @@ impl Parser<'_> {
     fn parse_throws_clause(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::ThrowsKw);
-        self.parse_class_type();
+        let exception = self.parse_class_type();
+        self.expect_type(exception, "throws");
         while self.eat(SyntaxKind::Comma) {
-            self.parse_class_type();
+            let exception = self.parse_class_type();
+            self.expect_type(exception, "`,` in throws clause");
         }
         m.complete(self, SyntaxKind::ThrowsClause);
     }

@@ -488,7 +488,8 @@ impl Parser<'_> {
             self.parse_class_type_segment();
             ty.complete(self, SyntaxKind::ClassType);
         } else {
-            self.parse_class_type();
+            let ty = self.parse_class_type();
+            self.expect_type(ty, "new");
         }
 
         // Check for array creation: `new String[10][]` or `new String @Ann []{...}`.

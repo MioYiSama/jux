@@ -661,7 +661,9 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
     let mut lbrace: Option<SyntaxToken> = None;
     let mut rbrace: Option<SyntaxToken> = None;
     let mut semi: Option<SyntaxToken> = None;
-    let mut constants: Vec<(SyntaxNode, Option<SyntaxToken>)> = Vec::new();
+    let mut constants: Vec<(SyntaxNode, Vec<SyntaxToken>)> = Vec::new();
+    let mut leading_commas: Vec<SyntaxToken> = Vec::new();
+    let mut stray_tokens: Vec<SyntaxToken> = Vec::new();
     let mut members: Vec<SyntaxNode> = Vec::new();
     let mut saw_semi = false;
 
@@ -678,17 +680,19 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
                 semi = Some(t);
             }
             SyntaxElement::Token(t) if t.kind() == SyntaxKind::Comma && !saw_semi => {
-                if let Some(last) = constants.last_mut() {
-                    last.1 = Some(t);
+                if let Some((_, commas)) = constants.last_mut() {
+                    commas.push(t);
+                } else {
+                    leading_commas.push(t);
                 }
             }
             SyntaxElement::Node(n) if !saw_semi && n.kind() == SyntaxKind::EnumConstant => {
-                constants.push((n, None));
+                constants.push((n, Vec::new()));
             }
             SyntaxElement::Node(n) => {
                 members.push(n);
             }
-            SyntaxElement::Token(_) => {}
+            SyntaxElement::Token(t) => stray_tokens.push(t),
         }
     }
 
@@ -716,7 +720,7 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
     let simple_inline = members.is_empty()
         && semi.is_none()
         && !constants.is_empty()
-        && constants.iter().all(|(c, comma)| {
+        && constants.iter().all(|(c, commas)| {
             !c.children().any(|ch| {
                 matches!(
                     ch.kind(),
@@ -727,7 +731,7 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
                     ctx.comments.has_unformatted_leading_comments(t)
                         || ctx.comments.has_unformatted_trailing_comments(t)
                 })
-            }) && comma.as_ref().is_none_or(|cm| {
+            }) && commas.iter().all(|cm| {
                 !ctx.comments.has_unformatted_leading_comments(cm)
                     && !ctx.comments.has_unformatted_trailing_comments(cm)
             })
@@ -738,12 +742,12 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
 
     if simple_inline {
         let mut const_parts = Vec::new();
-        for (idx, (c, comma)) in constants.iter().enumerate() {
+        for (idx, (c, commas)) in constants.iter().enumerate() {
             if idx > 0 {
                 const_parts.push(ctx.b.soft_line_or_space());
             }
             const_parts.push(format_enum_constant(ctx, c));
-            if let Some(cm) = comma {
+            for cm in commas {
                 const_parts.push(ctx.token(cm));
             }
         }
@@ -762,7 +766,11 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
     }
 
     let mut body_parts = Vec::new();
-    for (idx, (c, comma)) in constants.iter().enumerate() {
+    for cm in &leading_commas {
+        body_parts.push(ctx.token(cm));
+        body_parts.push(ctx.b.hard_line());
+    }
+    for (idx, (c, commas)) in constants.iter().enumerate() {
         if idx > 0 {
             let (prev, prev_comma) = &constants[idx - 1];
             let prev_token = prev_comma.clone().or_else(|| prev.last_token());
@@ -776,13 +784,16 @@ pub(super) fn format_enum_body<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
             }
         }
         body_parts.push(format_enum_constant(ctx, c));
-        if let Some(cm) = comma {
+        for cm in commas {
             body_parts.push(ctx.token(cm));
         }
     }
 
     if let Some(s) = semi {
         body_parts.push(ctx.token(&s));
+    }
+    for tok in &stray_tokens {
+        body_parts.push(ctx.token(tok));
     }
 
     let mut emitted_end: Option<Utf8Offset> = None;
