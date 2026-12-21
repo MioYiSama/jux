@@ -105,7 +105,10 @@ pub fn compilation_view(
         classpath = boot;
     }
     let processor_path = paths(&module.ordered_processor_path);
-    let lombok = has_lombok(&classpath, &processor_path);
+    let lombok = entries_have_lombok(&module.ordered_classpath)
+        || (matches!(language.mode, PlatformApiMode::ExplicitBootClasspath)
+            && entries_have_lombok(&module.language_level.boot_classpath))
+        || entries_have_lombok(&module.ordered_processor_path);
     Ok(CompilationView {
         module_id: module.id.clone(),
         jdk_home: jdk.home.clone(),
@@ -135,7 +138,18 @@ pub fn compilation_view(
     })
 }
 
-fn has_lombok(classpath: &[PathBuf], processor: &[PathBuf]) -> bool {
+/// Returns true when any archive entry carries a Lombok logical filename.
+#[must_use]
+pub fn entries_have_lombok(entries: &[SearchPathEntry]) -> bool {
+    entries.iter().any(|entry| match entry {
+        SearchPathEntry::ExternalJar {
+            logical_filename, ..
+        } => logical_filename.to_ascii_lowercase().contains("lombok"),
+        SearchPathEntry::ModuleOutput { .. } => false,
+    })
+}
+
+fn has_lombok_file_names(classpath: &[PathBuf], processor: &[PathBuf]) -> bool {
     classpath.iter().chain(processor).any(|path| {
         path.file_name().is_some_and(|name| {
             name.to_string_lossy()
@@ -230,14 +244,13 @@ pub fn module_layout(
         if let Some(entries) = test_data.and_then(|data| data.ordered_processor_path.as_ref()) {
             test.processor_path = paths(entries);
         }
+        let test_boot_entries = test_level.map_or(&module.language_level.boot_classpath, |level| {
+            &level.boot_classpath
+        });
         if classpath_mode == ClasspathMode::FromModel {
             test.classpath = graph.map_or_else(Vec::new, |entries| paths(entries));
             if matches!(test.mode, PlatformApiMode::ExplicitBootClasspath) {
-                let boot_entries = test_level
-                    .map_or(&module.language_level.boot_classpath, |level| {
-                        &level.boot_classpath
-                    });
-                let mut boot = paths(boot_entries);
+                let mut boot = paths(test_boot_entries);
                 boot.append(&mut test.classpath);
                 test.classpath = boot;
             }
@@ -256,7 +269,26 @@ pub fn module_layout(
             test.source_visibility = SourceVisibility::Transitive;
             test.complete = false;
         }
-        test.lombok = has_lombok(&test.classpath, &test.processor_path);
+        let test_processor_entries = test_data
+            .and_then(|data| data.ordered_processor_path.as_deref())
+            .unwrap_or(module.ordered_processor_path.as_slice());
+        let test_boot_lombok = matches!(test.mode, PlatformApiMode::ExplicitBootClasspath)
+            && entries_have_lombok(test_boot_entries);
+        let main_boot_lombok = matches!(main.mode, PlatformApiMode::ExplicitBootClasspath)
+            && entries_have_lombok(&module.language_level.boot_classpath);
+        let test_lombok = match classpath_mode {
+            ClasspathMode::FromModel => {
+                entries_have_lombok(graph.map_or(&[][..], Vec::as_slice))
+                    || test_boot_lombok
+                    || entries_have_lombok(test_processor_entries)
+            }
+            ClasspathMode::CliOverride => {
+                has_lombok_file_names(&test.classpath, &test.processor_path)
+                    || main_boot_lombok
+                    || entries_have_lombok(test_processor_entries)
+            }
+        };
+        test.lombok = test_lombok;
         Some(test)
     } else {
         None

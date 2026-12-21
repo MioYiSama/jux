@@ -106,7 +106,7 @@ fn compilation_view(
             boot.append(&mut view.classpath);
             view.classpath = boot;
         }
-        view.lombok = view
+        let cli_paths_lombok = view
             .classpath
             .iter()
             .chain(&view.processor_path)
@@ -117,6 +117,14 @@ fn compilation_view(
                         .contains("lombok")
                 })
             });
+        let boot_lombok = matches!(view.mode, PlatformApiMode::ExplicitBootClasspath)
+            && jux_project::workspace_layout::entries_have_lombok(
+                &module.language_level.boot_classpath,
+            );
+        view.lombok =
+            jux_project::workspace_layout::entries_have_lombok(&module.ordered_processor_path)
+                || boot_lombok
+                || cli_paths_lombok;
     }
     Ok(view)
 }
@@ -818,5 +826,84 @@ mod source_revision_tests {
         assert!(!message.contains("新しい"));
         assert_eq!(fs::read_to_string(&path)?, "新しい");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod classpath_override_lombok_tests {
+    use clap::Parser;
+    use jux_project::model::ProjectModel;
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct CheckCli {
+        #[command(flatten)]
+        args: CheckArgs,
+    }
+
+    fn model(boot_logical: &str, classpath_logical: &str, release: Option<u16>) -> ProjectModel {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "workspace_root": ".",
+            "build_system": "jux",
+            "completeness": {"status": "complete", "gaps": []},
+            "jdks": {"default": {"home": null, "feature": 21}},
+            "modules": [{
+                "id": "app",
+                "name": "app",
+                "root": ".",
+                "jdk": "default",
+                "language_level": {
+                    "release": release,
+                    "source": null,
+                    "target": null,
+                    "compiler_options": [],
+                    "extra_add_modules": [],
+                    "boot_classpath": [{
+                        "kind": "external_jar",
+                        "jar": "cas/sha256/ab/deadbeef.jar",
+                        "logical_filename": boot_logical,
+                        "scope": "compile"
+                    }]
+                },
+                "source_roots": [],
+                "output_dirs": {"main": "target/classes", "test": "target/test-classes"},
+                "ordered_classpath": [{
+                    "kind": "external_jar",
+                    "jar": "cas/sha256/ab/deadbeef.jar",
+                    "logical_filename": classpath_logical,
+                    "scope": "compile"
+                }],
+                "ordered_modulepath": [],
+                "ordered_upgrade_modulepath": [],
+                "ordered_processor_path": []
+            }]
+        }))
+        .expect("model fixture")
+    }
+
+    fn args() -> CheckArgs {
+        CheckCli::parse_from(["jux", "--classpath", "cli.jar"]).args
+    }
+
+    #[test]
+    fn override_keeps_explicit_boot_lombok_and_excludes_replaced_model_classpath() {
+        let args = args();
+        let boot_lombok = model("lombok-1.18.34.jar", "guava-33.0-jre.jar", None);
+        let view = compilation_view(&args, &boot_lombok, &boot_lombok.modules[0])
+            .expect("boot lombok view");
+        assert!(view.lombok);
+
+        let replaced = model("guava-33.0-jre.jar", "lombok-1.18.34.jar", None);
+        let view = compilation_view(&args, &replaced, &replaced.modules[0])
+            .expect("replaced classpath view");
+        assert!(!view.lombok);
+
+        let release_only = model("lombok-1.18.34.jar", "guava-33.0-jre.jar", Some(21));
+        let view =
+            compilation_view(&args, &release_only, &release_only.modules[0]).expect("release view");
+        assert!(!view.lombok);
     }
 }

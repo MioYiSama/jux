@@ -545,6 +545,152 @@ fn v1_json_reading_accepts_relative_paths_and_legacy_fields() {
 }
 
 #[test]
+fn lombok_detection_uses_logical_artifact_names_main_and_test_views() {
+    let temp = tempfile::tempdir().expect("temporary workspace");
+    let mut model = valid_model(temp.path(), BuildSystemKind::Jux);
+    let cas_jar = normalized(&temp.path().join("cas/sha256/ab/deadbeef.jar"));
+    assert!(
+        !cas_jar.to_string_lossy().contains("lombok"),
+        "fixture path must not contain the logical artifact name"
+    );
+    let jar_entry = |logical_filename: &str| SearchPathEntry::ExternalJar {
+        jar: cas_jar.clone(),
+        logical_filename: logical_filename.into(),
+        sha256: None,
+        sources_jar: None,
+        scope: DependencyScope::Compile,
+        coordinates: Some("org.projectlombok:lombok:1.18.34".into()),
+    };
+
+    model.modules[0].ordered_processor_path = vec![jar_entry("lombok-1.18.34.jar")];
+    if let Some(test) = model.modules[0].test_compilation.as_mut() {
+        test.ordered_processor_path = None;
+    }
+    let main = compilation_view(&model, &model.modules[0]).expect("main view");
+    assert!(main.lombok);
+    let layout =
+        module_layout(&model, &model.modules[0], main, ClasspathMode::FromModel).expect("layout");
+    assert!(layout.test.expect("test view").lombok);
+
+    model.modules[0].ordered_processor_path = vec![jar_entry("guava-33.0-jre.jar")];
+    let main = compilation_view(&model, &model.modules[0]).expect("main view");
+    assert!(!main.lombok);
+    let layout = module_layout(
+        &model,
+        &model.modules[0],
+        main.clone(),
+        ClasspathMode::FromModel,
+    )
+    .expect("layout");
+    assert!(!layout.test.expect("test view").lombok);
+
+    let mut cli_main = main;
+    cli_main
+        .classpath
+        .push(PathBuf::from("/cli/libs/lombok.jar"));
+    let layout = module_layout(
+        &model,
+        &model.modules[0],
+        cli_main,
+        ClasspathMode::CliOverride,
+    )
+    .expect("CLI override layout");
+    assert!(layout.test.expect("test view").lombok);
+}
+
+#[test]
+fn lombok_detection_uses_effective_boot_classpath_logical_names() {
+    let temp = tempfile::tempdir().expect("temporary workspace");
+    let mut model = valid_model(temp.path(), BuildSystemKind::Jux);
+    let cas_jar = normalized(&temp.path().join("cas/sha256/ab/deadbeef.jar"));
+    let jar_entry = |logical_filename: &str| SearchPathEntry::ExternalJar {
+        jar: cas_jar.clone(),
+        logical_filename: logical_filename.into(),
+        sha256: None,
+        sources_jar: None,
+        scope: DependencyScope::Compile,
+        coordinates: Some("org.projectlombok:lombok:1.18.34".into()),
+    };
+
+    model.modules[0].language_level.release = None;
+    model.modules[0].language_level.boot_classpath = vec![jar_entry("lombok-boot-1.18.34.jar")];
+    let test_level = model.modules[0]
+        .test_compilation
+        .as_mut()
+        .and_then(|test| test.language_level.as_mut())
+        .expect("test language level");
+    test_level.release = None;
+    test_level.boot_classpath = vec![jar_entry("guava-33.0-jre.jar")];
+    let main = compilation_view(&model, &model.modules[0]).expect("boot main view");
+    assert!(main.lombok);
+    let layout = module_layout(
+        &model,
+        &model.modules[0],
+        main.clone(),
+        ClasspathMode::FromModel,
+    )
+    .expect("boot layout");
+    assert!(
+        !layout.test.expect("test view").lombok,
+        "FromModel uses test-specific boot classpath instead of module boot classpath"
+    );
+    let layout = module_layout(
+        &model,
+        &model.modules[0],
+        main.clone(),
+        ClasspathMode::CliOverride,
+    )
+    .expect("boot CLI override layout");
+    assert!(
+        layout.test.expect("test view").lombok,
+        "CliOverride keeps the main view boot classpath"
+    );
+
+    model.modules[0].language_level.boot_classpath = vec![jar_entry("guava-33.0-jre.jar")];
+    model.modules[0]
+        .test_compilation
+        .as_mut()
+        .and_then(|test| test.language_level.as_mut())
+        .expect("test language level")
+        .boot_classpath = vec![jar_entry("lombok-boot-test-1.18.34.jar")];
+    let main = compilation_view(&model, &model.modules[0]).expect("boot main view");
+    assert!(!main.lombok);
+    let layout = module_layout(
+        &model,
+        &model.modules[0],
+        main.clone(),
+        ClasspathMode::FromModel,
+    )
+    .expect("boot from-model layout");
+    assert!(
+        layout.test.expect("test view").lombok,
+        "FromModel detects Lombok from test-specific boot classpath"
+    );
+    let layout = module_layout(&model, &model.modules[0], main, ClasspathMode::CliOverride)
+        .expect("boot CLI override layout");
+    assert!(
+        !layout.test.expect("test view").lombok,
+        "CliOverride ignores test-specific boot classpath when main boot is ordinary"
+    );
+
+    model.modules[0].ordered_classpath = vec![jar_entry("lombok-1.18.34.jar")];
+    model.modules[0]
+        .test_compilation
+        .as_mut()
+        .and_then(|test| test.language_level.as_mut())
+        .expect("test language level")
+        .boot_classpath = vec![jar_entry("guava-33.0-jre.jar")];
+    let main = compilation_view(&model, &model.modules[0]).expect("override main view");
+    assert!(main.lombok);
+    let layout = module_layout(&model, &model.modules[0], main, ClasspathMode::CliOverride)
+        .expect("overridden layout");
+    assert!(
+        !layout.test.expect("test view").lombok,
+        "model classpath entries overridden by --classpath stay excluded"
+    );
+}
+
+#[test]
 fn v1_model_without_modules_still_validates_and_writes() {
     let temp = tempfile::tempdir().expect("temporary workspace");
     let root = temp.path();
