@@ -49,35 +49,54 @@ fn parse_int_literal(text: &str) -> Option<(i128, bool)> {
     Some((value, explicit_long))
 }
 
-fn char_literal_value(text: &str) -> i128 {
-    let body = text
-        .strip_prefix('\'')
-        .and_then(|value| value.strip_suffix('\''))
-        .unwrap_or(text);
+fn char_literal_value(text: &str) -> Option<i128> {
+    let body = text.strip_prefix('\'')?.strip_suffix('\'')?;
     let mut chars = body.chars();
-    match chars.next() {
-        Some('\\') => match chars.next() {
-            Some('n') => 10,
-            Some('t') => 9,
-            Some('r') => 13,
-            Some('b') => 8,
-            Some('f') => 12,
-            Some('s') => 32,
-            Some('\\') => 92,
-            Some('\'') => 39,
-            Some('"') => 34,
-            Some('u') => {
-                let hex: String = chars.take(4).collect();
-                i128::from_str_radix(&hex, 16).unwrap_or(0)
+    let value = match chars.next()? {
+        '\\' => {
+            let first = chars.next()?;
+            match first {
+                'n' => 10,
+                't' => 9,
+                'r' => 13,
+                'b' => 8,
+                'f' => 12,
+                's' => 32,
+                '\\' => 92,
+                '\'' => 39,
+                '"' => 34,
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4 {
+                        return None;
+                    }
+                    i128::from_str_radix(&hex, 16).ok()?
+                }
+                '0'..='7' => {
+                    let mut value = i128::from(first.to_digit(8)?);
+                    let extra = if first <= '3' { 2 } else { 1 };
+                    for _ in 0..extra {
+                        let Some(next) = chars.clone().next() else {
+                            break;
+                        };
+                        if !matches!(next, '0'..='7') {
+                            break;
+                        }
+                        chars.next();
+                        value = value * 8 + i128::from(next.to_digit(8)?);
+                    }
+                    value
+                }
+                _ => return None,
             }
-            Some(other) => other as i128,
-            None => 0,
-        },
-        Some(ch) => ch as i128,
-        None => 0,
+        }
+        ch => ch as i128,
+    };
+    if chars.next().is_some() {
+        return None;
     }
+    Some(value)
 }
-
 fn numeric_value(expr: &SyntaxNode) -> Option<Numeric> {
     match expr.kind() {
         K::ParenExpr => numeric_value(&expr.children().next()?),
@@ -110,7 +129,7 @@ fn numeric_value(expr: &SyntaxNode) -> Option<Numeric> {
                 }),
                 K::CharLiteral => Some(Numeric {
                     kind: NumericKind::Char,
-                    value: char_literal_value(token.text()),
+                    value: char_literal_value(token.text())?,
                     implicit_long: false,
                 }),
                 _ => None,

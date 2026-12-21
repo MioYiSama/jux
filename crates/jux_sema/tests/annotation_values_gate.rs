@@ -67,3 +67,14 @@ fn invalid_literal_annotation_value_flags_once() {
         assert_eq!(count, expected, "{source}: {:?}", report.diagnostics);
     }
 }
+
+#[test]
+fn char_octal_escapes_use_their_java_values() {
+    pass("@interface A { char c(); byte b(); } @A(c='\\377', b='\\177') class C {}");
+    pass("@interface A { byte b(); } @A(b='\\177') class C {}");
+    pass("@interface A { byte b(); } @A(b='\\7') class C {}");
+    error(
+        "@interface A { byte value(); } @A(«'\\377'») class C {}",
+        "type/annotation-value",
+    );
+}

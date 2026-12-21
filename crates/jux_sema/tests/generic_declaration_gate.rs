@@ -335,3 +335,33 @@ fn invalid_generic_bound_is_reported_once() {
         .count();
     assert_eq!(count, 1, "{:?}", report.diagnostics);
 }
+
+#[test]
+fn generic_bounds_use_resolved_identities() {
+    use jux_sema::{AnalysisHost, CompilationView};
+    use std::sync::Arc;
+    pass(
+        "class Box<T extends CharSequence> {} class C { Box<String> a; Box<java.lang.String> b; }",
+    );
+    pass("class Box<T extends Number> {} class C { Box<p.String> a; }");
+    pass(
+        "package p; interface Mark {} class String implements Mark {} class Box<T extends Mark> {} class C { Box<String> b; }",
+    );
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    host.add_file(
+        module,
+        "p/Number.java".into(),
+        Arc::from("package p; public class Number {}"),
+    );
+    let source = "import p.Number; class E extends Number {} class Box<T extends java.lang.Number> {} class C { Box<E> b; }";
+    let file = host.add_file(module, "Use.java".into(), Arc::from(source));
+    let report = host.snapshot().session().check_file(file);
+    let hits: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code.as_str() == "semantic/type-argument-bound")
+        .collect();
+    assert_eq!(hits.len(), 1, "{:?}", report.diagnostics);
+    assert_eq!(&source[hits[0].primary_span.range.to_usize_range()], "E");
+}

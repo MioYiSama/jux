@@ -302,19 +302,10 @@ fn lexically_bound(node: &SyntaxNode, name: &str) -> bool {
     false
 }
 
-fn known_non_resource(name: &str) -> bool {
+fn is_java_lang_builtin(name: &str) -> bool {
     matches!(
-        simple(name),
-        "boolean"
-            | "byte"
-            | "short"
-            | "char"
-            | "int"
-            | "long"
-            | "float"
-            | "double"
-            | "void"
-            | "Object"
+        name,
+        "Object"
             | "String"
             | "Class"
             | "Number"
@@ -337,11 +328,65 @@ fn known_non_resource(name: &str) -> bool {
             | "Iterable"
             | "CharSequence"
             | "StringBuilder"
+            | "AutoCloseable"
     )
 }
 
-fn is_closeable_name(name: &str) -> bool {
-    matches!(simple(name), "AutoCloseable" | "Closeable")
+fn builtin_identity(name: &str) -> Option<&str> {
+    if name.is_empty() || name.ends_with("[]") {
+        return None;
+    }
+    if !name.contains('.') {
+        if matches!(
+            name,
+            "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double" | "void"
+        ) || is_java_lang_builtin(name)
+            || matches!(
+                name,
+                "IOException"
+                    | "FileNotFoundException"
+                    | "EOFException"
+                    | "Closeable"
+                    | "Serializable"
+            )
+        {
+            return Some(name);
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("java.lang.")
+        && !rest.contains('.')
+        && is_java_lang_builtin(rest)
+    {
+        return Some(rest);
+    }
+    if let Some(rest) = name.strip_prefix("java.io.")
+        && matches!(
+            rest,
+            "IOException" | "FileNotFoundException" | "EOFException" | "Closeable" | "Serializable"
+        )
+    {
+        return Some(rest);
+    }
+    None
+}
+
+fn known_non_resource(name: &str) -> bool {
+    let Some(name) = builtin_identity(name) else {
+        return false;
+    };
+    !matches!(name, "AutoCloseable" | "Closeable")
+}
+
+fn is_closeable_identity(name: &str) -> bool {
+    matches!(
+        name,
+        "AutoCloseable" | "java.lang.AutoCloseable" | "Closeable" | "java.io.Closeable"
+    )
+}
+
+fn is_closeable_fqn(fqn: &str) -> bool {
+    matches!(fqn, "java.lang.AutoCloseable" | "java.io.Closeable")
 }
 
 fn is_this(node: &SyntaxNode) -> bool {
@@ -1438,11 +1483,11 @@ impl Check<'_> {
         Some(())
     }
 
-    fn exception_binary_type(
+    fn binary_resource_type(
         &self,
         file: SourceFile,
         name: &str,
-    ) -> Option<std::sync::Arc<TypeDeclShape>> {
+    ) -> Option<(String, std::sync::Arc<TypeDeclShape>)> {
         let view = file.view(self.db);
         let shape = file_decl_shape(self.db, file);
         let mut candidates = Vec::new();
@@ -1468,12 +1513,21 @@ impl Check<'_> {
         candidates.into_iter().find_map(|mut candidate| {
             loop {
                 if let Some(class) = jux_hir::bytecode_class_data(self.db, view, &candidate) {
-                    return Some(class);
+                    return Some((candidate.replace('$', "."), class));
                 }
                 let dot = candidate.rfind('.')?;
                 candidate.replace_range(dot..=dot, "$");
             }
         })
+    }
+
+    fn exception_binary_type(
+        &self,
+        file: SourceFile,
+        name: &str,
+    ) -> Option<std::sync::Arc<TypeDeclShape>> {
+        self.binary_resource_type(file, name)
+            .map(|(_, shape)| shape)
     }
 
     fn thrown_in(
@@ -2062,9 +2116,14 @@ impl Check<'_> {
                         let raw = raw_type_name(parent);
                         if let Some(parent) = resolve_in_class(db, id, &raw) {
                             stack.push(Node::Source(parent));
-                        } else if let Some(parent) = self.exception_binary_type(id.file(db), &raw) {
+                        } else if let Some((fqn, parent)) =
+                            self.binary_resource_type(id.file(db), &raw)
+                        {
+                            if is_closeable_fqn(&fqn) {
+                                return Some(true);
+                            }
                             stack.push(Node::Binary(parent));
-                        } else if is_closeable_name(&raw) {
+                        } else if is_closeable_identity(&raw) {
                             return Some(true);
                         } else if !known_non_resource(&raw) {
                             unknown = true;
@@ -2072,18 +2131,18 @@ impl Check<'_> {
                     }
                 }
                 Node::Binary(shape) => {
-                    if matches!(shape.name.as_str(), "AutoCloseable" | "Closeable") {
-                        return Some(true);
-                    }
                     let key = std::sync::Arc::as_ptr(&shape) as usize;
                     if !seen_binary.insert(key) {
                         continue;
                     }
                     for parent in shape.extends.iter().chain(&shape.implements) {
                         let raw = raw_type_name(parent);
-                        if let Some(parent) = self.exception_binary_type(self.file, &raw) {
+                        if let Some((fqn, parent)) = self.binary_resource_type(self.file, &raw) {
+                            if is_closeable_fqn(&fqn) {
+                                return Some(true);
+                            }
                             stack.push(Node::Binary(parent));
-                        } else if is_closeable_name(&raw) {
+                        } else if is_closeable_identity(&raw) {
                             return Some(true);
                         } else if !known_non_resource(&raw) {
                             unknown = true;
@@ -2145,14 +2204,8 @@ impl Check<'_> {
         if let Some(class) = source {
             return self.source_resource_type(class);
         }
-        if is_closeable_name(&raw) {
-            return Some(true);
-        }
-        if known_non_resource(&raw) {
-            return Some(false);
-        }
-        if let Some(binary) = self.exception_binary_type(self.file, &raw) {
-            if matches!(binary.name.as_str(), "AutoCloseable" | "Closeable") {
+        if let Some((fqn, binary)) = self.binary_resource_type(self.file, &raw) {
+            if is_closeable_fqn(&fqn) {
                 return Some(true);
             }
             let mut stack = vec![binary];
@@ -2165,9 +2218,12 @@ impl Check<'_> {
                 }
                 for parent in shape.extends.iter().chain(&shape.implements) {
                     let raw = raw_type_name(parent);
-                    if let Some(parent) = self.exception_binary_type(self.file, &raw) {
+                    if let Some((fqn, parent)) = self.binary_resource_type(self.file, &raw) {
+                        if is_closeable_fqn(&fqn) {
+                            return Some(true);
+                        }
                         stack.push(parent);
-                    } else if is_closeable_name(&raw) {
+                    } else if is_closeable_identity(&raw) {
                         return Some(true);
                     } else if !known_non_resource(&raw) {
                         unknown = true;
@@ -2175,6 +2231,12 @@ impl Check<'_> {
                 }
             }
             return (!unknown).then_some(false);
+        }
+        if is_closeable_identity(&raw) {
+            return Some(true);
+        }
+        if known_non_resource(&raw) {
+            return Some(false);
         }
         None
     }

@@ -53,12 +53,89 @@ fn type_base_name(node: &SyntaxNode) -> String {
         .find(|n| n.kind() == K::ClassType)
         .map_or_else(String::new, |n| class_name(&n))
 }
+fn is_java_lang_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Object"
+            | "String"
+            | "Class"
+            | "Number"
+            | "Integer"
+            | "Double"
+            | "Long"
+            | "Boolean"
+            | "Character"
+            | "Byte"
+            | "Short"
+            | "Float"
+            | "Void"
+            | "Enum"
+            | "Exception"
+            | "RuntimeException"
+            | "Throwable"
+            | "Error"
+            | "AutoCloseable"
+            | "Runnable"
+            | "Comparable"
+            | "Iterable"
+            | "CharSequence"
+            | "StringBuilder"
+            | "Cloneable"
+    )
+}
+
+fn builtin_normalized(name: &str) -> Option<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.contains('<') || name.ends_with("[]") {
+        return None;
+    }
+    if !name.contains('.') {
+        if matches!(
+            name,
+            "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double" | "void"
+        ) || is_java_lang_type(name)
+            || matches!(
+                name,
+                "IOException"
+                    | "FileNotFoundException"
+                    | "EOFException"
+                    | "Closeable"
+                    | "Serializable"
+            )
+        {
+            return Some(name);
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("java.lang.")
+        && !rest.contains('.')
+        && is_java_lang_type(rest)
+    {
+        return Some(rest);
+    }
+    if let Some(rest) = name.strip_prefix("java.io.")
+        && matches!(
+            rest,
+            "IOException" | "FileNotFoundException" | "EOFException" | "Closeable" | "Serializable"
+        )
+    {
+        return Some(rest);
+    }
+    None
+}
+
 fn builtin_subtype(from: &str, to: &str) -> bool {
-    let (from, to) = (simple(from), simple(to));
+    if from == to {
+        return true;
+    }
+    let (Some(from), Some(to)) = (builtin_normalized(from), builtin_normalized(to)) else {
+        return false;
+    };
     if from == to || to == "Object" {
         return true;
     }
     match to {
+        "CharSequence" => matches!(from, "String" | "StringBuilder"),
         "Throwable" => matches!(
             from,
             "Exception"
@@ -1858,11 +1935,20 @@ impl Check<'_> {
             return self.type_known(scope, component);
         }
         let head = text.split('<').next().unwrap_or(text).trim();
-        let simple_name = simple(head);
-        if matches!(
-            simple_name,
-            "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double" | "void"
-        ) {
+        if !head.contains('.')
+            && matches!(
+                head,
+                "boolean"
+                    | "byte"
+                    | "short"
+                    | "char"
+                    | "int"
+                    | "long"
+                    | "float"
+                    | "double"
+                    | "void"
+            )
+        {
             return true;
         }
         if scope.is_some_and(|scope| resolve_in_class(self.db, scope, head).is_some())
@@ -1873,35 +1959,7 @@ impl Check<'_> {
         if self.binary_type(head).is_some() {
             return true;
         }
-        matches!(
-            simple_name,
-            "Object"
-                | "String"
-                | "Class"
-                | "Number"
-                | "Integer"
-                | "Double"
-                | "Long"
-                | "Boolean"
-                | "Character"
-                | "Byte"
-                | "Short"
-                | "Float"
-                | "Void"
-                | "Enum"
-                | "Exception"
-                | "RuntimeException"
-                | "Throwable"
-                | "Error"
-                | "AutoCloseable"
-                | "Runnable"
-                | "Comparable"
-                | "Iterable"
-                | "CharSequence"
-                | "StringBuilder"
-                | "Cloneable"
-                | "Serializable"
-        )
+        builtin_normalized(head).is_some()
     }
 
     fn dependent_capture_conflict(
@@ -1997,6 +2055,10 @@ impl Check<'_> {
         (!unknown).then_some(false)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "subtype checking covers source, binary and builtin hierarchies with unknown tracking"
+    )]
     fn known_subtype(&self, scope: jux_hir::ClassId, actual: &str, bound: &str) -> bool {
         if jux_types::contained_subtype(self.db, scope, actual, bound) {
             return true;
@@ -2012,22 +2074,26 @@ impl Check<'_> {
         if let (Some(a), Some(b)) = (actual.strip_suffix("[]"), bound.strip_suffix("[]")) {
             return self.known_subtype(scope, a, b);
         }
-        if actual.ends_with("[]") {
-            return matches!(simple(bound), "Object" | "Cloneable" | "Serializable");
-        }
         let actual_head = actual.split('<').next().unwrap_or(actual).trim();
         let bound_head = bound.split('<').next().unwrap_or(bound).trim();
-        let bound_simple = simple(bound_head);
-        if matches!(bound_simple, "Object" | "java.lang.Object") {
+        if actual.ends_with("[]") {
+            return matches!(
+                builtin_normalized(bound_head),
+                Some("Object" | "Cloneable" | "Serializable")
+            ) || bound_head == "Object";
+        }
+        let target = resolve_in_class(self.db, scope, bound_head)
+            .or_else(|| resolve_class(self.db, self.file, bound_head));
+        let bound_builtin = builtin_normalized(bound_head);
+        if target.is_none() && bound_builtin == Some("Object") {
             return true;
         }
         let actual_class = resolve_in_class(self.db, scope, actual_head)
             .or_else(|| resolve_class(self.db, self.file, actual_head));
         if let Some(class) = actual_class {
-            let target = resolve_in_class(self.db, scope, bound_head)
-                .or_else(|| resolve_class(self.db, self.file, bound_head));
             let mut pending = vec![class];
             let mut seen = FxHashSet::default();
+            let mut unknown = false;
             while let Some(current) = pending.pop() {
                 if !seen.insert(current) {
                     continue;
@@ -2036,9 +2102,6 @@ impl Check<'_> {
                     return true;
                 }
                 let decl = class_members(self.db, current);
-                if simple(&decl.name) == bound_simple {
-                    return true;
-                }
                 for parent in decl.extends.iter().chain(&decl.implements) {
                     let raw = parent
                         .split('<')
@@ -2046,15 +2109,58 @@ impl Check<'_> {
                         .unwrap_or(parent)
                         .trim()
                         .replace(char::is_whitespace, "");
-                    if simple(&raw) == bound_simple || builtin_subtype(&raw, bound_simple) {
-                        return true;
+                    if raw == "Object" || raw == "java.lang.Object" {
+                        continue;
                     }
-                    if let Some(parent) = resolve_in_class(self.db, current, &raw) {
+                    if let Some(parent) = resolve_in_class(self.db, current, &raw)
+                        .or_else(|| resolve_class(self.db, current.file(self.db), &raw))
+                    {
                         pending.push(parent);
+                    } else if builtin_subtype(&raw, bound_head) {
+                        return true;
+                    } else if builtin_normalized(&raw).is_none() {
+                        unknown = true;
                     }
                 }
             }
-            return false;
+            return unknown;
+        }
+        if let Some(binary) = self.binary_type(actual_head) {
+            if builtin_normalized(actual_head).is_some()
+                && bound_builtin.is_some_and(|bound| builtin_subtype(&binary.name, bound))
+            {
+                return true;
+            }
+            let mut pending = vec![binary];
+            let mut seen = FxHashSet::default();
+            let mut unknown = false;
+            while let Some(shape) = pending.pop() {
+                let key = std::sync::Arc::as_ptr(&shape) as usize;
+                if !seen.insert(key) {
+                    continue;
+                }
+                for parent in shape.extends.iter().chain(&shape.implements) {
+                    let raw = parent
+                        .split('<')
+                        .next()
+                        .unwrap_or(parent)
+                        .trim()
+                        .replace(char::is_whitespace, "");
+                    if let Some(parent) = resolve_class(self.db, self.file, &raw)
+                        && target == Some(parent)
+                    {
+                        return true;
+                    }
+                    if let Some(parent) = self.binary_type(&raw) {
+                        pending.push(parent);
+                    } else if builtin_subtype(&raw, bound_head) {
+                        return true;
+                    } else if builtin_normalized(&raw).is_none() {
+                        unknown = true;
+                    }
+                }
+            }
+            return unknown;
         }
         builtin_subtype(actual_head, bound_head)
     }

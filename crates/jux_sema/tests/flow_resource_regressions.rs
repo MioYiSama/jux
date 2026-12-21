@@ -110,3 +110,15 @@ fn inferred_var_resources_inherited_fields_and_clause_bindings() {
         "type/not-auto-closeable",
     );
 }
+
+#[test]
+fn resource_types_use_binary_identity_not_simple_names() {
+    pass("class C { void f(){ try (p.String s = null) {} } }");
+    pass(
+        "package p; class String implements AutoCloseable { public void close() {} } class C { void f(){ try (String s = null) {} } }",
+    );
+    error(
+        "class C { void f(){ try («java.lang.String» s = null) {} } }",
+        "type/not-auto-closeable",
+    );
+}
