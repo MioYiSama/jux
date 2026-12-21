@@ -148,3 +148,70 @@ impl Pool {
         cancel
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Output, Pool, Stamp};
+    use jux_sema::AnalysisHost;
+    use lsp_server::RequestId;
+    use serde_json::Value;
+    use std::time::Duration;
+
+    #[test]
+    fn panicking_jobs_return_errors_and_workers_keep_serving() {
+        let host = AnalysisHost::default();
+        let pool = Pool::new();
+        let stamp = Stamp {
+            revision: 1,
+            environment: 1,
+        };
+        let panic_count = 16;
+        for id in 0..panic_count {
+            pool.submit(
+                host.snapshot(),
+                stamp,
+                Some(RequestId::from(id)),
+                true,
+                |_session| -> Output { panic!("injected worker panic") },
+            );
+        }
+        for id in panic_count..panic_count + 2 {
+            pool.submit(
+                host.snapshot(),
+                stamp,
+                Some(RequestId::from(id)),
+                true,
+                |_session| Output::Reply(Ok(Value::String("ok".into()))),
+            );
+        }
+        let mut errors = 0;
+        let mut replies = 0;
+        while errors + replies < panic_count + 2 {
+            let finished = pool
+                .finished
+                .recv_timeout(Duration::from_secs(10))
+                .expect("panic must not disconnect the worker pool");
+            let id = finished.id.expect("request id");
+            let number = (0..panic_count + 2)
+                .find(|number| RequestId::from(*number) == id)
+                .expect("submitted request id");
+            match finished.output {
+                Some(Output::Reply(Err(error))) if number < panic_count => {
+                    assert!(
+                        error.message.contains("worker panicked"),
+                        "unexpected panic reply: {error:?}"
+                    );
+                    errors += 1;
+                }
+                Some(Output::Reply(Ok(value))) if number >= panic_count => {
+                    assert_eq!(value, Value::String("ok".into()));
+                    replies += 1;
+                }
+                Some(Output::Reply(other)) => panic!("unexpected reply for {number}: {other:?}"),
+                _ => panic!("missing reply for {number}"),
+            }
+        }
+        assert_eq!(errors, panic_count);
+        assert_eq!(replies, 2);
+    }
+}

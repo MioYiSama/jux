@@ -168,6 +168,25 @@ fn version(params: &Value) -> Result<i32> {
         .and_then(|v| v.try_into().ok())
         .ok_or_else(|| invalid("missing document version"))
 }
+fn check_change_size(original: &str, changes: &Value) -> Result<()> {
+    let mut bound = original.len();
+    if let Some(changes) = changes.as_array() {
+        for change in changes {
+            let Some(replacement) = change["text"].as_str() else {
+                continue;
+            };
+            bound = if change["range"].is_null() {
+                replacement.len()
+            } else {
+                bound.saturating_add(replacement.len())
+            };
+            if u32::try_from(bound).is_err() {
+                return Err(invalid("source text exceeds maximum indexed size"));
+            }
+        }
+    }
+    Ok(())
+}
 
 impl MainLoop {
     fn notify(&self, method: &str, params: Value) {
@@ -325,6 +344,7 @@ impl MainLoop {
             if version <= doc.version {
                 return Err(invalid("out-of-order document version"));
             }
+            check_change_size(&doc.text, &p["contentChanges"])?;
             self.encoding.patch(&doc.text, &p["contentChanges"])?.into()
         };
         let lines = Arc::new(LineIndex::try_new(&text).map_err(|e| invalid(e.to_string()))?);
@@ -654,7 +674,17 @@ impl MainLoop {
                     archives: &archives,
                     cache: &cache,
                 };
-                let lines = lines.unwrap_or_else(|| Arc::new(LineIndex::new(session.text(file))));
+                let lines = match lines {
+                    Some(lines) => lines,
+                    None => match LineIndex::try_new(session.text(file)) {
+                        Ok(lines) => Arc::new(lines),
+                        Err(_) => {
+                            return Output::Reply(Err(failed(
+                                "source text exceeds maximum indexed size",
+                            )));
+                        }
+                    },
+                };
                 let req = RequestContext {
                     ide,
                     method: &method,

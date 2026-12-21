@@ -184,6 +184,7 @@ impl AnalysisHost {
 
     /// Detaches a file from its compilation view and future snapshots.
     pub fn remove_file(&mut self, id: FileId) {
+        self.vfs.remove(id);
         let Some(file) = Arc::make_mut(&mut self.sources).remove(&id) else {
             return;
         };
@@ -200,12 +201,21 @@ impl AnalysisHost {
 
     /// Restores the current disk contents after closing an overlay, or removes a deleted file.
     ///
+    /// Unknown or already-removed identities are a safe no-op, including any
+    /// stale VFS state for that identity.
+    ///
     /// # Errors
     /// Returns an error when the disk snapshot cannot be read.
     pub fn set_disk_or_overlay(&mut self, id: FileId) -> Result<(), jux_vfs::VfsError> {
+        if !self.sources.contains_key(&id) {
+            self.vfs.remove(id);
+            return Ok(());
+        }
         self.vfs.clear_overlay(id)?;
         if let (Some(text), Some(digest)) = (self.vfs.text(id).cloned(), self.vfs.digest(id)) {
-            let file = self.sources[&id];
+            let Some(&file) = self.sources.get(&id) else {
+                return Ok(());
+            };
             let db = &mut self.writer().db;
             if digest != file.content_digest(db) {
                 file.set_text(db).to(text);

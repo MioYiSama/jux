@@ -89,10 +89,14 @@ impl RequestContext<'_> {
         let range = if target.path == session.path(self.ide.file) {
             self.span(target.range)
         } else if let Some(file) = session.files().find(|&id| session.path(id) == target.path) {
-            self.encoding.span(session.text(file), target.range)
+            let lines = LineIndex::try_new(session.text(file))
+                .map_err(|_| failed("source text exceeds maximum indexed size"))?;
+            self.encoding.indexed_span(&lines, target.range)
         } else {
             let text = std::fs::read_to_string(&target.path).map_err(|e| failed(e.to_string()))?;
-            self.encoding.span(&text, target.range)
+            let lines = LineIndex::try_new(&text)
+                .map_err(|_| failed("source text exceeds maximum indexed size"))?;
+            self.encoding.indexed_span(&lines, target.range)
         };
         Ok(json!({"uri":uri(&target.path)?,"range":range}))
     }

@@ -71,12 +71,16 @@ impl Content {
 #[derive(Debug)]
 struct Entry {
     path: VfsPath,
+    removed: bool,
     disk: Option<Content>,
     stamp: Option<FileStamp>,
     overlay: Option<Content>,
 }
 impl Entry {
     fn visible(&self) -> Option<&Content> {
+        if self.removed {
+            return None;
+        }
         self.overlay.as_ref().or(self.disk.as_ref())
     }
 }
@@ -100,14 +104,22 @@ impl Vfs {
     /// Panics if more than `u32::MAX` file identities are allocated.
     pub fn alloc_file_id(&mut self, path: VfsPath) -> FileId {
         let path = normalize(path);
-        if let Some(id) = self.paths.get(&path) {
-            return *id;
+        if let Some(&id) = self.paths.get(&path) {
+            let entry = &mut self.entries[id.as_u32() as usize];
+            if entry.removed {
+                entry.removed = false;
+                entry.disk = None;
+                entry.stamp = None;
+                entry.overlay = None;
+            }
+            return id;
         }
         let id = FileId::new(
             u32::try_from(self.entries.len()).expect("VFS file identity space exhausted"),
         );
         self.entries.push(Entry {
             path: path.clone(),
+            removed: false,
             disk: None,
             stamp: None,
             overlay: None,
@@ -118,7 +130,36 @@ impl Vfs {
 
     /// Looks up an allocated path.
     pub fn file_id(&self, path: &VfsPath) -> Option<FileId> {
-        self.paths.get(&normalize(path.clone())).copied()
+        self.paths
+            .get(&normalize(path.clone()))
+            .copied()
+            .filter(|&id| self.is_registered(id))
+    }
+
+    /// Returns whether `id` currently names a live entry.
+    pub fn is_registered(&self, id: FileId) -> bool {
+        self.entries
+            .get(id.as_u32() as usize)
+            .is_some_and(|entry| !entry.removed)
+    }
+
+    /// Detaches an entry from its contents without reading disk.
+    ///
+    /// The path keeps its identity slot so re-registering the same path reuses
+    /// the `FileId`; lookups and visibility treat removed entries as absent.
+    /// Returns `false` when `id` is unknown or already removed.
+    pub fn remove(&mut self, id: FileId) -> bool {
+        let Some(entry) = self.entries.get_mut(id.as_u32() as usize) else {
+            return false;
+        };
+        if entry.removed {
+            return false;
+        }
+        entry.removed = true;
+        entry.disk = None;
+        entry.stamp = None;
+        entry.overlay = None;
+        true
     }
 
     /// Returns the path associated with an allocated identity.
@@ -196,6 +237,7 @@ impl Vfs {
         let entry = self
             .entries
             .get(id.as_u32() as usize)
+            .filter(|entry| !entry.removed)
             .ok_or(VfsError::UnknownFile(id))?;
         if entry.overlay.is_none() {
             return Ok(ChangeKind::Unchanged);
