@@ -393,6 +393,26 @@ impl Checker<'_> {
         });
     }
 
+    fn with_scope<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.vars.clone();
+        let result = body(self);
+        let after = std::mem::take(&mut self.vars);
+        let mut merged = outer;
+        for (key, value) in after {
+            match merged.get(&key) {
+                // Same declaration range means this is an update to an outer binding.
+                Some(previous) if previous.range == value.range => {
+                    merged.insert(key, value);
+                }
+                // A different range shadows an outer binding, whose value is kept;
+                // new local/pattern bindings are dropped when leaving the scope.
+                Some(_) | None => {}
+            }
+        }
+        self.vars = merged;
+        result
+    }
+
     fn statement(&mut self, node: &SyntaxNode) {
         match node.kind() {
             SyntaxKind::ClassDecl
@@ -420,19 +440,21 @@ impl Checker<'_> {
             SyntaxKind::ExplicitCtorInvocation => self.constructor_invocation(node),
             SyntaxKind::IfStmt => self.if_statement(node),
             SyntaxKind::WhileStmt | SyntaxKind::ForStmt | SyntaxKind::EnhancedForStmt => {
-                let before = self.vars.clone();
-                if node.kind() == SyntaxKind::EnhancedForStmt {
-                    self.enhanced_for(node);
-                } else {
-                    for child in node.children() {
-                        self.statement(&child);
+                self.with_scope(|checker| {
+                    let before = checker.vars.clone();
+                    if node.kind() == SyntaxKind::EnhancedForStmt {
+                        checker.enhanced_for(node);
+                    } else {
+                        for child in node.children() {
+                            checker.statement(&child);
+                        }
                     }
-                }
-                for (key, value) in &mut self.vars {
-                    if let Some(initial) = before.get(key) {
-                        value.join(initial);
+                    for (key, value) in &mut checker.vars {
+                        if let Some(initial) = before.get(key) {
+                            value.join(initial);
+                        }
                     }
-                }
+                });
             }
             SyntaxKind::SwitchStmt | SyntaxKind::SwitchExpr => {
                 self.switch(node);
@@ -478,6 +500,11 @@ impl Checker<'_> {
                     }
                 }
             }
+            SyntaxKind::Block => self.with_scope(|checker| {
+                for child in node.children() {
+                    checker.statement(&child);
+                }
+            }),
             _ if expression(node) => {
                 self.expr(node);
             }
@@ -668,6 +695,10 @@ impl Checker<'_> {
     }
 
     fn if_statement(&mut self, node: &SyntaxNode) {
+        self.with_scope(|checker| checker.if_statement_inner(node));
+    }
+
+    fn if_statement_inner(&mut self, node: &SyntaxNode) {
         let children: Vec<_> = node.children().collect();
         let Some(cond) = children.iter().find(|n| expression(n)) else {
             return;
