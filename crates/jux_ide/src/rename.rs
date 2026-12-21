@@ -211,21 +211,6 @@ fn method_signature_matches(
             .all(|(a, b)| normalized_param_type(a) == normalized_param_type(b))
 }
 
-fn hierarchy_complete(ctx: &Context<'_>, related: &[(FileId, u32)]) -> bool {
-    related.iter().all(|&(file, index)| {
-        let Ok(index) = usize::try_from(index) else {
-            return false;
-        };
-        let Some(ty) = ctx.session.decl_shape(file).types.get(index) else {
-            return false;
-        };
-        ty.extends
-            .iter()
-            .chain(&ty.implements)
-            .all(|parent| ctx.session.class(file, parent).is_some())
-    })
-}
-
 /// Plans a rename against the immutable analysis snapshot.
 ///
 /// # Errors
@@ -392,7 +377,7 @@ pub fn rename(
                     let related = ctx
                         .session
                         .related_source_types(declaration_file, owner_index);
-                    if !hierarchy_complete(ctx, &related) {
+                    if !ctx.session.related_hierarchy_complete(&related) {
                         return Err(RewriteDenialReason::Unsupported);
                     }
                     if !method
@@ -467,7 +452,7 @@ pub fn rename(
             let related = ctx
                 .session
                 .related_source_types(declaration_file, owner_index);
-            if !hierarchy_complete(ctx, &related) {
+            if !ctx.session.related_hierarchy_complete(&related) {
                 return Err(RewriteDenialReason::Unsupported);
             }
             for (related_file, related_index) in related {
@@ -919,6 +904,42 @@ mod tests {
                 plan.files[0].edits.len(),
                 2,
                 "declaration and call are rewritten"
+            );
+        });
+    }
+
+    #[test]
+    fn nested_subclass_referencing_outer_member_supertype() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let source = concat!(
+            "class Outer {\n",
+            "    static class Base { int f() { return 1; } }\n",
+            "    static class Sub extends Base { int g() { return 2; } }\n",
+            "}\n",
+        );
+        let path = temp.path().join("Outer.java");
+        std::fs::write(&path, source).expect("write source");
+        with_session(path, source, |ctx| {
+            let plan = rename(
+                ctx,
+                ReadinessStage::GlobalIndexReady,
+                offset_of(source, "f()"),
+                "h",
+                &[],
+            )
+            .expect("resolvable nested supertype allows safe rename");
+            assert!(!plan.files.is_empty());
+            let error = rename(
+                ctx,
+                ReadinessStage::GlobalIndexReady,
+                offset_of(source, "f()"),
+                "g",
+                &[],
+            )
+            .expect_err("nested subclass method still conflicts");
+            assert!(
+                matches!(error, RewriteDenialReason::NameConflict { .. }),
+                "{error:?}"
             );
         });
     }

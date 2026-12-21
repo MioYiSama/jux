@@ -80,6 +80,25 @@ impl AnalysisSession<'_> {
         related
     }
 
+    /// Tests whether every supertype of the related source types resolves.
+    #[must_use]
+    pub fn related_hierarchy_complete(&self, related: &[(FileId, u32)]) -> bool {
+        related.iter().all(|&(file, index)| {
+            let Some(&source) = self.sources.get(&file) else {
+                return false;
+            };
+            let Some(class) = file_decl_shape(&self.db, source).types.get(index as usize) else {
+                return false;
+            };
+            let class_id = ClassId::new(&self.db, source, index);
+            class
+                .extends
+                .iter()
+                .chain(&class.implements)
+                .all(|parent| resolve_in_class(&self.db, class_id, parent).is_some())
+        })
+    }
+
     /// Finds the source declaration of the type at a cursor, when unambiguous.
     pub fn type_definition(&self, file: FileId, offset: Utf8Offset) -> Option<NavigationTarget> {
         let facts = self.body_facts(file, offset)?;
