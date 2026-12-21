@@ -263,6 +263,7 @@ run = "jux test"
 | `env` | 字符串表 | `{}` | 追加或覆盖任务进程的环境变量。 |
 
 - 仅当 `inputs` 与 `outputs` 均非空、输出存在且 `run`/`cwd`/`env`/输入内容/输出内容计算出的摘要与 `target/jux/state/task-<hash>.txt`（`<hash>` 为任务名的 BLAKE3 摘要）记录一致时才跳过执行；`--no-cache` 强制忽略缓存。
+- `inputs` / `outputs` 的路径写法会被规范化（`./` 前缀与末尾 `/` 视为等价）；空模式与 `"."` 报错；符号链接不会被跟随或读取。
 - 未知任务名或依赖缺失报错；根 Workspace 清单中的任务可从根目录执行；多模块下用 `--package <id>` 选择模块。
 
 ```toml

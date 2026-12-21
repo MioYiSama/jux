@@ -60,6 +60,9 @@ fn task_cache_boundaries() -> io::Result<()> {
         ("src/**/*.java", "src/deep/Nested.java", "runs.txt"),
         ("src/Exact.java", "src/Exact.java", "runs.txt"),
         ("src", "src/Exact.java", "runs.txt"),
+        ("src/", "src/Exact.java", "runs.txt"),
+        ("./src", "src/Exact.java", "runs.txt"),
+        ("./src/", "src/Nested.java", "runs.txt"),
         ("?.java", "A.java", "*.txt"),
     ] {
         let temp = tempfile::tempdir()?;
@@ -122,7 +125,7 @@ fn escaping_patterns_fail_before_execution() -> io::Result<()> {
         .join("outside.java")
         .to_string_lossy()
         .replace('\\', "/");
-    for pattern in [absolute.as_str(), "../outside.java"] {
+    for pattern in [absolute.as_str(), "../outside.java", ".//tmp"] {
         for field in ["inputs", "outputs"] {
             let (inputs, outputs) = if field == "inputs" {
                 (pattern, "runs.txt")
@@ -142,6 +145,81 @@ fn escaping_patterns_fail_before_execution() -> io::Result<()> {
                 "executed for {field}={pattern}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_empty_and_dot_task_patterns_fail() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    fs::write(project.join("Input.java"), "input")?;
+    for pattern in ["", ".", "./"] {
+        fs::write(
+            project.join("jux.toml"),
+            format!(
+                "[package]\nname='fixture'\n[tasks.generate]\nrun='echo ran >> runs.txt'\ninputs=['{pattern}']\noutputs=['runs.txt']\n"
+            ),
+        )?;
+        let output = invoke(root, &project, &[])?;
+        assert!(!output.status.success(), "accepted inputs={pattern:?}");
+        assert!(
+            !project.join("runs.txt").exists(),
+            "executed for inputs={pattern:?}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn task_globs_skip_symlinks_without_reading_outside() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    for pattern in [
+        "src/*.java",
+        "src",
+        "src/*/X.java",
+        "src/link_dir/leak.java",
+        "src/link_dir/sub",
+        "src/link_dir/sub/*.java",
+        "src/link_dir/**",
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = root.join("project");
+        let outside = root.join("outside");
+        fs::create_dir_all(project.join("src"))?;
+        fs::create_dir_all(outside.join("sub"))?;
+        fs::create_dir_all(project.join("src/nested"))?;
+        fs::write(project.join("src/Main.java"), "main")?;
+        fs::write(project.join("src/nested/X.java"), "x")?;
+        fs::write(outside.join("leak.java"), "leak")?;
+        fs::write(outside.join("sub/Secret.java"), "secret")?;
+        symlink(&outside, project.join("src/link_dir"))?;
+        symlink(outside.join("leak.java"), project.join("src/leak.java"))?;
+        symlink(
+            outside.join("leak.java"),
+            project.join("src/nested/leak.java"),
+        )?;
+        fs::write(
+            project.join("jux.toml"),
+            format!(
+                "[package]\nname='fixture'\n[tasks.generate]\nrun='echo ran >> runs.txt'\ninputs=['{pattern}']\noutputs=['runs.txt']\n"
+            ),
+        )?;
+        run_task(root, &project, &[])?;
+        run_task(root, &project, &[])?;
+        assert_eq!(count_runs(&project)?, 1, "cached: {pattern}");
+        fs::write(outside.join("leak.java"), "changed")?;
+        run_task(root, &project, &[])?;
+        assert_eq!(
+            count_runs(&project)?,
+            1,
+            "outside change ignored: {pattern}"
+        );
     }
     Ok(())
 }

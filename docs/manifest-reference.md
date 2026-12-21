@@ -296,6 +296,7 @@ run = "jux test"
 | `env` | 字符串表 | `{}` | 追加或覆盖任务进程的环境变量。 |
 
 - 任务声明在 `[tasks.<name>]` 表中；`jux task --list` 列出任务，`jux task <name>` 执行任务及其依赖。
+- `inputs` / `outputs` 的路径写法会被规范化（`./` 前缀与末尾 `/` 视为等价）；空模式与 `"."` 报错；符号链接不会被跟随或读取。
 - 仅当 `inputs` 与 `outputs` 均非空、输出存在且 `run`/`cwd`/`env`/输入内容/输出内容计算出的摘要与 `target/jux/state/task-<hash>.txt` 中记录一致时才跳过执行；`--no-cache` 强制忽略缓存。
 - `run` 省略时如果给出 `inputs`/`outputs`，仍可能根据状态文件跳过；未知任务名或依赖缺失报错。
 - 根 Workspace 清单中的任务可从 Workspace 根目录执行；多模块下 `--package <id>` 选择模块。

@@ -1663,33 +1663,154 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     }
     dp[n]
 }
+fn task_pattern_escapes(value: &str) -> bool {
+    Path::new(value).is_absolute()
+        || value.starts_with('/')
+        || Path::new(value).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+}
+
+fn normalize_task_pattern(pattern: &str) -> Result<String, BuildError> {
+    if task_pattern_escapes(pattern) {
+        return Err(invalid(format!("task glob escapes module: {pattern}")));
+    }
+    let mut normalized = pattern;
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
+    while let Some(rest) = normalized.strip_suffix('/') {
+        normalized = rest;
+    }
+    if task_pattern_escapes(normalized) {
+        return Err(invalid(format!("task glob escapes module: {pattern}")));
+    }
+    if normalized.is_empty() || normalized == "." {
+        return Err(invalid(format!(
+            "task pattern must name a file, directory, or glob: {pattern:?}"
+        )));
+    }
+    Ok(normalized.to_owned())
+}
+
+fn rel_in_directory(rel: &str, directory: &str) -> bool {
+    rel.strip_prefix(directory)
+        .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+/// Returns true when any component of `root/relative` is a symlink.
+/// Components are checked one at a time so ancestor symlinks are never followed.
+fn task_path_has_symlink(root: &Path, relative: &str) -> bool {
+    let mut current = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => current.push(part),
+            _ => return true,
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Collects regular files under `dir` for task glob hashing.
+/// Symlinks (including `dir` itself) are ignored and never followed.
+/// `max_subdirs` bounds directory recursion below `dir` (None = unlimited).
+fn collect_task_files(
+    dir: &Path,
+    max_subdirs: Option<usize>,
+    files: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_file() {
+        files.push(dir.to_path_buf());
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?; // does not follow symlinks
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_file() {
+            files.push(path);
+        } else if file_type.is_dir() {
+            match max_subdirs {
+                Some(0) => {}
+                Some(depth) => collect_task_files(&path, Some(depth - 1), files)?,
+                None => collect_task_files(&path, None, files)?,
+            }
+        }
+    }
+    Ok(())
+}
+
 fn task_digest(
     root: &Path,
     patterns: &[String],
     hasher: &mut blake3::Hasher,
 ) -> Result<bool, BuildError> {
     let mut found = false;
-    for pattern in patterns {
-        if Path::new(pattern).is_absolute()
-            || Path::new(pattern)
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(invalid(format!("task glob escapes module: {pattern}")));
+    for raw_pattern in patterns {
+        let pattern = normalize_task_pattern(raw_pattern)?;
+        feed(hasher, &pattern);
+
+        let wildcard = pattern.find(['*', '?']);
+        let base_rel = wildcard.map_or(pattern.as_str(), |wildcard| {
+            let prefix = &pattern[..wildcard];
+            prefix.rsplit_once('/').map_or("", |(dir, _)| dir)
+        });
+        if task_path_has_symlink(root, base_rel) {
+            continue;
         }
-        feed(hasher, pattern);
-        let exact_dir = !pattern.contains(['*', '?']) && root.join(pattern).is_dir();
+
+        let exact_path = root.join(&pattern);
+        let exact_dir = wildcard.is_none()
+            && fs::symlink_metadata(&exact_path)
+                .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
         if exact_dir {
             found = true;
         }
-        let base = if let Some(wildcard) = pattern.find(['*', '?']) {
-            let prefix = &pattern[..wildcard];
-            root.join(prefix.rsplit_once('/').map_or("", |(dir, _)| dir))
+
+        let (base, max_subdirs) = if wildcard.is_some() {
+            let base = root.join(base_rel);
+            let max_subdirs = if pattern.contains("**") {
+                None
+            } else {
+                let base_segments = base_rel
+                    .split('/')
+                    .filter(|segment| !segment.is_empty())
+                    .count();
+                let pattern_dir_segments = pattern.matches('/').count();
+                Some(pattern_dir_segments.saturating_sub(base_segments))
+            };
+            (base, max_subdirs)
         } else {
-            root.join(pattern)
+            (exact_path, if exact_dir { None } else { Some(0) })
         };
+
         let mut files = Vec::new();
-        collect(&base, &mut BuildWorkloadStats::default(), &mut files)?;
+        collect_task_files(&base, max_subdirs, &mut files)?;
         files.sort();
         for file in files {
             let rel = file
@@ -1697,10 +1818,7 @@ fn task_digest(
                 .map_err(|e| invalid(e.to_string()))?;
             let rel = path_text(rel)?.replace('\\', "/");
             if glob_match(pattern.as_bytes(), rel.as_bytes())
-                || (exact_dir
-                    && rel
-                        .strip_prefix(pattern)
-                        .is_some_and(|suffix| suffix.starts_with('/')))
+                || (exact_dir && rel_in_directory(&rel, &pattern))
             {
                 found = true;
                 feed(hasher, &rel);
@@ -1997,5 +2115,164 @@ mod glob_tests {
             elapsed < Duration::from_millis(50),
             "glob_match on adversarial path took {elapsed:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod task_pattern_tests {
+    use std::fs;
+
+    use super::{collect_task_files, normalize_task_pattern};
+
+    #[test]
+    fn normalizes_equivalent_pattern_spellings() {
+        for pattern in ["src/", "./src/", "./src", "././src/"] {
+            assert_eq!(
+                normalize_task_pattern(pattern).expect("valid pattern"),
+                "src",
+                "pattern {pattern:?}"
+            );
+        }
+        for pattern in [
+            "", ".", "./", "../x", "/abs", "a/../b", ".//tmp", ".//", "./../x", "//abs",
+        ] {
+            assert!(
+                normalize_task_pattern(pattern).is_err(),
+                "pattern {pattern:?} should be rejected"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_prefix_and_root_patterns() {
+        for pattern in [
+            "C:relative",
+            "C:\\abs",
+            "\\\\server\\share",
+            "\\root",
+            "./\\root",
+        ] {
+            assert!(
+                normalize_task_pattern(pattern).is_err(),
+                "pattern {pattern:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_subdirectory_recursion() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        fs::write(root.join("a.txt"), "a").expect("write a");
+        fs::create_dir(root.join("sub")).expect("create sub");
+        fs::write(root.join("sub/b.txt"), "b").expect("write b");
+        fs::create_dir(root.join("sub/deep")).expect("create deep");
+        fs::write(root.join("sub/deep/c.txt"), "c").expect("write c");
+
+        let collect_relative = |max_subdirs: Option<usize>| {
+            let mut files = Vec::new();
+            collect_task_files(root, max_subdirs, &mut files).expect("collect");
+            let mut relative: Vec<String> = files
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(root)
+                        .expect("under root")
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            relative.sort();
+            relative
+        };
+
+        assert_eq!(collect_relative(Some(0)), ["a.txt"]);
+        assert_eq!(collect_relative(Some(1)), ["a.txt", "sub/b.txt"]);
+        assert_eq!(
+            collect_relative(None),
+            ["a.txt", "sub/b.txt", "sub/deep/c.txt"]
+        );
+    }
+
+    #[test]
+    fn ignores_symlinks_in_task_collection() {
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path();
+            let outside = root.join("outside");
+            let dir = root.join("a");
+            fs::create_dir(&dir).expect("create dir");
+            fs::create_dir(&outside).expect("create outside");
+            fs::write(dir.join("real.txt"), "real").expect("write real");
+            fs::write(outside.join("leak.txt"), "leak").expect("write leak");
+            std::os::unix::fs::symlink(outside.join("leak.txt"), dir.join("link.txt"))
+                .expect("link file");
+            std::os::unix::fs::symlink(&outside, dir.join("link_dir")).expect("link dir");
+
+            let mut files = Vec::new();
+            collect_task_files(&dir, None, &mut files).expect("collect");
+            assert_eq!(files, [dir.join("real.txt")]);
+            let mut symlink_files = Vec::new();
+            collect_task_files(&dir.join("link_dir"), None, &mut symlink_files)
+                .expect("collect symlink dir");
+            assert_eq!(symlink_files, Vec::<std::path::PathBuf>::new());
+            let mut symlink_file = Vec::new();
+            collect_task_files(&dir.join("link.txt"), Some(0), &mut symlink_file)
+                .expect("collect symlink file");
+            assert_eq!(symlink_file, Vec::<std::path::PathBuf>::new());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlinked_ancestors_in_task_paths() {
+        use std::os::unix::fs::symlink;
+
+        use super::{task_digest, task_path_has_symlink};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let outside = root.join("outside");
+        fs::create_dir_all(outside.join("sub")).expect("create outside");
+        fs::create_dir_all(root.join("src")).expect("create src");
+        fs::write(outside.join("leak.java"), "leak").expect("write leak");
+        fs::write(outside.join("sub/Secret.java"), "secret").expect("write secret");
+        symlink(&outside, root.join("src/link")).expect("link dir");
+
+        assert!(task_path_has_symlink(root, "src/link"));
+        assert!(task_path_has_symlink(root, "src/link/leak.java"));
+        assert!(task_path_has_symlink(root, "src/link/sub"));
+        assert!(!task_path_has_symlink(root, "src"));
+        assert!(!task_path_has_symlink(root, "src/missing/leak.java"));
+
+        for pattern in [
+            "src/link/leak.java",
+            "src/link/sub",
+            "src/link/sub/*.java",
+            "src/link/**",
+        ] {
+            let mut hasher = blake3::Hasher::new();
+            assert!(
+                !task_digest(root, &[pattern.to_owned()], &mut hasher).expect("digest"),
+                "found files through symlink for {pattern}"
+            );
+            fs::write(outside.join("leak.java"), format!("changed {pattern}")).expect("write leak");
+            let mut after = blake3::Hasher::new();
+            assert!(!task_digest(root, &[pattern.to_owned()], &mut after).expect("digest"));
+            assert_eq!(
+                hasher.finalize(),
+                after.finalize(),
+                "digest changed with outside content for {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_base_is_empty_not_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut files = Vec::new();
+        collect_task_files(&temp.path().join("missing"), None, &mut files).expect("collect");
+        assert_eq!(files, Vec::<std::path::PathBuf>::new());
     }
 }
