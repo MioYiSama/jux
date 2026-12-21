@@ -4,3 +4,4 @@
 - Use the `rust-best-practices` skill when writing Rust code.
 - Use `workspace.dependencies` to manage every dependency.
 - Verify Windows build with `cargo-xwin`.
+- Remember to update `tests/fuzz/Cargo.lock` when the jux version changes.
