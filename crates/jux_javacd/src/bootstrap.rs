@@ -2,13 +2,18 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Duration;
 use zip::write::SimpleFileOptions;
 
 /// Domain separator for the embedded runtime cache key. Changing it invalidates old entries.
 const RUNTIME_CACHE_DOMAIN: &[u8] = b"jux-javacd-runtime-v2";
 /// Buffer size used when hashing the `javac` launcher binary.
 const HASH_BUFFER_BYTES: usize = 16 * 1024;
+/// Bounded retries for transient ETXTBSY after a concurrent process fork.
+const BUSY_SPAWN_RETRIES: usize = 20;
+/// Delay between spawn retries for a just-written executable.
+const BUSY_SPAWN_DELAY: Duration = Duration::from_millis(5);
 
 struct JavacVersion {
     output: Vec<u8>,
@@ -90,7 +95,7 @@ pub fn compile_embedded_runtime_release(
                 fs::write(&source, content)?;
                 command.arg(source);
             }
-            let result = command.output()?;
+            let result = output_with_busy_retry(&mut command)?;
             if !result.status.success() {
                 return Err(io::Error::other(format!(
                     "runtime compilation failed: {}",
@@ -105,8 +110,28 @@ pub fn compile_embedded_runtime_release(
     )
 }
 
+// On Unix, a concurrently forked child can briefly retain a writable descriptor
+// for a newly written executable, causing ETXTBSY in another test or caller.
+fn output_with_busy_retry(command: &mut Command) -> io::Result<Output> {
+    let mut attempts = 0;
+    loop {
+        match command.output() {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempts < BUSY_SPAWN_RETRIES =>
+            {
+                attempts += 1;
+                std::thread::sleep(BUSY_SPAWN_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
 fn query_javac_version(javac: &Path) -> io::Result<JavacVersion> {
-    let output = Command::new(javac).arg("-version").output()?;
+    let mut version = Command::new(javac);
+    version.arg("-version");
+    let output = output_with_busy_retry(&mut version)?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "failed to query javac version: {}",

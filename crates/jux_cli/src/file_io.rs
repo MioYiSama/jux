@@ -13,8 +13,18 @@ use std::path::{Component, Path};
 pub(crate) fn display_path(path: &Path, cwd: &Path) -> String {
     let path = dunce::simplified(path);
     let cwd = dunce::simplified(cwd);
+    let canonical;
     let display = if path.is_absolute() {
-        path.strip_prefix(cwd).unwrap_or(path)
+        if let Ok(relative) = path.strip_prefix(cwd) {
+            relative
+        } else if let (Ok(canonical_path), Ok(canonical_cwd)) =
+            (dunce::canonicalize(path), dunce::canonicalize(cwd))
+        {
+            canonical = canonical_path;
+            canonical.strip_prefix(&canonical_cwd).unwrap_or(&canonical)
+        } else {
+            path
+        }
     } else {
         path
     };
@@ -199,6 +209,20 @@ mod tests {
             .join("Scratch.java");
         let expected = outside.to_string_lossy().replace('\\', "/");
         assert_eq!(display_path(&outside, &cwd), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn display_path_canonicalizes_cwd_aliases() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let real = temp.path().join("real");
+        let link = temp.path().join("link");
+        fs::create_dir_all(real.join("nested"))?;
+        std::os::unix::fs::symlink(&real, &link)?;
+        let file = real.join("nested").join("Scratch.java");
+        fs::write(&file, "class Scratch {}")?;
+        assert_eq!(display_path(&file, &link.join("nested")), "Scratch.java");
+        Ok(())
     }
 
     #[cfg(windows)]
