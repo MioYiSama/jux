@@ -23,6 +23,14 @@ impl Parser<'_> {
         self.parse_type_inner(TypeOptions::REFERENCE)
     }
 
+    /// Parses the type operand of an `instanceof` test.
+    ///
+    /// Bare primitive types are accepted here (their use is gated semantically by the
+    /// primitive patterns language feature); `void` is still rejected.
+    pub(super) fn parse_instanceof_type(&mut self) -> Option<CompletedMarker> {
+        self.parse_type_inner(TypeOptions::INSTANCEOF)
+    }
+
     fn parse_type_inner(&mut self, opts: TypeOptions) -> Option<CompletedMarker> {
         self.with_depth(None, |p| {
             let after_annotations = p.skip_annotations_from(p.pos());
@@ -61,12 +69,10 @@ impl Parser<'_> {
                 }
                 Some(m.complete(p, SyntaxKind::ArrayType))
             } else {
-                if !opts.allow_primitive && primitive_base {
-                    p.error(if is_void {
-                        "void is not a valid reference type"
-                    } else {
-                        "primitive type is not a valid reference type"
-                    });
+                if !opts.allow_void && is_void {
+                    p.error("void is not a valid reference type");
+                } else if !opts.allow_primitive && primitive_base {
+                    p.error("primitive type is not a valid reference type");
                 }
                 Some(base)
             }
@@ -432,19 +438,28 @@ impl Parser<'_> {
 struct TypeOptions {
     allow_var: bool,
     allow_primitive: bool,
+    allow_void: bool,
 }
 
 impl TypeOptions {
     const STANDARD: Self = Self {
         allow_var: false,
         allow_primitive: true,
+        allow_void: true,
     };
     const ALLOW_VAR: Self = Self {
         allow_var: true,
         allow_primitive: true,
+        allow_void: true,
     };
     const REFERENCE: Self = Self {
         allow_var: false,
         allow_primitive: false,
+        allow_void: false,
+    };
+    const INSTANCEOF: Self = Self {
+        allow_var: false,
+        allow_primitive: true,
+        allow_void: false,
     };
 }

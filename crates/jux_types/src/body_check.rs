@@ -404,6 +404,13 @@ impl Checker<'_> {
     fn with_scope<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.vars.clone();
         let result = body(self);
+        self.vars = self.take_scoped(outer);
+        result
+    }
+
+    /// Restores `outer`, keeping in-place updates to its bindings and recording
+    /// dropped lexical bindings in `unclosed_resources`.
+    fn take_scoped(&mut self, outer: HashMap<String, Value>) -> HashMap<String, Value> {
         let after = std::mem::take(&mut self.vars);
         let mut merged = outer;
         for (key, value) in after {
@@ -421,8 +428,25 @@ impl Checker<'_> {
                 }
             }
         }
-        self.vars = merged;
-        result
+        merged
+    }
+
+    /// Restores `outer`, joining updates to its bindings with the values seen
+    /// before a loop ran. Loop-local and condition-introduced bindings are dropped.
+    fn take_joined(&mut self, outer: HashMap<String, Value>) -> HashMap<String, Value> {
+        let after = std::mem::take(&mut self.vars);
+        let mut merged = outer;
+        for (key, value) in after {
+            match merged.get_mut(&key) {
+                Some(previous) if previous.range == value.range => previous.join(&value),
+                Some(_) | None => {
+                    if value.resource && !value.closed && !value.escaped {
+                        self.unclosed_resources.push(value.range);
+                    }
+                }
+            }
+        }
+        merged
     }
 
     fn statement(&mut self, node: &SyntaxNode) {
@@ -451,16 +475,13 @@ impl Checker<'_> {
             }
             SyntaxKind::ExplicitCtorInvocation => self.constructor_invocation(node),
             SyntaxKind::IfStmt => self.if_statement(node),
-            SyntaxKind::WhileStmt | SyntaxKind::ForStmt | SyntaxKind::EnhancedForStmt => {
+            SyntaxKind::WhileStmt => self.while_statement(node),
+            SyntaxKind::ForStmt => self.for_statement(node),
+            SyntaxKind::DoWhileStmt => self.do_while_statement(node),
+            SyntaxKind::EnhancedForStmt => {
                 self.with_scope(|checker| {
                     let before = checker.vars.clone();
-                    if node.kind() == SyntaxKind::EnhancedForStmt {
-                        checker.enhanced_for(node);
-                    } else {
-                        for child in node.children() {
-                            checker.statement(&child);
-                        }
-                    }
+                    checker.enhanced_for(node);
                     for (key, value) in &mut checker.vars {
                         if let Some(initial) = before.get(key) {
                             value.join(initial);
@@ -707,41 +728,121 @@ impl Checker<'_> {
     }
 
     fn if_statement(&mut self, node: &SyntaxNode) {
-        self.with_scope(|checker| checker.if_statement_inner(node));
-    }
-
-    fn if_statement_inner(&mut self, node: &SyntaxNode) {
         let children: Vec<_> = node.children().collect();
         let Some(cond) = children.iter().find(|n| expression(n)) else {
             return;
         };
         self.expr(cond);
         let initial = self.vars.clone();
-        self.refine(cond, true);
         let branches: Vec<_> = children.iter().filter(|n| !expression(n)).collect();
+
+        self.vars.clone_from(&initial);
+        self.refine(cond, true);
+        let then_outer = self.vars.clone();
         if let Some(then) = branches.first() {
             self.statement(then);
         }
-        let then_vars = self.vars.clone();
-        self.vars = initial;
+        let then_vars = self.take_scoped(then_outer);
+
+        self.vars.clone_from(&initial);
         self.refine(cond, false);
+        let else_outer = self.vars.clone();
         if let Some(otherwise) = branches.get(1) {
             self.statement(otherwise);
         }
+        let else_vars = self.take_scoped(else_outer);
+
         let then_terminates = branches.first().is_some_and(|n| terminates(n));
         let else_terminates = branches.get(1).is_some_and(|n| terminates(n));
-        if then_terminates && !else_terminates {
-            return;
+        self.vars = if then_terminates && !else_terminates {
+            else_vars
+        } else if else_terminates && !then_terminates {
+            then_vars
+        } else {
+            join_conditional_states(&initial, &then_vars, &else_vars)
+        };
+    }
+
+    fn while_statement(&mut self, node: &SyntaxNode) {
+        let children: Vec<_> = node.children().collect();
+        let condition = children.iter().find(|n| expression(n));
+        let body = children.iter().find(|n| !expression(n));
+        let before = self.vars.clone();
+        if let Some(condition) = condition {
+            self.expr(condition);
+            self.refine(condition, true);
         }
-        if else_terminates && !then_terminates {
-            self.vars = then_vars;
-            return;
+        let body_outer = self.vars.clone();
+        if let Some(body) = body {
+            self.statement(body);
+            self.vars = self.take_scoped(body_outer);
         }
-        for (key, value) in &mut self.vars {
-            if let Some(other) = then_vars.get(key) {
-                value.join(other);
-            }
+        let mut result = self.take_joined(before);
+        if !loop_has_exiting_break(node)
+            && let Some(condition) = condition
+        {
+            self.vars = result;
+            self.refine(condition, false);
+            result = std::mem::take(&mut self.vars);
         }
+        self.vars = result;
+    }
+
+    fn for_statement(&mut self, node: &SyntaxNode) {
+        let children: Vec<_> = node.children().collect();
+        let before = self.vars.clone();
+        if let Some(init) = children.iter().find(|n| n.kind() == SyntaxKind::ForInit) {
+            self.statement(init);
+        }
+        let condition = children.iter().find(|n| expression(n));
+        if let Some(condition) = condition {
+            self.expr(condition);
+            self.refine(condition, true);
+        }
+        let loop_outer = self.vars.clone();
+        if let Some(body) = children.iter().find(|n| {
+            !expression(n) && !matches!(n.kind(), SyntaxKind::ForInit | SyntaxKind::ForUpdate)
+        }) {
+            self.statement(body);
+            self.vars = self.take_scoped(loop_outer);
+        }
+        if let Some(update) = children.iter().find(|n| n.kind() == SyntaxKind::ForUpdate) {
+            let update_outer = self.vars.clone();
+            self.statement(update);
+            self.vars = self.take_scoped(update_outer);
+        }
+        let mut result = self.take_joined(before);
+        if !loop_has_exiting_break(node)
+            && let Some(condition) = condition
+        {
+            self.vars = result;
+            self.refine(condition, false);
+            result = std::mem::take(&mut self.vars);
+        }
+        self.vars = result;
+    }
+
+    fn do_while_statement(&mut self, node: &SyntaxNode) {
+        let children: Vec<_> = node.children().collect();
+        let condition = children.iter().find(|n| expression(n));
+        let body = children.iter().find(|n| !expression(n));
+        let before = self.vars.clone();
+        if let Some(body) = body {
+            self.statement(body);
+            self.vars = self.take_scoped(before.clone());
+        }
+        if let Some(condition) = condition {
+            self.expr(condition);
+        }
+        let mut result = self.take_joined(before);
+        if !loop_has_exiting_break(node)
+            && let Some(condition) = condition
+        {
+            self.vars = result;
+            self.refine(condition, false);
+            result = std::mem::take(&mut self.vars);
+        }
+        self.vars = result;
     }
 
     fn refine(&mut self, cond: &SyntaxNode, truth: bool) {
@@ -1800,6 +1901,78 @@ fn literal(node: &SyntaxNode) -> (String, Nullness) {
         _ => "",
     };
     (ty.into(), Nullness::NonNull)
+}
+
+fn join_conditional_states(
+    initial: &HashMap<String, Value>,
+    then_vars: &HashMap<String, Value>,
+    else_vars: &HashMap<String, Value>,
+) -> HashMap<String, Value> {
+    let mut joined = HashMap::new();
+    for (key, left) in then_vars {
+        let Some(right) = else_vars.get(key) else {
+            continue;
+        };
+        if left.range == right.range {
+            let mut value = left.clone();
+            value.join(right);
+            joined.insert(key.clone(), value);
+        } else if let Some(outer) = initial.get(key) {
+            // One branch shadows an enclosing binding; the enclosing binding
+            // remains in scope because the other branch keeps it visible.
+            let survivor = if left.range == outer.range {
+                left
+            } else if right.range == outer.range {
+                right
+            } else {
+                outer
+            };
+            joined.insert(key.clone(), survivor.clone());
+        }
+    }
+    for (key, outer) in initial {
+        joined.entry(key.clone()).or_insert_with(|| outer.clone());
+    }
+    joined
+}
+
+fn loop_has_exiting_break(loop_node: &SyntaxNode) -> bool {
+    let mut labels = Vec::new();
+    let mut current = loop_node.clone();
+    while let Some(parent) = current
+        .parent()
+        .filter(|parent| parent.kind() == SyntaxKind::LabeledStmt)
+    {
+        if let Some(token) = parent
+            .child_tokens()
+            .find(|token| token.kind() == SyntaxKind::Ident)
+        {
+            labels.push(token.text().to_owned());
+        }
+        current = parent;
+    }
+    loop_node
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::BreakStmt)
+        .any(|brk| {
+            if let Some(target) = brk.child_tokens().find(|t| t.kind() == SyntaxKind::Ident) {
+                return labels.iter().any(|label| label == target.text());
+            }
+            brk.ancestors()
+                .skip(1)
+                .find(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::WhileStmt
+                            | SyntaxKind::ForStmt
+                            | SyntaxKind::EnhancedForStmt
+                            | SyntaxKind::DoWhileStmt
+                            | SyntaxKind::SwitchStmt
+                            | SyntaxKind::SwitchExpr
+                    )
+                })
+                .is_some_and(|target| target == *loop_node)
+        })
 }
 
 fn terminates(node: &SyntaxNode) -> bool {

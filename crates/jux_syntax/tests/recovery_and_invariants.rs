@@ -698,8 +698,8 @@ fn reference_type_positions_reject_primitives_and_void() {
             "primitive type is not a valid reference type",
         ),
         (
-            "class C { void m() { boolean b = x instanceof int; } }",
-            "primitive type is not a valid reference type",
+            "class C { void m() { boolean b = x instanceof void; } }",
+            "void is not a valid reference type",
         ),
         (
             "class C { void m(void x) {} }",
@@ -725,6 +725,8 @@ fn reference_type_positions_reject_primitives_and_void() {
 
     for src in [
         "class C { int[] x; java.util.List<int[]> y; void m() {} }",
+        "class C { void m() { boolean b = x instanceof int; } }",
+        "class C { void m() { boolean b = x instanceof byte; } }",
         "class C { void m() { boolean b = x instanceof int[]; } }",
         "class C { int.foo(); }",
     ] {

@@ -816,6 +816,7 @@ dependencies = [
  "jux_jdk",
  "jux_manifest",
  "jux_resolver",
+ "jux_vfs",
  "quick-xml",
  "serde",
  "serde_json",
@@ -858,6 +859,16 @@ dependencies = [
  "rustc-hash",
  "smol_str",
  "triomphe",
+]
+
+[[package]]
+name = "jux_vfs"
+version = "1.0.0"
+dependencies = [
+ "dunce",
+ "jux_base",
+ "rustc-hash",
+ "thiserror",
 ]
 
 [[package]]

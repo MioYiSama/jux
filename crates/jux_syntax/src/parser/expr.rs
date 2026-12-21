@@ -93,7 +93,7 @@ impl Parser<'_> {
                         }
                     } else if p.at_pattern_start() {
                         p.parse_pattern();
-                    } else if p.parse_reference_type().is_none() {
+                    } else if p.parse_instanceof_type().is_none() {
                         p.error("expected type or pattern after `instanceof`");
                     }
                     lhs = m.complete(p, SyntaxKind::InstanceofExpr);

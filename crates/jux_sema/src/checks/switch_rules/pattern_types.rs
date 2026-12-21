@@ -40,7 +40,7 @@ impl Check<'_> {
             .compiler_options
             .iter()
             .any(|option| option == "--enable-preview");
-        if pattern && ty_node.kind() == K::PrimitiveType && !(level >= 23 && preview) {
+        if ty_node.kind() == K::PrimitiveType && !(level >= 23 && preview) {
             self.emit(
                 if level >= 23 {
                     "semantic/preview-disabled"

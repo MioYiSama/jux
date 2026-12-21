@@ -342,6 +342,43 @@ pub(super) fn parameter_in_scope(node: &SyntaxNode, name: &str) -> bool {
     parameter_scope(node, name) == Some(false)
 }
 
+fn substitute_type_params(text: &str, substitutions: &[(&str, Option<String>)]) -> Option<String> {
+    let mut result = String::with_capacity(text.len());
+    let mut previous = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if !(ch.is_alphanumeric() || ch == '_' || ch == '$') {
+            result.push(ch);
+            if !ch.is_whitespace() {
+                previous = Some(ch);
+            }
+            continue;
+        }
+        let mut end = start + ch.len_utf8();
+        while let Some(&(index, next)) = chars.peek() {
+            if next.is_alphanumeric() || next == '_' || next == '$' {
+                chars.next();
+                end = index + next.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let token = &text[start..end];
+        let replacement = if previous == Some('.') {
+            None
+        } else {
+            substitutions.iter().find(|(name, _)| *name == token)
+        };
+        match replacement {
+            Some((_, Some(value))) => result.push_str(value),
+            Some((_, None)) => return None,
+            None => result.push_str(token),
+        }
+        previous = token.chars().next_back();
+    }
+    Some(result)
+}
+
 fn generic_class(node: &SyntaxNode) -> bool {
     for owner in node.ancestors().filter(scope_owner) {
         if matches!(
@@ -1832,6 +1869,32 @@ impl Check<'_> {
     fn generic_argument_bounds(&mut self, class: jux_hir::ClassId, arguments: &[SyntaxNode]) {
         let db = self.db;
         let decl = class_members(db, class);
+        let substitutions: Vec<(&str, Option<String>)> = decl
+            .type_params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| {
+                let name = param.split_whitespace().next().unwrap_or_default();
+                let replacement = arguments.get(index).and_then(|value| {
+                    let value = type_node(value)?;
+                    if value.kind() == K::WildcardType
+                        && !value.child_tokens().any(|t| t.kind() == K::ExtendsKw)
+                    {
+                        return None;
+                    }
+                    let text = type_text(&value);
+                    let value_name = type_base_name(&value);
+                    if parameter_in_scope(&value, &value_name) {
+                        return None;
+                    }
+                    Some(match text.strip_prefix("? extends ") {
+                        Some(inner) => inner.trim().to_owned(),
+                        None => text,
+                    })
+                });
+                (name, replacement)
+            })
+            .collect();
         for (param, arg) in decl.type_params.iter().zip(arguments) {
             let wildcard_extends = arg.kind() == K::WildcardType
                 && arg.child_tokens().any(|t| t.kind() == K::ExtendsKw);
@@ -1863,33 +1926,8 @@ impl Check<'_> {
             };
             let scope = self.enclosing_class_id(arg).or(Some(class));
             for bound in bounds.split('&').map(str::trim) {
-                let substituted = decl
-                    .type_params
-                    .iter()
-                    .position(|p| p.split_whitespace().next() == Some(bound));
-                let bound = if let Some(index) = substituted {
-                    let Some(value) = arguments.get(index) else {
-                        continue;
-                    };
-                    let Some(value) = type_node(value) else {
-                        continue;
-                    };
-                    if value.kind() == K::WildcardType
-                        && !value.child_tokens().any(|t| t.kind() == K::ExtendsKw)
-                    {
-                        continue;
-                    }
-                    let text = type_text(&value);
-                    let name = type_base_name(&value);
-                    if parameter_in_scope(&value, &name) {
-                        continue;
-                    }
-                    match text.strip_prefix("? extends ") {
-                        Some(inner) => inner.trim().to_owned(),
-                        None => text,
-                    }
-                } else {
-                    bound.to_owned()
+                let Some(bound) = substitute_type_params(bound, &substitutions) else {
+                    continue;
                 };
                 if self.incompatible_bound(scope, &bound, &actual_text) {
                     self.emit(

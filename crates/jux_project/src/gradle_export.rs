@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::model::{
     DependencyScope, JdkDescriptor, LanguageLevel, ModuleModel, ProjectModel, SearchPathEntry,
-    SourceRoot, SourceRootKind, TestCompilation,
+    SourceRoot, SourceRootKind, TestCompilation, UNOWNED_CLASS_DIRECTORY_MODULE_ID,
 };
 use crate::sync::{self, SyncError};
 use crate::workspace_layout::normalize_path;
@@ -383,10 +383,8 @@ fn entry(
         return None;
     }
     for module in modules {
-        if module
-            .test_output
-            .iter()
-            .any(|output| normalized(output) == path)
+        if let Some(output) = module.test_output.first()
+            && normalized(output) == path
         {
             if test_context && module.id == self_id {
                 return None;
@@ -397,15 +395,41 @@ fn entry(
                 scope: DependencyScope::Test,
             });
         }
-        if module
-            .output
-            .iter()
-            .any(|output| normalized(output) == path)
+        if let Some(output) = module.output.first()
+            && normalized(output) == path
         {
             return Some(SearchPathEntry::ModuleOutput {
                 module_id: module.id.clone(),
                 classes_dir: path,
                 scope: DependencyScope::Compile,
+            });
+        }
+        if module
+            .test_output
+            .iter()
+            .skip(1)
+            .chain(module.output.iter().skip(1))
+            .any(|output| normalized(output) == path)
+        {
+            let (mapped, gap) = sync::search_entry(&path, Path::new(""), None);
+            if matches!(mapped, SearchPathEntry::ModuleOutput { .. }) {
+                gaps.extend(gap);
+                return Some(mapped);
+            }
+            // Gradle exports configured secondary output directories even before compilation
+            // creates them; they remain unowned class directories, not external jars.
+            gaps.push(format!(
+                "directory {} has no representable project ownership",
+                path.display()
+            ));
+            return Some(SearchPathEntry::ModuleOutput {
+                module_id: UNOWNED_CLASS_DIRECTORY_MODULE_ID.into(),
+                classes_dir: path,
+                scope: if test_context {
+                    DependencyScope::Test
+                } else {
+                    DependencyScope::Compile
+                },
             });
         }
     }

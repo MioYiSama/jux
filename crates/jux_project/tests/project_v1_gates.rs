@@ -8,6 +8,7 @@ use jux_project::model::{
     BuildSystemKind, CompletenessStatus, DependencyScope, JdkDescriptor, LanguageLevel,
     ModelCompleteness, ModuleModel, ModuleOutputs, ProjectModel, SCHEMA_VERSION_V0,
     SCHEMA_VERSION_V1, SearchPathEntry, SourceRoot, SourceRootKind, TestCompilation,
+    UNOWNED_CLASS_DIRECTORY_MODULE_ID,
 };
 use jux_project::workspace_layout::{ClasspathMode, compilation_view, module_layout};
 use serde_json::json;
@@ -712,4 +713,43 @@ fn v1_model_without_modules_still_validates_and_writes() {
     let read =
         ProjectModel::from_json_str(std::str::from_utf8(&written).expect("utf8")).expect("read");
     assert_eq!(read, model);
+}
+
+#[test]
+fn v1_accepts_standalone_class_directory_only_as_exact_sentinel() {
+    let temp = tempfile::tempdir().expect("temporary workspace");
+    let root = temp.path();
+    let mut model = valid_model(root, BuildSystemKind::Gradle);
+    model.modules[0]
+        .ordered_classpath
+        .push(SearchPathEntry::ModuleOutput {
+            module_id: UNOWNED_CLASS_DIRECTORY_MODULE_ID.into(),
+            classes_dir: normalized(&root.join("unowned-classes")),
+            scope: DependencyScope::Compile,
+        });
+    let json = serde_json::to_string(&model).expect("v1 serialization");
+    assert!(json.contains("\"module_id\":\"standalone\""), "{json}");
+    let parsed = ProjectModel::from_json_str(&json).expect("standalone v1 model deserializes");
+    parsed
+        .validate()
+        .expect("standalone class directory validates");
+
+    for module_id in ["missing", "standalone#test"] {
+        let mut invalid = model.clone();
+        *invalid.modules[0]
+            .ordered_classpath
+            .last_mut()
+            .expect("standalone entry") = SearchPathEntry::ModuleOutput {
+            module_id: module_id.into(),
+            classes_dir: normalized(&root.join("unowned-classes")),
+            scope: DependencyScope::Compile,
+        };
+        let error = invalid
+            .validate()
+            .expect_err("non-sentinel module ids must be rejected");
+        assert!(
+            error.to_string().contains("unknown classpath module"),
+            "{module_id}: {error}"
+        );
+    }
 }

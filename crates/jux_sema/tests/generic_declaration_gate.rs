@@ -329,6 +329,37 @@ fn generic_bounds_resolve_actual_types_and_parameterized_names() {
 }
 
 #[test]
+fn nested_type_parameter_bounds_are_substituted() {
+    pass(
+        "import java.util.Set; class Outer<T extends java.util.ArrayList<T> & Runnable> { class Inner1<E extends T, U extends Set<? super E>> {} class Inner2 extends Inner1<T, Set<T>> {} }",
+    );
+    pass(
+        "class Pair<X, Y extends java.util.List<X>> {} class C { Pair<String, java.util.List<String>> p; }",
+    );
+    pass(
+        "class Box<T> {} class Pair<X, Y extends Box<X>> {} class C { Pair<String, Box<String>> p; }",
+    );
+    pass(
+        "class Other {} class Box<T> {} class Pair<X, Y extends Box<X>> {} class C { Pair<?, Other> p; }",
+    );
+    pass(
+        "class Other {} class Box<T> {} class Pair<X, Y extends Box<X>> {} class C { Pair<? super String, Other> p; }",
+    );
+    error(
+        "class Other {} class Box<T> {} class Pair<X, Y extends Box<X>> {} class C { Pair<String, «Other»> p; }",
+        "semantic/type-argument-bound",
+    );
+    error(
+        "class Entry {} class Other {} class Pair<E, U extends Entry> {} class C { Pair<String, «Other»> p; }",
+        "semantic/type-argument-bound",
+    );
+    error(
+        "class Outer { static class E {} } class Other {} class Pair<E, U extends Outer.E> {} class C { Pair<String, «Other»> p; }",
+        "semantic/type-argument-bound",
+    );
+}
+
+#[test]
 fn invalid_generic_bound_is_reported_once() {
     use jux_sema::{AnalysisHost, CompilationView};
     use std::sync::Arc;

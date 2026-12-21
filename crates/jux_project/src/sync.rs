@@ -69,7 +69,7 @@ pub(crate) fn search_entry(
     root: &Path,
     owner: Option<&str>,
 ) -> (crate::model::SearchPathEntry, Option<String>) {
-    use crate::model::{DependencyScope, SearchPathEntry};
+    use crate::model::{DependencyScope, SearchPathEntry, UNOWNED_CLASS_DIRECTORY_MODULE_ID};
     let key = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -81,7 +81,9 @@ pub(crate) fn search_entry(
     if key.is_dir() || (!jar && owner.is_some() && !key.is_file()) {
         return (
             SearchPathEntry::ModuleOutput {
-                module_id: owner.unwrap_or("standalone").to_owned(),
+                module_id: owner
+                    .unwrap_or(UNOWNED_CLASS_DIRECTORY_MODULE_ID)
+                    .to_owned(),
                 classes_dir: path.to_path_buf(),
                 scope: DependencyScope::Compile,
             },

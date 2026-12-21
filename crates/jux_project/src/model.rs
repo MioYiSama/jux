@@ -13,6 +13,14 @@ pub const SCHEMA_VERSION_V0: u32 = 0;
 /// The frozen v1 project model schema version.
 pub const SCHEMA_VERSION_V1: u32 = 1;
 
+/// Reserved `module_id` for class directories with no workspace module owner.
+///
+/// Exporters emit this sentinel for class directories that cannot be mapped to a workspace
+/// module and record a completeness gap alongside it; standalone `--classpath` explanations
+/// use the same value. It is not a real module and must match exactly (`#test` suffixes are
+/// not allowed).
+pub const UNOWNED_CLASS_DIRECTORY_MODULE_ID: &str = "standalone";
+
 /// Errors reading or discovering a project model.
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -182,6 +190,9 @@ impl ProjectModel {
             else {
                 continue;
             };
+            if module_id == UNOWNED_CLASS_DIRECTORY_MODULE_ID {
+                continue;
+            }
             let (id, is_test) = module_id
                 .strip_suffix("#test")
                 .map_or((module_id.as_str(), false), |id| (id, true));

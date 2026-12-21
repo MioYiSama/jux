@@ -82,6 +82,7 @@ jobs:
       - name: Compare actual Maven and jux invocations
         env:
           PINNED_SHA: ${{ matrix.sha }}
+          JUX_MAVEN_ALLOW_SHA1: "1"
         run: |
           cd .corpus/maven-parity
           test "$(git rev-parse HEAD)" = "$PINNED_SHA"

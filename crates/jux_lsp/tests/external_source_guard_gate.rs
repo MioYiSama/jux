@@ -50,10 +50,16 @@ fn symlink_cache(fixture: &Fixture, name: &str, real: &Path) -> PathBuf {
 }
 
 fn cache_paths(fixture: &Fixture) -> Vec<PathBuf> {
-    let mut caches = vec![prepare_cache(fixture, "canonical-cache", false)];
+    let canonical = prepare_cache(fixture, "canonical-cache", false);
     #[cfg(unix)]
-    caches.push(prepare_cache(fixture, "linked-cache", true));
-    caches
+    {
+        let linked = prepare_cache(fixture, "linked-cache", true);
+        vec![canonical, linked]
+    }
+    #[cfg(not(unix))]
+    {
+        vec![canonical]
+    }
 }
 
 fn formatting_params(path: &Path) -> Value {

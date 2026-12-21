@@ -378,7 +378,7 @@ fn pattern_features_follow_source_and_preview() {
     use jux_sema::{AnalysisHost, CompilationView};
     use std::sync::Arc;
 
-    let source = "class Example { boolean f(Object o) { return o instanceof int n; } void g(String s) { switch(s) { case null: break; default: break; } } }";
+    let source = "class Example { boolean f(Object o) { return o instanceof int n; } boolean h(Object o) { return o instanceof int; } boolean i(String s) { return s instanceof int; } boolean j(Object x) { return x instanceof byte; } void g(String s) { switch(s) { case null: break; default: break; } } }";
     for (release, preview, primitive_error, null_error) in [
         (17, false, true, true),
         (17, true, true, false),
@@ -402,18 +402,51 @@ fn pattern_features_follow_source_and_preview() {
         let file = host.add_file(module, "Example.java".into(), Arc::from(source));
         let report = host.snapshot().session().check_file(file);
         let primitive_at = source.find("int n").expect("primitive pattern");
+        let bare_at = source
+            .find("o instanceof int;")
+            .expect("primitive type test")
+            + "o instanceof ".len();
+        let string_bare_at = source
+            .find("s instanceof int;")
+            .expect("String primitive test")
+            + "s instanceof ".len();
+        let byte_at = source
+            .find("x instanceof byte;")
+            .expect("byte primitive test")
+            + "x instanceof ".len();
         let null_at = source.find("null").expect("null label");
-        for (at, expected) in [(primitive_at, primitive_error), (null_at, null_error)] {
+        for (at, expected) in [
+            (primitive_at, primitive_error),
+            (bare_at, primitive_error),
+            (string_bare_at, primitive_error),
+            (byte_at, primitive_error),
+            (null_at, null_error),
+        ] {
+            let matching: Vec<_> = report
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.severity == Severity::Error
+                        && d.primary_span.range.to_usize_range().start == at
+                })
+                .collect();
             assert_eq!(
-                report
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.severity == Severity::Error
-                        && d.primary_span.range.to_usize_range().start == at),
+                !matching.is_empty(),
                 expected,
                 "release {release}, preview {preview}: {:?}",
                 report.diagnostics
             );
+            if expected && at != null_at {
+                let code = if release >= 23 {
+                    "semantic/preview-disabled"
+                } else {
+                    "type/primitive-pattern"
+                };
+                assert!(
+                    matching.iter().any(|d| d.code.as_str() == code),
+                    "release {release}, preview {preview}: expected {code}, got {matching:?}"
+                );
+            }
         }
     }
 }

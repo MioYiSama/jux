@@ -155,7 +155,7 @@ v1 不包含 `augmentations`（Lombok/空安全默认等由路径派生）与 `p
 | | `sources_jar`（可选） | 源码归档路径。 |
 | | `scope`（必填） | 依赖作用域。 |
 | | `coordinates`（可选） | 构建系统坐标字符串。 |
-| `module_output` | `module_id`（必填） | 引用的 Workspace 模块 ID；**可为带 `#test` 后缀的测试输出**（见校验规则）。 |
+| `module_output` | `module_id`（必填） | 引用的 Workspace 模块 ID；**可为带 `#test` 后缀的测试输出**（见校验规则）。保留值 `standalone` 表示没有 Workspace 模块归属的类目录（不是真实模块 ID，导出器需同时记录完整性缺口）。 |
 | | `classes_dir`（必填） | 类文件目录。 |
 | | `scope`（必填） | 依赖作用域。 |
 
@@ -165,9 +165,9 @@ v1 不包含 `augmentations`（Lombok/空安全默认等由路径派生）与 `p
 
 #### `ModuleOutput` 校验
 
-- 所有 `ModuleOutput.module_id` 必须引用 `modules` 中存在的模块（带 `#test` 后缀时引用对应基础模块的测试输出）。
-- 若 `module_id` 以 `#test` 结尾，`classes_dir` 必须等于目标模块的 `output_dirs.test`；否则必须等于目标模块的 `output_dirs.main`。v1 在校验时比较规范化路径。
-- 校验覆盖主模块与测试视图的 `ordered_classpath`、`ordered_modulepath`、`ordered_upgrade_modulepath`、`ordered_processor_path` 以及 `boot_classpath`；任意未知模块或目录不匹配都会导致整个模型校验失败。
+- 所有 `ModuleOutput.module_id` 必须引用 `modules` 中存在的模块（带 `#test` 后缀时引用对应基础模块的测试输出），唯一例外是保留值 `standalone`：它表示没有 Workspace 模块归属的类目录（例如手动添加的类路径目录或散落的 `directory.jar`），不是真实模块 ID。导出器使用 `standalone` 时必须同时在 `completeness.gaps` 中记录缺口；独立的 `--classpath` 查询也使用它。`standalone` 必须精确匹配，`standalone#test` 仍按未知模块拒绝。
+- 若 `module_id` 以 `#test` 结尾，`classes_dir` 必须等于目标模块的 `output_dirs.test`；否则必须等于目标模块的 `output_dirs.main`。v1 在校验时比较规范化路径。`standalone` 不参与模块查找与 `output_dirs` 目录校验。
+- 校验覆盖主模块与测试视图的 `ordered_classpath`、`ordered_modulepath`、`ordered_upgrade_modulepath`、`ordered_processor_path` 以及 `boot_classpath`；除保留值 `standalone` 外，任意未知模块或目录不匹配都会导致整个模型校验失败。
 - 测试 `ordered_classpath` 不应把本模块自己的 `output_dirs.test` 当作依赖；引用本模块主输出时使用不带后缀的基础模块 ID（`module_id = 本模块 id`，`classes_dir = output_dirs.main`）。
 - Workspace 模块 ID 不得以 `#test` 结尾；测试视图模块 ID 固定为 `{module.id}#test`。
 
@@ -263,9 +263,9 @@ v1 不包含 `augmentations`（Lombok/空安全默认等由路径派生）与 `p
 6. **保持顺序**：`ordered_classpath`、`ordered_modulepath`、`ordered_upgrade_modulepath`、`ordered_processor_path` 以及 `boot_classpath` 必须按实际编译器顺序输出；角色之间不可混用。同一角色内 `external_jar` 与 `module_output` 可以交错。
 7. **`SearchPathEntry` 细节**：
    - `external_jar` 必填 `jar`、`logical_filename`、`scope`；`sha256` 使用 64 位小写十六进制（不带 `sha256:` 前缀）；可选 `sources_jar`、`coordinates`；
-   - `module_output` 必填 `module_id`、`classes_dir`、`scope`，且 `classes_dir` 必须与目标模块对应的 `output_dirs.main`/`output_dirs.test` 一致（规范化后比较）。
+   - `module_output` 必填 `module_id`、`classes_dir`、`scope`；除保留值 `standalone` 外，`classes_dir` 必须与目标模块对应的 `output_dirs.main`/`output_dirs.test` 一致（规范化后比较）。
 8. **完整性诚实**：只要存在动态源码、未建模依赖、缺失生成根或无法求值的配置，必须设 `completeness.status = "partial"` 并在 `gaps` 中给出 `kind`、`module_id`、`source`、`detail`。不要输出没有缺口的 `complete` 来掩盖未知。
-9. **校验方式**：jux 在读取模型时（`lsp --project`、`check --project`、`explain --project`、`metadata --project`）调用 `ProjectModel::validate()`；也可以通过 `jux metadata --project jux-project.json --format-version 1` 验证并重新输出。校验会检查 `schema_version`、模块 `#test` 后缀保留、JDK 引用与 feature 下限、语言级别下限、生成根一致性、`ModuleOutput` 的模块引用与目录匹配。
+9. **校验方式**：jux 在读取模型时（`lsp --project`、`check --project`、`explain --project`、`metadata --project`）调用 `ProjectModel::validate()`；也可以通过 `jux metadata --project jux-project.json --format-version 1` 验证并重新输出。校验会检查 `schema_version`、模块 `#test` 后缀保留、JDK 引用与 feature 下限、语言级别下限、生成根一致性、`ModuleOutput` 的模块引用与目录匹配（保留值 `standalone` 除外）。
 
 ## v0 投影与迁移
 

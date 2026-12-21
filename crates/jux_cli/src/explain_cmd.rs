@@ -13,7 +13,7 @@ use jux_classfile::cache::PhysicalArchiveCache;
 use jux_project::{
     discover,
     explain::{Candidate, ExplainOptions, Explanation, Origin, SearchRole, explain_symbol},
-    model::{DependencyScope, SearchPathEntry},
+    model::{DependencyScope, SearchPathEntry, UNOWNED_CLASS_DIRECTORY_MODULE_ID},
     sync,
 };
 
@@ -121,7 +121,7 @@ fn path_entry(cwd: &Path, entry: &Path) -> Result<SearchPathEntry> {
     let path = cwd.join(entry);
     if path.is_dir() {
         return Ok(SearchPathEntry::ModuleOutput {
-            module_id: "standalone".into(),
+            module_id: UNOWNED_CLASS_DIRECTORY_MODULE_ID.into(),
             classes_dir: path,
             scope: DependencyScope::Compile,
         });
