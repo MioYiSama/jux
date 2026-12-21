@@ -62,6 +62,14 @@ fn error_counts(diagnostics: &[Diagnostic]) -> (usize, usize) {
     (syntax, semantic)
 }
 
+fn improves_counts(candidate: (usize, usize), best: (usize, usize)) -> bool {
+    candidate.0 < best.0 || (candidate.0 == best.0 && candidate.1 < best.1)
+}
+
+fn improves_parse(errors: usize, best_errors: usize) -> bool {
+    errors < best_errors
+}
+
 fn semantic_diagnostics(
     engine: &LintEngine,
     host: &jux_sema::AnalysisHost,
@@ -136,6 +144,7 @@ impl LintEngine {
             }
             let mut accepted = Vec::new();
             let mut best = None;
+            let mut best_counts = baseline;
             for edits in std::iter::once(all).chain(selected) {
                 let old_len = accepted.len();
                 if old_len != 0
@@ -157,10 +166,14 @@ impl LintEngine {
                 host.update_file(file_id, std::sync::Arc::from(next.as_str()));
                 let result = semantic_diagnostics(self, host, file_id);
                 let counts = error_counts(&result.1);
-                if counts.0 <= baseline.0 && counts.1 <= baseline.1 {
-                    best = Some(result);
-                    if old_len == 0 && accepted.len() > 1 {
-                        break;
+                let no_worse = counts.0 <= baseline.0 && counts.1 <= baseline.1;
+                if no_worse {
+                    if best.is_none() || improves_counts(counts, best_counts) {
+                        best_counts = counts;
+                        best = Some(result);
+                        if old_len == 0 && accepted.len() > 1 {
+                            break;
+                        }
                     }
                 } else {
                     accepted.truncate(old_len);
@@ -227,20 +240,25 @@ impl LintEngine {
                 };
             }
             let baseline = parsed.errors().len();
-            let next = candidate(&source, &all, baseline, session).or_else(|| {
-                let mut accepted = Vec::new();
-                let mut result = None;
-                for edits in selected {
-                    let old_len = accepted.len();
-                    accepted.extend(edits);
-                    if let Some(next) = candidate(&source, &accepted, baseline, session) {
-                        result = Some(next);
-                    } else {
-                        accepted.truncate(old_len);
+            let mut best = candidate(&source, &all, baseline, session);
+            let mut best_errors = best
+                .as_ref()
+                .map_or(usize::MAX, |value| value.1.errors().len());
+            let mut accepted = Vec::new();
+            for edits in selected {
+                let old_len = accepted.len();
+                accepted.extend(edits);
+                if let Some(next) = candidate(&source, &accepted, baseline, session) {
+                    let errors = next.1.errors().len();
+                    if improves_parse(errors, best_errors) {
+                        best_errors = errors;
+                        best = Some(next);
                     }
+                } else {
+                    accepted.truncate(old_len);
                 }
-                result
-            });
+            }
+            let next = best;
             let Some((next, next_parsed)) = next else {
                 return FixResult {
                     source,
@@ -261,5 +279,39 @@ impl LintEngine {
             source,
             diagnostics,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_selection_keeps_first_strictly_best_counts() {
+        let baseline = (1, 1);
+        let mut best = None;
+        let mut best_counts = baseline;
+        for counts in [(0, 0), (1, 1), (0, 0)] {
+            let no_worse = counts.0 <= baseline.0 && counts.1 <= baseline.1;
+            if no_worse && (best.is_none() || improves_counts(counts, best_counts)) {
+                best_counts = counts;
+                best = Some(counts);
+            }
+        }
+        assert_eq!(best, Some((0, 0)));
+    }
+
+    #[test]
+    fn parse_selection_keeps_first_strictly_best_count() {
+        let mut best_errors = usize::MAX;
+        let mut chosen = None;
+        for (candidate, errors) in [(0, 1), (1, 0), (2, 1)] {
+            if improves_parse(errors, best_errors) {
+                best_errors = errors;
+                chosen = Some(candidate);
+            }
+        }
+        assert_eq!(chosen, Some(1));
+        assert_eq!(best_errors, 0);
     }
 }

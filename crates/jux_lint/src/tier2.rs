@@ -178,6 +178,68 @@ mod tests {
     }
 
     #[test]
+    fn semantic_keeps_import_rules() {
+        let source = "package p; import java.lang.String; import p.A; class B { String s; A a; }";
+        let file_id = jux_base::FileId::new(0);
+        let engine = crate::LintEngine::new(&LintConfig::default());
+        let report = FileSemanticReport {
+            file_id,
+            parse: jux_syntax::parse(source, jux_syntax::ParseMode::Full),
+            diagnostics: Vec::new(),
+            imports: Vec::new(),
+            equals_hashcode_satisfied: Vec::new(),
+        };
+        let diagnostics = engine.lint_with_semantic(&report, source, file_id);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == "style/java-lang-import")
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == "style/same-package-import")
+        );
+    }
+
+    #[test]
+    fn syntax_equals_survives_when_semantic_rule_disabled() {
+        let source = "class A { public boolean equals(Object other) { return true; } }";
+        let file_id = jux_base::FileId::new(0);
+        let report = FileSemanticReport {
+            file_id,
+            parse: jux_syntax::parse(source, jux_syntax::ParseMode::Full),
+            diagnostics: vec![Diagnostic::new(
+                "correctness/equals-hashcode-mismatch",
+                Severity::Warning,
+                "missing hashCode",
+                FileSpan::new(file_id, Utf8Range::empty(Utf8Offset::ZERO)),
+            )],
+            imports: Vec::new(),
+            equals_hashcode_satisfied: Vec::new(),
+        };
+        let default = crate::LintEngine::new(&LintConfig::default());
+        assert!(
+            !default
+                .lint_with_semantic(&report, source, file_id)
+                .iter()
+                .any(|d| d.code.as_str() == "suspicious/equals-without-hashcode")
+        );
+        let mut config = LintConfig::default();
+        config.rules.insert(
+            "correctness/equals-hashcode-mismatch".to_owned(),
+            crate::RuleSetting::Level(crate::RuleLevel::Allow),
+        );
+        let disabled = crate::LintEngine::new(&config);
+        assert!(
+            disabled
+                .lint_with_semantic(&report, source, file_id)
+                .iter()
+                .any(|d| d.code.as_str() == "suspicious/equals-without-hashcode")
+        );
+    }
+
+    #[test]
     fn semantic_equals_does_not_duplicate_syntax_rule() {
         let source = "class A { public boolean equals(Object other) { return true; } }";
         let file_id = jux_base::FileId::new(0);

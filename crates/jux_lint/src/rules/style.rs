@@ -58,7 +58,7 @@ pub(super) fn check(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
         }
         K::MethodDecl => {
             if let Some(name) = method_name(node)
-                && !valid_name(&name, false)
+                && !valid_name(&name, false, false)
             {
                 ctx.emit(
                     "style/member-and-local-naming-convention",
@@ -132,8 +132,33 @@ fn variable(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
         );
     }
     if let Some(name) = node.child_tokens().find(|t| t.kind() == K::Ident) {
-        naming(&name, false, ctx);
+        naming(&name, false, is_constant(node), ctx);
     }
+}
+
+fn is_constant(node: &SyntaxNode) -> bool {
+    if node.kind() != K::VarDeclarator {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() != K::FieldDecl {
+        return false;
+    }
+    let Some(modifiers) = parent.children().find(|child| child.kind() == K::Modifiers) else {
+        return false;
+    };
+    let mut is_static = false;
+    let mut is_final = false;
+    for token in modifiers.child_tokens() {
+        match token.kind() {
+            K::StaticKw => is_static = true,
+            K::FinalKw => is_final = true,
+            _ => {}
+        }
+    }
+    is_static && is_final
 }
 
 fn type_declaration(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
@@ -145,7 +170,7 @@ fn type_declaration(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
         ) {
             after_keyword = true;
         } else if after_keyword && t.kind() == K::Ident {
-            naming(&t, true, ctx);
+            naming(&t, true, false, ctx);
             break;
         }
     }
@@ -534,18 +559,20 @@ fn boolean(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     );
 }
 
-fn valid_name(name: &str, upper: bool) -> bool {
+fn valid_name(name: &str, upper: bool, constant: bool) -> bool {
     let Some(first) = name.chars().next() else {
         return true;
     };
     if upper {
         first.is_uppercase()
     } else {
-        first.is_lowercase() || first == '_' || name.chars().all(|c| !c.is_lowercase())
+        first.is_lowercase()
+            || first == '_'
+            || (constant && name.chars().all(|c| !c.is_lowercase()))
     }
 }
-fn naming(tok: &jux_syntax::SyntaxToken, upper: bool, ctx: &mut LintContext<'_>) {
-    if !valid_name(tok.text(), upper) {
+fn naming(tok: &jux_syntax::SyntaxToken, upper: bool, constant: bool, ctx: &mut LintContext<'_>) {
+    if !valid_name(tok.text(), upper, constant) {
         let code = if upper {
             "style/type-naming-convention"
         } else {

@@ -105,14 +105,12 @@ impl LintEngine {
         source: &str,
         file_id: FileId,
     ) -> Vec<Diagnostic> {
+        let replace_equals = self
+            .active
+            .contains_key("correctness/equals-hashcode-mismatch");
         let mut diagnostics = self.lint_parsed(file_id, source, &report.parse);
         diagnostics.retain(|diagnostic| {
-            !matches!(
-                diagnostic.code.as_str(),
-                "suspicious/equals-without-hashcode"
-                    | "style/java-lang-import"
-                    | "style/same-package-import"
-            )
+            !(replace_equals && diagnostic.code.as_str() == "suspicious/equals-without-hashcode")
         });
         diagnostics
     }

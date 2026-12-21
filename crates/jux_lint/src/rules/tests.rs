@@ -401,3 +401,29 @@ fn every_rule_has_positive_and_negative_examples() {
         );
     }
 }
+
+#[test]
+fn all_caps_names_require_constant_fields() {
+    let code = "style/member-and-local-naming-convention";
+    for source in [
+        "class A { void FOO() {} }",
+        "class A { int X = 1; }",
+        "class A { static int X = 1; }",
+        "class A { final int X = 1; }",
+        "class A { void f() { int X = 1; } }",
+        "class A { void f(int X) {} }",
+    ] {
+        assert!(has(code, source), "{source}");
+    }
+    for source in [
+        "class A { void foo() {} }",
+        "class A { int x = 1; }",
+        "class A { static final int MAX = 1; }",
+        "class A { static final int MAX = 1, MIN = 0; }",
+        "class A { final static String DEFAULT_NAME = \"x\"; }",
+    ] {
+        assert!(!has(code, source), "{source}");
+    }
+    assert!(has("style/type-naming-convention", "class lower {}"));
+    assert!(!has("style/type-naming-convention", "class Upper {}"));
+}

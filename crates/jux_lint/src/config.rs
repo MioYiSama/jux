@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Per-rule severity and optional numeric threshold.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum RuleSetting {
     /// Severity shorthand.
@@ -19,6 +19,33 @@ pub enum RuleSetting {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max: Option<usize>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RuleSettingDe {
+    Level(RuleLevel),
+    Options(RuleOptions),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleOptions {
+    level: RuleLevel,
+    #[serde(default)]
+    max: Option<usize>,
+}
+
+impl<'de> Deserialize<'de> for RuleSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match RuleSettingDe::deserialize(deserializer)? {
+            RuleSettingDe::Level(level) => Self::Level(level),
+            RuleSettingDe::Options(RuleOptions { level, max }) => Self::Options { level, max },
+        })
+    }
 }
 
 impl RuleSetting {
@@ -133,4 +160,36 @@ fn matches_selector(selector: &str, meta: &RuleMeta) -> bool {
             .code
             .split_once('/')
             .is_some_and(|(category, _)| selector == category)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_settings_accept_tables_and_strings() {
+        let config = LintConfig::from_toml(
+            "[lint.rules]\n'correctness/self-comparison' = { level = 'warn', max = 2 }\n'suspicious/lowercase-long-suffix' = 'error'\n",
+        )
+        .expect("valid rule settings");
+        let comparison = &config.rules["correctness/self-comparison"];
+        assert_eq!(comparison.level(), RuleLevel::Warn);
+        assert_eq!(comparison.max(), Some(2));
+        let suffix = &config.rules["suspicious/lowercase-long-suffix"];
+        assert_eq!(suffix.level(), RuleLevel::Error);
+        assert_eq!(suffix.max(), None);
+    }
+
+    #[test]
+    fn rule_settings_reject_unknown_and_missing_keys() {
+        for rules in [
+            "'correctness/self-comparison' = { level = 'warn', max_value = 2 }",
+            "'correctness/self-comparison' = { level = 'warn', typo = 1 }",
+            "'correctness/self-comparison' = { max = 2 }",
+        ] {
+            let text = format!("[lint.rules]\n{rules}\n");
+            let error = LintConfig::from_toml(&text).expect_err("malformed rule setting must fail");
+            assert!(matches!(error, ConfigError::Toml(_)), "{text}: {error}");
+        }
+    }
 }
