@@ -509,13 +509,28 @@ fn conditional_profile_cli_warning() -> io::Result<()> {
         "{stderr}"
     );
     assert!(!root.join("jux.toml").exists());
-    fs::write(root.join("jux.toml"), "# retained comment\n")?;
+    fs::write(
+        root.join("jux.toml"),
+        "# retained comment\n[compile]\nencoding = \"UTF-16\" # retained encoding\n[test]\npure = true\n",
+    )?;
     let actual = output(jux(root).args(["migrate", "--from", "maven"]), 0);
     let actual_stderr = String::from_utf8_lossy(&actual.stderr);
     assert_eq!(stderr, actual_stderr);
     let manifest = fs::read_to_string(root.join("jux.toml"))?;
     assert!(manifest.contains("# retained comment"));
+    assert!(manifest.contains("# retained encoding"));
     let _: toml::Value = toml::from_str(&manifest).expect("parse manifest");
+    let workspace = jux_manifest::LoadedWorkspace::load(root).expect("load migrated workspace");
+    assert_eq!(workspace.manifest.compile.encoding, "UTF-16");
+    assert!(workspace.manifest.test.pure);
+    assert_eq!(
+        workspace
+            .manifest
+            .package
+            .as_ref()
+            .and_then(|package| package.name.as_deref()),
+        Some("profile")
+    );
     Ok(())
 }
 
