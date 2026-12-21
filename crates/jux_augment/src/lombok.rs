@@ -170,18 +170,21 @@ fn configured_name<'a>(field: &'a str, prefixes: &[String]) -> Option<&'a str> {
     if prefixes.is_empty() {
         return Some(field);
     }
-    prefixes.iter().find_map(|prefix| {
-        let rest = field.strip_prefix(prefix)?;
+    for prefix in prefixes {
+        let Some(rest) = field.strip_prefix(prefix) else {
+            continue;
+        };
         if rest.is_empty() {
             return None;
         }
         if prefix.chars().last().is_some_and(char::is_alphabetic)
             && rest.chars().next().is_some_and(char::is_lowercase)
         {
-            return None;
+            continue;
         }
-        Some(rest)
-    })
+        return Some(rest);
+    }
+    Some(field)
 }
 fn accessor_prefixes(text: &str) -> Option<Vec<String>> {
     let args = text.split_once('(')?.1.rsplit_once(')')?.0;

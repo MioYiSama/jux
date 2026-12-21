@@ -97,12 +97,126 @@ impl AugmentedClass {
                     .params
                     .iter()
                     .zip(&method.params)
-                    .all(|(a, b)| a.ty == b.ty)
+                    .all(|(a, b)| normalized_param_type(a) == normalized_param_type(b))
         }) {
             self.declaration.methods.push(method);
             self.method_origins.push(Some(origin));
         }
     }
+}
+
+/// Strips type-use annotations, including annotation arguments, from a type spelling.
+fn strip_type_annotations(text: &str) -> String {
+    let mut chars = text.chars().peekable();
+    let mut result = String::with_capacity(text.len());
+    while let Some(ch) = chars.next() {
+        if ch != '@' {
+            result.push(ch);
+            continue;
+        }
+        while chars
+            .peek()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(*c, '_' | '$' | '.'))
+        {
+            chars.next();
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'(') {
+            let mut depth = 0usize;
+            let mut quote = None;
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if let Some(delimiter) = quote {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == delimiter {
+                        quote = None;
+                    }
+                } else if matches!(c, '\'' | '"') {
+                    quote = Some(c);
+                } else if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        result.push(' ');
+    }
+    result
+}
+
+/// Canonicalizes a type spelling for Java overload identity.
+///
+/// Whitespace, annotations, simple `java.lang.` qualifiers, and varargs spelling are
+/// ignored; parameter names and annotations are compared separately or not at all.
+fn normalize_type(ty: &str) -> String {
+    let stripped = strip_type_annotations(ty);
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut result = String::with_capacity(stripped.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' || ch == '$' {
+            let start = index;
+            while index < chars.len()
+                && (chars[index].is_alphanumeric() || chars[index] == '_' || chars[index] == '$')
+            {
+                index += 1;
+            }
+            while index + 1 < chars.len()
+                && chars[index] == '.'
+                && (chars[index + 1].is_alphabetic()
+                    || chars[index + 1] == '_'
+                    || chars[index + 1] == '$')
+            {
+                index += 1;
+                while index < chars.len()
+                    && (chars[index].is_alphanumeric()
+                        || chars[index] == '_'
+                        || chars[index] == '$')
+                {
+                    index += 1;
+                }
+            }
+            let word: String = chars[start..index].iter().collect();
+            if let Some(rest) = word.strip_prefix("java.lang.")
+                && !rest.contains('.')
+            {
+                result.push_str(rest);
+            } else {
+                result.push_str(&word);
+            }
+            continue;
+        }
+        if ch == '.' && chars.get(index + 1) == Some(&'.') && chars.get(index + 2) == Some(&'.') {
+            result.push_str("[]");
+            index += 3;
+            continue;
+        }
+        result.push(ch);
+        index += 1;
+    }
+    result
+}
+
+fn normalized_param_type(param: &jux_stub::ParamShape) -> String {
+    let mut normalized = normalize_type(&param.ty);
+    if param.varargs {
+        normalized.push_str("[]");
+    }
+    normalized
 }
 
 /// Returns source and generated members with origin and nested-type information.

@@ -99,7 +99,9 @@ impl Mapping {
         match name {
             "LineLength" | "Indentation" | "FileTabCharacter" => {
                 let complete = self.format_options(module, name);
-                note(&mut self.covered, &module.name);
+                if complete {
+                    note(&mut self.covered, &module.name);
+                }
                 (true, complete)
             }
             "ImportOrder" | "CustomImportOrder" => {
@@ -113,8 +115,11 @@ impl Mapping {
             }
             "WhitespaceAround" | "WhitespaceAfter" | "NoWhitespaceBefore" | "NoWhitespaceAfter"
             | "LeftCurly" | "RightCurly" | "NewlineAtEndOfFile" => {
-                note(&mut self.covered, &module.name);
-                (true, module.properties.keys().all(|key| key == "severity"))
+                let complete = module.properties.keys().all(|key| key == "severity");
+                if complete {
+                    note(&mut self.covered, &module.name);
+                }
+                (true, complete)
             }
             _ => (false, true),
         }
@@ -143,7 +148,7 @@ impl Mapping {
             self.fmt
                 .insert("continuation-indent-width".into(), Value::Integer(4));
         }
-        let mut complete = name == "LineLength";
+        let mut complete = matches!(name, "LineLength" | "Indentation" | "FileTabCharacter");
         for (source, target) in properties {
             if let Some(value) = prop(module, source) {
                 if let Ok(number) = value.parse::<i64>()

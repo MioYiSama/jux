@@ -48,14 +48,14 @@ fn reactor_preserves_comments_and_maps_local_dependencies_and_compiler() {
       <build><sourceDirectory>custom/java</sourceDirectory><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><parameters>true</parameters><compilerArgs><arg>-Xlint</arg></compilerArgs><annotationProcessorPaths><path><groupId>ext</groupId><artifactId>processor</artifactId><version>3</version></path></annotationProcessorPaths></configuration></plugin><plugin><groupId>org.example</groupId><artifactId>special-plugin</artifactId></plugin></plugins></build>
       </project>",
     );
-    let existing =
-        "# keep this comment\n[fmt]\nline-width = 88 # keep width\n[toolchain]\njava = \"21\"\n";
+    let existing = "# keep this comment\n[fmt]\nline-width = 88 # keep width\n# keep toolchain\n[toolchain]\njava = \"21\"\n[other]\nvalue = 42\n";
     write(root, "app/jux.toml", existing);
     let plan = migrate_maven_workspace(&root.join("pom.xml")).expect("migration");
     assert_eq!(plan.files.len(), 3);
     assert_eq!(plan.files[2].original.as_deref(), Some(existing));
     assert!(plan.files[2].content.contains("# keep this comment"));
     assert!(plan.files[2].content.contains("# keep width"));
+    assert!(plan.files[2].content.contains("# keep toolchain"));
     assert_eq!(
         fs::read_to_string(root.join("app/jux.toml")).expect("original"),
         existing
@@ -121,6 +121,7 @@ fn reactor_preserves_comments_and_maps_local_dependencies_and_compiler() {
             )
     }));
     assert_eq!(app["toolchain"]["java"].as_str(), Some("21"));
+    assert_eq!(app["other"]["value"].as_integer(), Some(42));
     assert!(
         plan.unmapped_plugins
             .iter()
@@ -355,4 +356,42 @@ fn maven_source_directory_outside_root_is_rejected() {
         .expect_err("source directory outside the migration root must be rejected")
         .to_string();
     assert!(error.contains("escapes"), "{error}");
+}
+
+#[test]
+fn maven_toolchain_plugin_sets_jdk_without_existing_manifest() {
+    let dir = TempDir::new().expect("temporary directory");
+    write(
+        dir.path(),
+        "pom.xml",
+        r"<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>app</artifactId><version>1</version>
+      <properties><maven.compiler.release>17</maven.compiler.release></properties>
+      <build><plugins><plugin><artifactId>maven-toolchains-plugin</artifactId><executions><execution><configuration><toolchains><jdk><version>17</version><vendor>temurin</vendor></jdk></toolchains></configuration></execution></executions></plugin></plugins></build></project>",
+    );
+    assert!(
+        !dir.path().join("jux.toml").exists(),
+        "source POM must not pre-seed toolchain configuration"
+    );
+    let plan = migrate_maven_workspace(&dir.path().join("pom.xml")).expect("migration");
+    assert_eq!(plan.files.len(), 1);
+    let manifest: Value = toml::from_str(&plan.files[0].content).expect("manifest");
+    assert_eq!(manifest["compile"]["release"].as_str(), Some("17"));
+    assert_eq!(manifest["toolchain"]["java"].as_str(), Some("17"));
+    assert_eq!(manifest["toolchain"]["vendor"].as_str(), Some("temurin"));
+}
+
+#[test]
+fn compiler_release_only_does_not_invent_toolchain() {
+    let dir = TempDir::new().expect("temporary directory");
+    write(
+        dir.path(),
+        "pom.xml",
+        r"<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>app</artifactId><version>1</version>
+      <properties><maven.compiler.release>17</maven.compiler.release></properties></project>",
+    );
+    let plan = migrate_maven_workspace(&dir.path().join("pom.xml")).expect("migration");
+    let manifest: Value = toml::from_str(&plan.files[0].content).expect("manifest");
+    assert_eq!(manifest["compile"]["release"].as_str(), Some("17"));
+    assert!(manifest.get("toolchain").is_none());
+    assert!(manifest["workspace"].get("toolchain").is_none());
 }
