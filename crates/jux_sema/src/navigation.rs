@@ -217,8 +217,28 @@ impl AnalysisSession<'_> {
                     (i.path.rsplit('.').next() == Some(name)).then(|| i.path.clone())
                 }
             })
-            .chain([format!("java.lang.{name}"), name.to_owned()])
         {
+            if let Some((binary, _)) = binary_declaration(db, view, &path) {
+                return Some(Symbol::Bytecode(BytecodeId::new(
+                    db,
+                    view,
+                    binary,
+                    None::<String>,
+                )));
+            }
+        }
+        let package = shape.package.as_deref().unwrap_or("");
+        if !package.is_empty()
+            && let Some((binary, _)) = binary_declaration(db, view, &format!("{package}.{name}"))
+        {
+            return Some(Symbol::Bytecode(BytecodeId::new(
+                db,
+                view,
+                binary,
+                None::<String>,
+            )));
+        }
+        for path in [format!("java.lang.{name}"), name.to_owned()] {
             if let Some((binary, _)) = binary_declaration(db, view, &path) {
                 return Some(Symbol::Bytecode(BytecodeId::new(
                     db,

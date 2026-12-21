@@ -8,7 +8,7 @@ use jux_db::{CompilationView, SourceDatabase, file_decl_shape, file_source_map};
 use jux_hir::{BodyHir, BodyId, bytecode_class_data, lower_body_hir};
 use jux_stub::{BodyAnchor, DeclSourceMap, FileDeclShape, TypeDeclShape};
 use jux_syntax::{
-    Parse, SyntaxKind,
+    Parse, SyntaxKind, SyntaxNode,
     ast::{self, AstNode},
 };
 use jux_types::{BodyInferenceResult, infer_body};
@@ -137,57 +137,24 @@ impl AnalysisSession<'_> {
                     .map(|param| (param.name.clone(), param.ty.clone())),
             );
         }
-        for node in hir.root.descendants().filter(|node| {
-            node.kind() == SyntaxKind::LocalVarDeclStmt
-                && node.text_range().start().as_u32() < relative
-        }) {
-            if !node
-                .ancestors()
-                .filter(|ancestor| ancestor.kind() == SyntaxKind::Block)
-                .all(|block| block.text_range().end().as_u32() >= relative)
-            {
-                continue;
-            }
-            let ty = node
-                .children()
-                .find(|child| {
-                    matches!(
-                        child.kind(),
-                        SyntaxKind::PrimitiveType
-                            | SyntaxKind::ClassType
-                            | SyntaxKind::ArrayType
-                            | SyntaxKind::VarType
-                    )
-                })
-                .map_or_else(String::new, |child| {
-                    child.to_full_string().trim().to_owned()
-                });
-            for decl in node.children().filter(|child| {
-                child.kind() == SyntaxKind::VarDeclarator
-                    && child.text_range().start().as_u32() < relative
-            }) {
-                if let Some(name) = decl
-                    .child_tokens()
-                    .find(|token| token.kind() == SyntaxKind::Ident)
-                {
-                    let inferred = if ty == "var" {
-                        decl.children()
-                            .find(|child| ast::Expr::can_cast(child.kind()))
-                            .and_then(|initializer| {
-                                inference
-                                    .expr_types
-                                    .iter()
-                                    .rev()
-                                    .find(|(range, _, _)| *range == initializer.text_range())
-                                    .map(|(_, ty, _)| ty.clone())
-                            })
-                            .unwrap_or_else(|| ty.clone())
-                    } else {
-                        ty.clone()
-                    };
-                    locals.retain(|(existing, _)| existing != name.text());
-                    locals.push((name.text().to_string(), inferred));
+        for node in hir.root.descendants() {
+            match node.kind() {
+                SyntaxKind::LocalVarDeclStmt => {
+                    collect_block_declaration(&mut locals, &node, inference, relative);
                 }
+                SyntaxKind::ForInit => {
+                    collect_for_init(&mut locals, &node, inference, relative);
+                }
+                SyntaxKind::EnhancedForStmt => {
+                    collect_enhanced_for(&mut locals, &node, relative);
+                }
+                SyntaxKind::CatchParam => {
+                    collect_catch_param(&mut locals, &node, relative);
+                }
+                SyntaxKind::LambdaParam => {
+                    collect_lambda_param(&mut locals, &node, inference, relative);
+                }
+                _ => {}
             }
         }
         locals
@@ -440,5 +407,209 @@ impl AnalysisSession<'_> {
             bytes,
             shape,
         })
+    }
+}
+
+fn is_local_type_node(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::PrimitiveType
+            | SyntaxKind::ClassType
+            | SyntaxKind::ArrayType
+            | SyntaxKind::VarType
+    )
+}
+
+fn declaration_type(node: &SyntaxNode) -> Option<String> {
+    node.children()
+        .find(|child| is_local_type_node(child.kind()))
+        .map(|child| child.to_full_string().trim().to_owned())
+}
+
+fn scope_owner(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.ancestors().skip(1).find(|ancestor| {
+        matches!(
+            ancestor.kind(),
+            SyntaxKind::Block
+                | SyntaxKind::ForStmt
+                | SyntaxKind::EnhancedForStmt
+                | SyntaxKind::CatchClause
+                | SyntaxKind::LambdaExpr
+                | SyntaxKind::MethodDecl
+                | SyntaxKind::ConstructorDecl
+                | SyntaxKind::ClassBody
+        )
+    })
+}
+
+fn push_local(locals: &mut Vec<(String, String)>, name: &str, ty: String) {
+    locals.retain(|(existing, _)| existing != name);
+    locals.push((name.to_string(), ty));
+}
+
+fn collect_declarators(
+    locals: &mut Vec<(String, String)>,
+    node: &SyntaxNode,
+    ty: &str,
+    inference: &BodyInferenceResult,
+    relative: u32,
+) {
+    for decl in node.children().filter(|child| {
+        child.kind() == SyntaxKind::VarDeclarator && child.text_range().start().as_u32() < relative
+    }) {
+        let Some(name) = decl
+            .child_tokens()
+            .find(|token| token.kind() == SyntaxKind::Ident)
+        else {
+            continue;
+        };
+        let inferred = if ty == "var" {
+            decl.children()
+                .find(|child| ast::Expr::can_cast(child.kind()))
+                .and_then(|initializer| {
+                    inference
+                        .expr_types
+                        .iter()
+                        .rev()
+                        .find(|(range, _, _)| *range == initializer.text_range())
+                        .map(|(_, ty, _)| ty.clone())
+                })
+                .unwrap_or_else(|| ty.to_owned())
+        } else {
+            ty.to_owned()
+        };
+        push_local(locals, name.text(), inferred);
+    }
+}
+
+fn collect_block_declaration(
+    locals: &mut Vec<(String, String)>,
+    node: &SyntaxNode,
+    inference: &BodyInferenceResult,
+    relative: u32,
+) {
+    let Some(owner) = scope_owner(node) else {
+        return;
+    };
+    if node.text_range().start().as_u32() >= relative
+        || relative > owner.text_range().end().as_u32()
+    {
+        return;
+    }
+    let ty = declaration_type(node).unwrap_or_default();
+    collect_declarators(locals, node, &ty, inference, relative);
+}
+
+fn collect_for_init(
+    locals: &mut Vec<(String, String)>,
+    node: &SyntaxNode,
+    inference: &BodyInferenceResult,
+    relative: u32,
+) {
+    let Some(owner) = scope_owner(node) else {
+        return;
+    };
+    if relative > owner.text_range().end().as_u32()
+        || !node
+            .children()
+            .any(|child| child.kind() == SyntaxKind::VarDeclarator)
+    {
+        return;
+    }
+    let ty = declaration_type(node).unwrap_or_default();
+    collect_declarators(locals, node, &ty, inference, relative);
+}
+
+fn collect_enhanced_for(locals: &mut Vec<(String, String)>, node: &SyntaxNode, relative: u32) {
+    let Some(ty) = declaration_type(node) else {
+        return;
+    };
+    let Some(name) = node
+        .child_tokens()
+        .find(|token| token.kind() == SyntaxKind::Ident)
+    else {
+        return;
+    };
+    if name.text_range().start().as_u32() < relative && relative <= node.text_range().end().as_u32()
+    {
+        push_local(locals, name.text(), ty);
+    }
+}
+
+fn collect_catch_param(locals: &mut Vec<(String, String)>, node: &SyntaxNode, relative: u32) {
+    let Some(clause) = node
+        .parent()
+        .filter(|parent| parent.kind() == SyntaxKind::CatchClause)
+    else {
+        return;
+    };
+    let Some(body) = clause
+        .children()
+        .find(|child| child.kind() == SyntaxKind::Block)
+    else {
+        return;
+    };
+    let Some(ty) = node
+        .children()
+        .find(|child| matches!(child.kind(), SyntaxKind::ClassType | SyntaxKind::UnionType))
+        .map(|child| child.to_full_string().trim().to_owned())
+    else {
+        return;
+    };
+    let Some(name) = node
+        .child_tokens()
+        .filter(|token| token.kind() == SyntaxKind::Ident)
+        .last()
+    else {
+        return;
+    };
+    if name.text_range().start().as_u32() < relative
+        && relative >= body.text_range().start().as_u32()
+        && relative <= body.text_range().end().as_u32()
+    {
+        push_local(locals, name.text(), ty);
+    }
+}
+
+fn collect_lambda_param(
+    locals: &mut Vec<(String, String)>,
+    node: &SyntaxNode,
+    inference: &BodyInferenceResult,
+    relative: u32,
+) {
+    let Some(lambda) = node
+        .ancestors()
+        .find(|ancestor| ancestor.kind() == SyntaxKind::LambdaExpr)
+    else {
+        return;
+    };
+    let Some(name) = node
+        .child_tokens()
+        .filter(|token| token.kind() == SyntaxKind::Ident)
+        .last()
+    else {
+        return;
+    };
+    if name.text_range().start().as_u32() >= relative
+        || relative > lambda.text_range().end().as_u32()
+    {
+        return;
+    }
+    let explicit = node
+        .children()
+        .find(|child| is_local_type_node(child.kind()))
+        .map(|child| child.to_full_string().trim().to_owned());
+    let ty = match explicit {
+        Some(ty) if ty != "var" => Some(ty),
+        _ => inference
+            .expr_types
+            .iter()
+            .rev()
+            .find(|(range, _, _)| *range == node.text_range())
+            .map(|(_, ty, _)| ty.clone())
+            .filter(|ty| !ty.is_empty()),
+    };
+    if let Some(ty) = ty {
+        push_local(locals, name.text(), ty);
     }
 }

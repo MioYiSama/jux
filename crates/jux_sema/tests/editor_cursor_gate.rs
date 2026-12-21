@@ -316,3 +316,89 @@ fn static_method_qualifiers_resolve_to_their_class_declarations() {
         );
     }
 }
+
+fn cursor_locals(text: &str, needle: &str) -> Vec<(String, String)> {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let file = host.add_file(module, "Example.java".into(), Arc::from(text));
+    let snapshot = host.snapshot();
+    snapshot
+        .session()
+        .body_facts(file, offset(text, needle))
+        .expect("cursor context")
+        .locals
+}
+
+#[test]
+fn for_init_local_visible_inside_loop_not_after() {
+    let text = "class A { void f() { for (int i = 0; i < 1; i++) { i = 1; } i = 2; } }";
+    let inside = cursor_locals(text, "i = 1;");
+    assert!(
+        inside.iter().any(|(name, ty)| name == "i" && ty == "int"),
+        "{inside:?}"
+    );
+    let outside = cursor_locals(text, "i = 2;");
+    assert!(!outside.iter().any(|(name, _)| name == "i"), "{outside:?}");
+}
+
+#[test]
+fn catch_param_visible_in_catch_body_not_after() {
+    let text =
+        "class A { void f() { try { } catch (RuntimeException e) { e.toString(); } int x = 0; } }";
+    let inside = cursor_locals(text, "e.toString");
+    assert!(
+        inside
+            .iter()
+            .any(|(name, ty)| name == "e" && ty == "RuntimeException"),
+        "{inside:?}"
+    );
+    let outside = cursor_locals(text, "int x");
+    assert!(!outside.iter().any(|(name, _)| name == "e"), "{outside:?}");
+}
+
+#[test]
+fn lambda_param_visible_in_lambda_body_not_after() {
+    let text = "class A { void f() { java.util.function.IntUnaryOperator f = (int x) -> x + 1; int y = 0; } }";
+    let inside = cursor_locals(text, "x + 1");
+    assert!(
+        inside.iter().any(|(name, ty)| name == "x" && ty == "int"),
+        "{inside:?}"
+    );
+    let outside = cursor_locals(text, "int y");
+    assert!(!outside.iter().any(|(name, _)| name == "x"), "{outside:?}");
+
+    // Untyped lambda parameter inference is not exposed by BodyInferenceResult,
+    // so it is omitted rather than fabricated with a placeholder type.
+    let untyped = "class A { void f() { java.util.function.IntUnaryOperator g = x -> x; } }";
+    let body = Utf8Offset::try_from_usize(
+        untyped.find("-> x").expect("untyped lambda body") + "-> ".len(),
+    )
+    .expect("offset");
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let file = host.add_file(module, "Example.java".into(), Arc::from(untyped));
+    let snapshot = host.snapshot();
+    let locals = snapshot
+        .session()
+        .body_facts(file, body)
+        .expect("cursor context")
+        .locals;
+    assert!(!locals.iter().any(|(name, _)| name == "x"), "{locals:?}");
+}
+
+#[test]
+fn block_local_does_not_escape_cursor_locals() {
+    let text = "class A { void f() { { int block = 0; block++; } block = 1; } }";
+    let inside = cursor_locals(text, "block++;");
+    assert!(
+        inside
+            .iter()
+            .any(|(name, ty)| name == "block" && ty == "int"),
+        "{inside:?}"
+    );
+    let outside = cursor_locals(text, "block = 1");
+    assert!(
+        !outside.iter().any(|(name, _)| name == "block"),
+        "{outside:?}"
+    );
+}
