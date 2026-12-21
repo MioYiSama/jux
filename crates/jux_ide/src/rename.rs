@@ -369,11 +369,7 @@ pub fn rename(
                                     spans.iter().any(|span| span.name_range == member_range)
                                 }) && candidate_type.methods.iter().any(|candidate| {
                                     candidate.name == new_name
-                                        && candidate
-                                            .params
-                                            .iter()
-                                            .map(|param| &param.ty)
-                                            .eq(method.params.iter().map(|param| &param.ty))
+                                        && method_signature_matches(candidate, method)
                                 }) {
                                     return Err(conflict(
                                         ctx.file,
@@ -409,18 +405,38 @@ pub fn rename(
             .is_some_and(|spans| spans.iter().any(|s| s.name_range == declaration_range))
         {
             known = true;
-            if let Some((index, _)) = ty
-                .fields
-                .iter()
-                .enumerate()
-                .find(|(_, field)| field.name == new_name)
-                && let Some(span) = map.field_spans.get(i).and_then(|spans| spans.get(index))
-            {
-                return Err(conflict(
-                    declaration_file,
-                    span.name_range,
-                    "a field with this name already exists",
-                ));
+            let owner_index = u32::try_from(i).map_err(|_| RewriteDenialReason::Unsupported)?;
+            let related = ctx
+                .session
+                .related_source_types(declaration_file, owner_index);
+            if !hierarchy_complete(ctx, &related) {
+                return Err(RewriteDenialReason::Unsupported);
+            }
+            for (related_file, related_index) in related {
+                let related_shape = ctx.session.decl_shape(related_file);
+                let Some(related_ty) = related_shape.types.get(related_index as usize) else {
+                    return Err(RewriteDenialReason::Unsupported);
+                };
+                let Some(spans) = ctx
+                    .session
+                    .source_map(related_file)
+                    .field_spans
+                    .get(related_index as usize)
+                else {
+                    continue;
+                };
+                for (field, span) in related_ty.fields.iter().zip(spans) {
+                    if related_file == declaration_file && span.name_range == declaration_range {
+                        continue;
+                    }
+                    if field.name == new_name {
+                        return Err(conflict(
+                            related_file,
+                            span.name_range,
+                            "a field with this name already exists",
+                        ));
+                    }
+                }
             }
         }
     }

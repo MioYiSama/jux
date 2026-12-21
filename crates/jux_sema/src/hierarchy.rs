@@ -58,6 +58,28 @@ impl AnalysisSession<'_> {
         contained_subtype(db, class, &from.name, &to.name)
     }
 
+    /// Returns `(FileId, type index)` pairs for source classes related to `(file, index)`
+    /// by subtype or supertype, including the type itself.
+    #[must_use]
+    pub fn related_source_types(&self, file: FileId, index: u32) -> Vec<(FileId, u32)> {
+        let mut related = Vec::new();
+        for other_file in self.files() {
+            let other_shape = self.decl_shape(other_file);
+            for other_index in 0..other_shape.types.len() {
+                let Ok(other_index_u32) = u32::try_from(other_index) else {
+                    continue;
+                };
+                if (other_file == file && other_index_u32 == index)
+                    || self.is_subtype(other_file, other_index_u32, file, index)
+                    || self.is_subtype(file, index, other_file, other_index_u32)
+                {
+                    related.push((other_file, other_index_u32));
+                }
+            }
+        }
+        related
+    }
+
     /// Finds the source declaration of the type at a cursor, when unambiguous.
     pub fn type_definition(&self, file: FileId, offset: Utf8Offset) -> Option<NavigationTarget> {
         let facts = self.body_facts(file, offset)?;
