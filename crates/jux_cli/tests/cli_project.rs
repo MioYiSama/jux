@@ -234,7 +234,11 @@ fn source_target_cannot_exceed_host() {
     let home = env::var_os("JAVA_HOME").expect("JDK 21 JAVA_HOME");
     let source = work.path().join("Probe.java");
     fs::write(&source, "class Probe {}\n").expect("write Java probe");
-    for (source_level, target_level) in [("25", "25"), ("17", "25")] {
+    let host = host_jdk_feature();
+    let higher = (host + 1).to_string();
+    for (source_level, target_level) in
+        [(higher.as_str(), higher.as_str()), ("17", higher.as_str())]
+    {
         let javac = Command::new(java_tool("javac"))
             .args(["-source", source_level, "-target", target_level, "-d"])
             .arg(work.path())
@@ -254,7 +258,10 @@ fn source_target_cannot_exceed_host() {
             2,
         );
         let stderr = String::from_utf8_lossy(&error.stderr);
-        assert!(stderr.contains("21") && stderr.contains("25"), "{stderr}");
+        assert!(
+            stderr.contains(&host.to_string()) && stderr.contains(&higher),
+            "{stderr}"
+        );
     }
     for args in [
         &["--source", "21", "--target", "21"][..],
@@ -465,6 +472,251 @@ fn explain_module_candidates_are_not_claimed_visible() {
         1,
     );
     assert_eq!(missing["completeness"]["status"], "partial");
+}
+
+#[test]
+fn explain_uses_built_selected_module_output_and_detached_classpath_stays_empty() {
+    let work = tempfile::tempdir().expect("temporary workspace");
+    let root = work.path();
+    let project = root.join("demo");
+    fs::create_dir(&project).expect("project directory");
+    let home = root.join("home");
+    let command = || project_command(&project, &home, root);
+    output(
+        command().args(["init", "--group", "com.example", "--name", "demo"]),
+        0,
+    );
+    let unbuilt = json_output(
+        command().args(["explain", "com.example.App", "--format", "json"]),
+        1,
+    );
+    assert!(unbuilt["winner"].is_null(), "{unbuilt}");
+    assert_eq!(unbuilt["invisibility"]["kind"], "not_found");
+
+    output(command().args(["build", "--no-daemon"]), 0);
+    let output_dir = project.join("target/classes");
+    let class = json_output(
+        command().args(["explain", "com.example.App", "--format", "json"]),
+        0,
+    );
+    assert_module_origin(
+        &class["winner"]["origin"],
+        "com.example:demo",
+        &output_dir,
+        0,
+    );
+    let member = json_output(
+        command().args(["explain", "com.example.App#main", "--format", "json"]),
+        0,
+    );
+    assert_module_origin(
+        &member["winner"]["origin"],
+        "com.example:demo",
+        &output_dir,
+        0,
+    );
+    assert!(
+        member["winner"]["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .any(|entry| entry["name"] == "main"),
+        "{member}"
+    );
+
+    let empty = root.join("empty-classpath");
+    fs::create_dir(&empty).expect("empty classpath directory");
+    let detached = json_output(
+        command()
+            .args(["explain", "com.example.App", "--classpath"])
+            .arg(&empty)
+            .args(["--format", "json"]),
+        1,
+    );
+    assert!(detached["winner"].is_null(), "{detached}");
+    assert_eq!(detached["invisibility"]["kind"], "not_found");
+}
+
+#[test]
+fn explain_orders_selected_module_output_before_same_name_dependency() {
+    let work = tempfile::tempdir().expect("temporary workspace");
+    let root = work.path();
+    let app = root.join("app");
+    let lib = root.join("lib");
+    for (module, manifest) in [
+        (
+            &app,
+            "[package]\ngroup='g'\nname='app'\n[dependencies]\n'g:lib'={path='../lib'}\n",
+        ),
+        (&lib, "[package]\ngroup='g'\nname='lib'\n"),
+    ] {
+        fs::create_dir_all(module.join("src/main/java/com/example")).expect("module sources");
+        fs::write(module.join("jux.toml"), manifest).expect("module manifest");
+    }
+    fs::write(
+        root.join("jux.toml"),
+        "[workspace]\nmembers = ['app', 'lib']\n",
+    )
+    .expect("workspace manifest");
+    fs::write(
+        app.join("src/main/java/com/example/App.java"),
+        "package com.example; public class App { public static void main(String[] args) {} }\n",
+    )
+    .expect("app source");
+    fs::write(
+        lib.join("src/main/java/com/example/App.java"),
+        "package com.example; public class App { public static final int VALUE = 7; }\n",
+    )
+    .expect("lib source");
+
+    let home = root.join("home");
+    let command = || project_command(&app, &home, root);
+    output(command().args(["build", "--no-daemon"]), 0);
+
+    let selected = json_output(
+        command().args(["explain", "com.example.App", "--format", "json"]),
+        0,
+    );
+    assert_module_origin(
+        &selected["winner"]["origin"],
+        "g:app",
+        &app.join("target/classes"),
+        0,
+    );
+    let shadowed = selected["shadowed"].as_array().expect("shadowed");
+    assert_eq!(shadowed.len(), 1, "{selected}");
+    assert_module_origin(
+        &shadowed[0]["origin"],
+        "g:lib",
+        &lib.join("target/classes"),
+        1,
+    );
+
+    let lib_only = json_output(
+        command().args([
+            "explain",
+            "com.example.App",
+            "--module",
+            "g:lib",
+            "--format",
+            "json",
+        ]),
+        0,
+    );
+    assert_module_origin(
+        &lib_only["winner"]["origin"],
+        "g:lib",
+        &lib.join("target/classes"),
+        0,
+    );
+    assert_eq!(
+        lib_only["shadowed"].as_array().expect("shadowed").len(),
+        0,
+        "{lib_only}"
+    );
+}
+
+#[test]
+fn explain_labels_ct_sym_stubs_only_for_historical_platform_classes() {
+    let work = tempfile::tempdir().expect("temporary workspace");
+    let root = work.path();
+    let jdk =
+        PathBuf::from(env::var_os("JAVA_HOME").expect("JAVA_HOME required for JDK platform tests"));
+    let host = host_jdk_feature();
+    let home = root.join("home");
+    let command = |query: &str| {
+        let mut command = project_command(root, &home, root);
+        command
+            .args(["explain", query, "--jdk"])
+            .arg(&jdk)
+            .args(["--color", "never"]);
+        command
+    };
+
+    if host > 17 {
+        let historical = output(command("java.sql.Connection").args(["--release", "17"]), 0);
+        let stdout = String::from_utf8(historical.stdout).expect("UTF-8 explain output");
+        assert!(stdout.contains("--release 17 (ct.sym)"), "{stdout}");
+        let stub_major = host + 44;
+        assert!(
+            stdout.contains(&format!("host JDK ct.sym stub classfile {stub_major}.0")),
+            "{stdout}"
+        );
+    }
+
+    let host_arg = host.to_string();
+    let current = output(
+        command("java.sql.Connection").args(["--release", host_arg.as_str()]),
+        0,
+    );
+    let stdout = String::from_utf8(current.stdout).expect("UTF-8 host platform output");
+    assert!(stdout.contains("(host jimage)"), "{stdout}");
+    assert!(stdout.contains("java/sql/Connection"), "{stdout}");
+    assert!(!stdout.contains("stub classfile"), "{stdout}");
+
+    let source = root.join("Ordinary.java");
+    fs::write(&source, "package probe; public class Ordinary {}\n").expect("Java fixture");
+    let classes = root.join("classes");
+    output(
+        Command::new(java_tool("javac"))
+            .args(["--release", "17", "-d"])
+            .arg(&classes)
+            .arg(&source),
+        0,
+    );
+    let ordinary = output(
+        command("probe.Ordinary")
+            .arg("--classpath")
+            .arg(&classes)
+            .args(["--release", "17"]),
+        0,
+    );
+    let stdout = String::from_utf8(ordinary.stdout).expect("UTF-8 ordinary class output");
+    assert!(stdout.contains("probe/Ordinary — classfile "), "{stdout}");
+    assert!(!stdout.contains("stub classfile"), "{stdout}");
+}
+
+fn project_command(cwd: &Path, home: &Path, root: &Path) -> Command {
+    let mut command = Command::new(JUX);
+    command
+        .current_dir(cwd)
+        .env("JUX_HOME", home)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("JUX_JAVACD_IDLE_SECONDS", "2")
+        .env_remove("JUX_CONFIG_HOME")
+        .env_remove("JUX_CACHE")
+        .env_remove("JUX_CACHE_DIR")
+        .env_remove("JUX_JDK")
+        .env_remove("CLASSPATH");
+    command
+}
+
+fn assert_module_origin(origin: &Value, module: &str, directory: &Path, slot: u64) {
+    assert_eq!(origin["kind"], "module_output", "{origin}");
+    assert_eq!(origin["role"], "classpath", "{origin}");
+    assert_eq!(origin["module"], module, "{origin}");
+    assert_eq!(origin["slot"], slot, "{origin}");
+    let actual = PathBuf::from(origin["directory"].as_str().expect("origin directory"));
+    let expected = jux_project::workspace_layout::normalize_path(directory)
+        .expect("normalize expected output directory");
+    assert_eq!(actual, expected, "{origin}");
+}
+
+fn host_jdk_feature() -> u16 {
+    let home = env::var_os("JAVA_HOME").expect("JAVA_HOME required for JDK platform tests");
+    let release = fs::read_to_string(Path::new(&home).join("release")).expect("JDK release file");
+    let version = release
+        .lines()
+        .find_map(|line| line.strip_prefix("JAVA_VERSION="))
+        .map(|value| value.trim().trim_matches('"'))
+        .expect("JAVA_VERSION in JDK release file");
+    let normalized = version.strip_prefix("1.").unwrap_or(version);
+    normalized
+        .split(['.', '_', '-', '+'])
+        .next()
+        .and_then(|major| major.parse().ok())
+        .expect("numeric JDK feature version")
 }
 
 fn java_tool(name: &str) -> PathBuf {

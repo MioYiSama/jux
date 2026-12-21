@@ -19,7 +19,7 @@ jux migrate --from maven
 
 ### 项目结构与 Workspace
 
-- 跟随本地相对路径的 `<parent>` 解析有效 POM；根清单总会补全 `[workspace]` 与 `resolver = "maven-compat"`（单模块时 `members = []`，Reactor 的子模块变成 `[workspace] members`），并跳过非根的 `packaging = pom` 聚合模块。
+- 跟随本地相对路径的 `<parent>` 解析有效 POM；根清单总会补全 `[workspace]` 与 `resolver = "maven-compat"`，并跳过非根的 `packaging = pom` 聚合模块。`members` 仅在 Reactor 项目（或成员列表非空）时写入：单模块项目省略该键，不再写 `members = []`；用户已有的键不会被删除。Reactor 成员按 Maven 模块顺序写入，对迁移产物重复执行迁移结果保持稳定。
 - 单模块项目在根清单写入 `[package]` 与 `[compile]`；Reactor 根若声明共享的 toolchain、BOM 或依赖管理，会写入 `[workspace.toolchain]`、`[workspace.boms]` 与 `[workspace.dependencies]`。
 - 每个可构建模块写入 `[package]`：`group`、`name`（artifactId）、`version`、`description` 与 `license`（来自 `<licenses>` 的第一个名称）。
 - Reactor 内的本地模块依赖在版本一致时转换为 `path = "..."` 相对路径。
@@ -66,11 +66,10 @@ jux migrate --from maven
 
 ## 使用 MavenCompat 解析器
 
-迁移默认在根清单写入：
+迁移默认在根清单写入以下配置（单模块项目省略 `members`；Reactor 项目还会按 Maven 模块顺序写入 `members`）：
 
 ```toml
 [workspace]
-members = [...]
 resolver = "maven-compat"
 ```
 

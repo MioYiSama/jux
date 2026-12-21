@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use jux_cache::{CasStore, JuxDirs};
 use jux_manifest::{LoadedWorkspace, Lockfile};
-use jux_resolver::ResolvedEntry;
+use jux_resolver::{ResolvedEntry, ResolvedGraph};
 
 use crate::model::{
     BuildSystemKind, DependencyScope, LanguageLevel, ModelGap, ModelGapKind, ModuleModel,
@@ -143,6 +143,17 @@ fn restore_workspace_dependencies(
     model: &mut ProjectModel,
 ) -> Result<(), ProjectError> {
     let lock_path = workspace.root.join("jux.lock");
+    if matches!(lock_path.try_exists(), Ok(false))
+        && workspace
+            .modules
+            .iter()
+            .all(|module| module.dependencies().next().is_none())
+    {
+        for index in 0..model.modules.len() {
+            apply_graph(model, index, ResolvedGraph::default())?;
+        }
+        return Ok(());
+    }
     match Lockfile::load(&lock_path) {
         Ok(lock) if lock.manifest_hash == format!("sha256:{}", workspace.manifest_hash()) => {
             let cas = CasStore::new(JuxDirs::discover()?.cas_dir());
@@ -151,47 +162,13 @@ fn restore_workspace_dependencies(
                 let id = model.modules[index].id.clone();
                 match session.restore(&id) {
                     Ok(graph) => {
-                        let paths =
-                            convert_entries(model, graph.compile, false).and_then(|classpath| {
-                                let mut test_classpath = vec![SearchPathEntry::ModuleOutput {
-                                    module_id: id.clone(),
-                                    classes_dir: model.modules[index].output_dirs.main.clone(),
-                                    scope: DependencyScope::Compile,
-                                }];
-                                test_classpath.extend(convert_entries(
-                                    model,
-                                    graph.test_compile,
-                                    true,
-                                )?);
-                                convert_entries(model, graph.processor, false)
-                                    .map(|processors| (classpath, test_classpath, processors))
-                            });
-                        match paths {
-                            Ok((classpath, test_classpath, processors)) => {
-                                let module = &mut model.modules[index];
-                                if let Some(test) = &mut module.test_compilation {
-                                    test.ordered_classpath = Some(test_classpath);
-                                    test.language_level = None;
-                                    test.ordered_modulepath = Some(Vec::new());
-                                    test.ordered_upgrade_modulepath = Some(Vec::new());
-                                    test.ordered_processor_path = None;
-                                }
-                                if module.source_roots.iter().any(|source| {
-                                    source.kind == SourceRootKind::Main
-                                        && source.path.join("module-info.java").is_file()
-                                }) {
-                                    module.ordered_modulepath = classpath;
-                                } else {
-                                    module.ordered_classpath = classpath;
-                                }
-                                module.ordered_processor_path = processors;
-                            }
-                            Err(error) => dependency_gap(
+                        if let Err(error) = apply_graph(model, index, graph) {
+                            dependency_gap(
                                 model,
                                 Some(id),
                                 &lock_path,
                                 format!("invalid locked dependencies: {error}"),
-                            ),
+                            );
                         }
                     }
                     Err(error) => dependency_gap(
@@ -216,6 +193,39 @@ fn restore_workspace_dependencies(
             format!("lockfile unavailable or invalid; run jux sync: {error}"),
         ),
     }
+    Ok(())
+}
+
+fn apply_graph(
+    model: &mut ProjectModel,
+    index: usize,
+    graph: ResolvedGraph,
+) -> Result<(), ProjectError> {
+    let id = model.modules[index].id.clone();
+    let classpath = convert_entries(model, graph.compile, false)?;
+    let mut test_classpath = vec![SearchPathEntry::ModuleOutput {
+        module_id: id,
+        classes_dir: model.modules[index].output_dirs.main.clone(),
+        scope: DependencyScope::Compile,
+    }];
+    test_classpath.extend(convert_entries(model, graph.test_compile, true)?);
+    let processors = convert_entries(model, graph.processor, false)?;
+    let module = &mut model.modules[index];
+    if let Some(test) = &mut module.test_compilation {
+        test.ordered_classpath = Some(test_classpath);
+        test.language_level = None;
+        test.ordered_modulepath = Some(Vec::new());
+        test.ordered_upgrade_modulepath = Some(Vec::new());
+        test.ordered_processor_path = None;
+    }
+    if module.source_roots.iter().any(|source| {
+        source.kind == SourceRootKind::Main && source.path.join("module-info.java").is_file()
+    }) {
+        module.ordered_modulepath = classpath;
+    } else {
+        module.ordered_classpath = classpath;
+    }
+    module.ordered_processor_path = processors;
     Ok(())
 }
 

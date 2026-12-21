@@ -2,6 +2,7 @@
 
 use jux_base::{Utf8Offset, Utf8Range};
 use jux_sema::NavigationTarget;
+use jux_sema::locals::{binding, is_local_use, local_declarations};
 use jux_syntax::{SyntaxElement, SyntaxKind};
 
 use crate::{Context, Target};
@@ -99,89 +100,6 @@ pub fn references(ctx: &Context<'_>, offset: Utf8Offset, include_declaration: bo
     result
 }
 
-#[derive(Clone)]
-struct Local {
-    name: String,
-    declaration: Utf8Range,
-    scope: Utf8Range,
-    visible_from: Utf8Offset,
-}
-
-fn local_declarations(root: &jux_syntax::SyntaxNode) -> Vec<Local> {
-    let mut locals = Vec::new();
-    for node in root.descendants() {
-        let (token, scope, parameter) = match node.kind() {
-            SyntaxKind::VarDeclarator
-                if node.ancestors().skip(1).any(|ancestor| {
-                    matches!(
-                        ancestor.kind(),
-                        SyntaxKind::LocalVarDeclStmt
-                            | SyntaxKind::ForInit
-                            | SyntaxKind::EnhancedForStmt
-                    )
-                }) =>
-            {
-                let token = node
-                    .child_tokens()
-                    .find(|token| token.kind() == SyntaxKind::Ident);
-                let scope = node.ancestors().skip(1).find(|ancestor| {
-                    matches!(
-                        ancestor.kind(),
-                        SyntaxKind::Block | SyntaxKind::ForStmt | SyntaxKind::EnhancedForStmt
-                    )
-                });
-                (token, scope, false)
-            }
-            SyntaxKind::Param | SyntaxKind::LambdaParam | SyntaxKind::CatchParam => {
-                let token = node
-                    .child_tokens()
-                    .filter(|token| token.kind() == SyntaxKind::Ident)
-                    .last();
-                let scope = node.ancestors().skip(1).find(|ancestor| {
-                    matches!(
-                        ancestor.kind(),
-                        SyntaxKind::MethodDecl
-                            | SyntaxKind::ConstructorDecl
-                            | SyntaxKind::LambdaExpr
-                            | SyntaxKind::CatchClause
-                    )
-                });
-                (token, scope, true)
-            }
-            _ => continue,
-        };
-        if let (Some(token), Some(scope)) = (token, scope) {
-            let declaration = token.text_range();
-            let scope = scope.text_range();
-            locals.push(Local {
-                name: token.text().to_owned(),
-                declaration,
-                scope,
-                visible_from: if parameter {
-                    scope.start()
-                } else {
-                    declaration.start()
-                },
-            });
-        }
-    }
-    locals
-}
-
-fn binding<'a>(locals: &'a [Local], name: &str, position: Utf8Offset) -> Option<&'a Local> {
-    locals
-        .iter()
-        .filter(|local| {
-            local.name == name && local.scope.contains(position) && local.visible_from <= position
-        })
-        .min_by_key(|local| {
-            (
-                local.scope.end().as_u32() - local.scope.start().as_u32(),
-                std::cmp::Reverse(local.visible_from),
-            )
-        })
-}
-
 pub(crate) fn local_references(
     ctx: &Context<'_>,
     offset: Utf8Offset,
@@ -246,15 +164,6 @@ pub(crate) fn local_name_conflicts(
         .map(|token| token.text_range())
 }
 
-fn is_local_use(token: &jux_syntax::SyntaxToken) -> bool {
-    let parent = token.parent();
-    parent.kind() == SyntaxKind::NameExpr
-        && !parent.parent().is_some_and(|node| {
-            node.kind() == SyntaxKind::CallExpr
-                && node.children().next().is_some_and(|first| first == parent)
-        })
-}
-
 fn accessor_names<'a>(
     ctx: &Context<'a>,
     file: jux_base::FileId,
@@ -290,8 +199,8 @@ fn accessor_names<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{binding, local_declarations};
     use jux_base::Utf8Offset;
+    use jux_sema::locals::{binding, local_declarations};
     use jux_syntax::{ParseMode, parse};
 
     #[test]

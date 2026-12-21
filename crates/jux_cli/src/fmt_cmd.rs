@@ -14,7 +14,7 @@ use ignore::WalkBuilder;
 use jux_fmt::{FormatOptions, FormatSession, StylePreset};
 use similar::TextDiff;
 
-use crate::file_io::replace_source_safely;
+use crate::file_io::{display_path, replace_source_safely};
 #[cfg(test)]
 use crate::file_io::{replace_file_safely, replace_file_with_writer};
 
@@ -154,9 +154,10 @@ pub(crate) fn run(args: &FmtArgs) -> Result<ExitCode> {
     let _span = jux_base::trace::span("cli", "fmt");
     let explicit_config = load_explicit_config(args.config.as_deref())?;
     let mode = args.mode();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     if let Some(ref stdin_path) = args.stdin_filename {
-        return run_stdin(stdin_path, args, explicit_config.as_ref(), mode);
+        return run_stdin(stdin_path, args, explicit_config.as_ref(), mode, &cwd);
     }
 
     let targets: Vec<PathBuf> = if args.paths.is_empty() {
@@ -186,6 +187,7 @@ pub(crate) fn run(args: &FmtArgs) -> Result<ExitCode> {
                 &total_checked,
                 &changes,
                 &errors,
+                &cwd,
             );
         }
     }
@@ -198,6 +200,7 @@ pub(crate) fn run(args: &FmtArgs) -> Result<ExitCode> {
             args,
             explicit_config.as_ref(),
             mode,
+            &cwd,
             &total_checked,
             &changes,
             &errors,
@@ -209,14 +212,20 @@ pub(crate) fn run(args: &FmtArgs) -> Result<ExitCode> {
         total_checked.load(Ordering::Relaxed),
         changes.into_inner().expect("changes lock poisoned"),
         errors.into_inner().expect("errors lock poisoned"),
+        &cwd,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal walker setup shares command options and result accumulators"
+)]
 fn walk_directories(
     dirs: &[PathBuf],
     args: &FmtArgs,
     explicit_config: Option<&FormatOptions>,
     mode: RunMode,
+    cwd: &Path,
     total_checked: &AtomicUsize,
     changes: &Mutex<Vec<FileChange>>,
     errors: &Mutex<Vec<String>>,
@@ -270,6 +279,7 @@ fn walk_directories(
                 total_checked,
                 changes,
                 errors,
+                cwd,
             );
             ignore::WalkState::Continue
         })
@@ -281,6 +291,7 @@ fn report_outcomes(
     checked_count: usize,
     mut change_list: Vec<FileChange>,
     mut err_list: Vec<String>,
+    cwd: &Path,
 ) -> Result<ExitCode> {
     err_list.sort();
     let mut stderr = io::stderr().lock();
@@ -308,7 +319,11 @@ fn report_outcomes(
         }
         RunMode::Check => {
             for change in &change_list {
-                writeln!(stdout, "Would reformat: {}", change.path.display())?;
+                writeln!(
+                    stdout,
+                    "Would reformat: {}",
+                    display_path(&change.path, cwd)
+                )?;
             }
             if changed_count > 0 {
                 writeln!(
@@ -345,6 +360,7 @@ fn process_file(
     total_checked: &AtomicUsize,
     changes: &Mutex<Vec<FileChange>>,
     errors: &Mutex<Vec<String>>,
+    cwd: &Path,
 ) {
     let options = match resolve_file_options(path, args, explicit_cfg, dir_cache) {
         Ok(opts) => opts,
@@ -403,7 +419,7 @@ fn process_file(
                 });
         }
         RunMode::Diff => {
-            let diff_text = build_unified_diff(path, &src, &formatted.output);
+            let diff_text = build_unified_diff(path, &src, &formatted.output, cwd);
             changes
                 .lock()
                 .expect("changes lock poisoned")
@@ -420,6 +436,7 @@ fn run_stdin(
     args: &FmtArgs,
     explicit_cfg: Option<&FormatOptions>,
     mode: RunMode,
+    cwd: &Path,
 ) -> Result<ExitCode> {
     let mut src = String::new();
     io::stdin()
@@ -439,7 +456,7 @@ fn run_stdin(
         }
         RunMode::Check => {
             if formatted.changed {
-                writeln!(stdout, "Would reformat: {}", stdin_path.display())?;
+                writeln!(stdout, "Would reformat: {}", display_path(stdin_path, cwd))?;
                 Ok(ExitCode::from(1))
             } else {
                 Ok(ExitCode::SUCCESS)
@@ -447,7 +464,7 @@ fn run_stdin(
         }
         RunMode::Diff => {
             if formatted.changed {
-                let diff_text = build_unified_diff(stdin_path, &src, &formatted.output);
+                let diff_text = build_unified_diff(stdin_path, &src, &formatted.output, cwd);
                 stdout.write_all(diff_text.as_bytes())?;
                 Ok(ExitCode::from(1))
             } else {
@@ -510,8 +527,8 @@ fn resolve_file_options(
     Ok(opts)
 }
 
-fn build_unified_diff(path: &Path, original: &str, formatted: &str) -> String {
-    let display = path.display();
+fn build_unified_diff(path: &Path, original: &str, formatted: &str, cwd: &Path) -> String {
+    let display = display_path(path, cwd);
     TextDiff::from_lines(original, formatted)
         .unified_diff()
         .context_radius(3)
@@ -725,6 +742,7 @@ mod tests {
             &checked_clean,
             &changes_clean,
             &errors_clean,
+            tmp.path(),
         );
 
         // 2. Changed read-only file fails write and MUST NOT be counted in changes.
@@ -741,6 +759,7 @@ mod tests {
             &checked_dirty,
             &changes_dirty,
             &errors_dirty,
+            tmp.path(),
         );
 
         let entries = dir_entries(tmp.path());

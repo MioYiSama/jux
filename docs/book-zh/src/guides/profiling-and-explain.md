@@ -105,7 +105,7 @@ TTY 输出按以下结构组织：
 
 - 标题行：查询、模块 ID 与目标 Java 版本（`target Java N`）；
 - `Platform:`：当前平台 API 模式（或 `no JDK selected`）；
-- `Found:`：选中的来源（搜索角色与路径/位置）以及 classfile 主次版本、访问标志、`Signature`、成员描述符/标志/签名/常量值；若类存在但查询的成员缺失，则标记 `Class:` 并说明成员不可见原因；
+- `Found:`：选中的来源（搜索角色与路径/位置）以及 classfile 主次版本、访问标志、`Signature`、成员描述符/标志/签名/常量值；若类存在但查询的成员缺失，则标记 `Class:` 并说明成员不可见原因。当选中项是从本机 JDK `ct.sym` 归档读取的平台类时，classfile 标签显示为 `host JDK ct.sym stub classfile <major>.<minor>`；其中是宿主机 stub 的实际版本，目标 release 与 `Platform: --release N (ct.sym)` 保持不变，非 stub 的 classfile 仍使用普通 `classfile` 标签。JSON 结构不变；
 - `Not visible:`：不可见原因（例如被 `--release` 排除、MR-JAR 最低层高于目标 release、JAR 缺少 `Multi-Release: true`、平台 API 不可见或找不到等）；
 - `Shadowed:`：后续被遮挡的候选定义（排在选中项之后的同路径定义不会覆盖winner）；
 - `Partial project model:`：模型缺口列表，提示结果可能不完整。
@@ -119,9 +119,14 @@ TTY 输出按以下结构组织：
 1. `upgrade-module-path`；
 2. 平台 API / `boot-classpath`（取决于 `--release` 或 `--source/--target` 的平台 API 模式）；
 3. `module-path`；
-4. `class-path`。
+4. 选中模块自己已编译的主输出（`target/classes`，compile 作用域）：仅非 detached 项目视图且该目录存在时加入，排在依赖 classpath 条目之前；若相同解析目录已在 classpath 中则跳过；
+5. `class-path`（依赖条目）。
 
 同一搜索路径角色内部严格保持有序，目录与 JAR 可以交错。对于 Multi-Release JAR，目标 release 决定选中哪一层（JEP 238）；若查询的同名类在更高层才出现而目标 release 较低，会报告不可见及原因。`--source/--target` 与 `--release` 对平台 API 的视图不同：`--release N` 使用目标版本的标准库视图；`--source` / `--target` 保留本机 JDK 的 API 视图，`effect` 体现在 `Platform:` 行与不可见原因中。
+
+项目视图下，`jux explain` 只检查选中模块已有的主输出目录，不会隐式构建项目，也不扫描测试输出。`--module` 使用该模块自己的输出；未构建的主输出会被跳过（若没有其他来源提供该类或成员仍退出 1），显式 `--classpath` 走 detached 视图，不会注入模块输出。因此当模块自己的类获胜时，classpath 依赖中的同名定义会出现在 `Shadowed:` 下，JSON 的 `winner.origin` 也指向同一个模块输出目录。
+
+当 `--release N` 选择本机 JDK 的历史签名归档（`Platform: --release N (ct.sym)`）时，检查的是该归档中的 stub，因此 `Found:` 行会带上实际宿主机 stub 版本与 `host JDK ct.sym stub classfile` 标签；例如 JDK 25 的 `ct.sym` 在 `--release 17` 下仍报告 `69.0`。
 
 ### 退出码
 
@@ -142,10 +147,19 @@ Found: java.base (/path/to/jdk/lib/modules)
 ```
 
 ```sh
+$ jux explain java.sql.Connection --release 17 --add-modules java.sql
+java.sql.Connection — module app, target Java 17
+Platform: --release 17 (ct.sym)
+Found: java.sql (/path/to/jdk/lib/ct.sym)
+  java/sql/Connection — host JDK ct.sym stub classfile 69.0, flags 0x0601
+  ...
+```
+
+```sh
 $ jux explain org.slf4j.Logger --format json | jq .winner.origin
 ```
 
-如果模型是静态发现的 Maven/Gradle 项目，输出会列出 `Partial project model` 缺口；使用 `--sync` 或显式 `--project` 获取完整有序视图后再解释。`jux explain` 与 `jux check` / `jux lsp` 共享相同的 `CompilationView` 与类路径顺序，因此解释结果与检查行为一致。
+如果模型是静态发现的 Maven/Gradle 项目，输出会列出 `Partial project model` 缺口；使用 `--sync` 或显式 `--project` 获取完整有序视图后再解释。刚初始化的无依赖原生项目即使没有 `jux.lock` 也视为完整项目，不会报告锁文件缺口；缺失 JDK、损坏锁文件与真实模型缺口仍会显示。`jux explain` 与 `jux check` / `jux lsp` 共享相同的 `CompilationView` 与类路径顺序，因此解释结果与检查行为一致。
 
 ## 排查工作流建议
 

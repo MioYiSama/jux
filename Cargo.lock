@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "jux_augment"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_db",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "jux_base"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "jux_build"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "dunce",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "jux_cache"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "fs4",
  "jux_base",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "jux_classfile"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "divan",
  "flate2",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "jux_cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "jux_db"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_classfile",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "jux_diagnostics"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "serde",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "jux_fmt"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bumpalo",
  "divan",
@@ -1162,7 +1162,7 @@ dependencies = [
 
 [[package]]
 name = "jux_hir"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_classfile",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "jux_ide"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "divan",
  "jux_augment",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "jux_javacd"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "jux_jdk"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "jux_base",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "jux_lexer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "memchr",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "jux_lint"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "divan",
  "jux_base",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "jux_lsp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "crossbeam-channel",
  "dunce",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "jux_manifest"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "indexmap",
  "jux_base",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "jux_maven"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_cache",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "jux_migrate"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_cache",
  "jux_fmt",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "jux_project"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dunce",
  "indexmap",
@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "jux_resolver"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_cache",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "jux_sema"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "divan",
  "jux_augment",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "jux_stub"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "divan",
  "jux_base",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "jux_syntax"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "divan",
  "jux_base",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "jux_types"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_augment",
  "jux_base",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "jux_vfs"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dunce",
  "jux_base",

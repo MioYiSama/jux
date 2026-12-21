@@ -119,6 +119,134 @@ fn clean_removes_only_managed_directories_and_is_idempotent() -> io::Result<()> 
 }
 
 #[test]
+fn clean_keeps_top_level_jars_and_reports_them_sorted() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("jux.toml"), "[package]\nname = 'root'\n")?;
+    let target = root.join("target");
+    fs::create_dir_all(target.join("classes"))?;
+    fs::create_dir_all(target.join("jux"))?;
+    fs::create_dir_all(target.join("directory.jar"))?;
+    for name in ["c.jar", "a.JAR", "b.Jar", "notes.txt"] {
+        fs::write(target.join(name), "artifact")?;
+    }
+    fs::write(target.join("classes/nested.jar"), "nested")?;
+    fs::write(target.join("jux/nested.jar"), "nested")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = root.join("outside.jar");
+        fs::write(&outside, "outside")?;
+        symlink(&outside, target.join("link.jar"))?;
+    }
+    let canonical_target = fs::canonicalize(&target)?;
+    let expected = [
+        format!("kept JAR: {}", canonical_target.join("a.JAR").display()),
+        format!("kept JAR: {}", canonical_target.join("b.Jar").display()),
+        format!("kept JAR: {}", canonical_target.join("c.jar").display()),
+    ];
+    for _ in 0..2 {
+        let output = Command::new(JUX).current_dir(root).arg("clean").output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<_> = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines, expected.to_vec());
+        for name in ["a.JAR", "b.Jar", "c.jar", "notes.txt"] {
+            assert!(target.join(name).is_file(), "{name} must be kept");
+        }
+        assert!(target.join("directory.jar").is_dir());
+        assert!(!target.join("classes").exists());
+        assert!(!target.join("jux").exists());
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(target.join("link.jar"))?
+                .file_type()
+                .is_symlink()
+        );
+    }
+    #[cfg(unix)]
+    assert!(root.join("outside.jar").is_file());
+    fs::remove_dir_all(&target)?;
+    let output = Command::new(JUX).current_dir(root).arg("clean").output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stderr.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn init_generates_formatted_binary_and_library_projects() -> io::Result<()> {
+    for lib in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let command = || {
+            let mut command = Command::new(JUX);
+            command
+                .current_dir(root)
+                .env("JUX_HOME", root.join("home"))
+                .env("HOME", root)
+                .env("USERPROFILE", root)
+                .env_remove("JUX_CONFIG_HOME")
+                .env_remove("JUX_CACHE")
+                .env_remove("JUX_CACHE_DIR");
+            command
+        };
+        let mut init = command();
+        init.args(["init", "--group", "com.example", "--name", "demo"]);
+        if lib {
+            init.arg("--lib");
+        }
+        run(&mut init);
+
+        let source = root.join(if lib {
+            "src/main/java/com/example/Demo.java"
+        } else {
+            "src/main/java/com/example/App.java"
+        });
+        let content = fs::read_to_string(&source)?;
+        assert!(content.contains("package com.example;"), "{content}");
+        if lib {
+            assert!(content.contains("class Demo"), "{content}");
+            assert!(content.contains("private Demo() {}"), "{content}");
+        } else {
+            assert!(content.contains("class App"), "{content}");
+            assert!(
+                content.contains("public static void main(String[] args)"),
+                "{content}"
+            );
+            assert!(content.contains("Hello from demo!"), "{content}");
+        }
+        let manifest = fs::read_to_string(root.join("jux.toml"))?;
+        assert!(!manifest.contains("[fmt]"), "{manifest}");
+        assert!(!root.join("jux.lock").exists());
+
+        for flag in ["--check", "--diff"] {
+            let output = command().args(["fmt", flag]).output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{flag}: {stderr}");
+            assert!(
+                output.stdout.is_empty(),
+                "{flag}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(stderr.is_empty(), "{flag}: {stderr}");
+        }
+        assert_eq!(fs::read_to_string(root.join("jux.toml"))?, manifest);
+        assert!(!root.join("jux.lock").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn clean_rejects_declared_input_overlaps_across_modules() -> io::Result<()> {
     for (section, input, existing) in [
         (

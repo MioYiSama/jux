@@ -105,8 +105,8 @@ TTY output is organized as follows:
 
 - Header line: query, module ID, and target Java version (`target Java N`);
 - `Platform:`: current platform API mode (or `no JDK selected`);
-- `Found:`: selected origin (search role and path/location) plus classfile major.minor version, access flags, `Signature`, and member descriptor/flags/signature/constant value; if the class exists but the queried member is missing, it is labeled `Class:` with an explanation of why the member is not visible;
-- `Not visible:`: invisibility reason (for example, excluded by `--release`, MR-JAR minimum layer is higher than the target release, JAR lacks `Multi-Release: true`, not visible in the platform API, or not found);
+- `Found:`: selected origin (search role and path/location) plus classfile major.minor version, access flags, `Signature`, and member descriptor/flags/signature/constant value; if the class exists but the queried member is missing, it is labeled `Class:` with an explanation of why the member is not visible. When the winner is a platform class read from the host JDK's `ct.sym` archive, the label is `host JDK ct.sym stub classfile <major>.<minor>`; the actual host stub version is shown, while the target release and `Platform: --release N (ct.sym)` stay unchanged and non-stub classfiles keep the plain `classfile` label. JSON structure is unchanged;
+- `Not visible:`: invisibility reason (for example excluded by `--release`, MR-JAR minimum layer is higher than the target release, JAR lacks `Multi-Release: true`, not visible in the platform API, or not found);
 - `Shadowed:`: later candidate definitions that are shadowed (same-path entries appearing after the selected winner do not override it);
 - `Partial project model:`: list of model gaps warning that the result may be incomplete.
 
@@ -119,9 +119,14 @@ Resolution inspects compiler search path roles from highest to lowest precedence
 1. `upgrade-module-path`;
 2. Platform API / `boot-classpath` (depending on the `--release` or `--source/--target` platform API mode);
 3. `module-path`;
-4. `class-path`.
+4. The selected module's own compiled main output (`target/classes`, compile scope), when using a non-detached project view and the directory exists — placed before dependency class-path entries and skipped if the same resolved directory is already on the class path;
+5. `class-path` (dependency entries).
 
 Ordering within each search path role is strictly preserved, and directories and JARs may be interleaved. For Multi-Release JARs, the target release determines which layer is selected (JEP 238); if the queried class only exists in a higher layer than the target release, it is reported as invisible with the reason. `--source/--target` and `--release` differ in their platform API view: `--release N` uses the target version's standard library view, whereas `--source` / `--target` keeps the host JDK's API view; the effect is reflected in the `Platform:` line and invisibility reason.
+
+For project views, `jux explain` checks the selected module's existing main output directory without building the project and does not scan test outputs. Selecting `--module` uses that module's own output; an unbuilt main output is skipped (and the query exits 1 if nothing else provides the class or member), and explicit `--classpath` uses a detached view that never injects module output. A same-named definition from a class-path dependency therefore appears under `Shadowed:` when the module's own class wins, and JSON `winner.origin` identifies the same module output directory.
+
+When `--release N` selects the host JDK's historical signature archive (`Platform: --release N (ct.sym)`), the inspected classfile is a stub from that archive, so the `Found:` line includes its actual host stub version with the `host JDK ct.sym stub classfile` label; for example, JDK 25's `ct.sym` reports `69.0` even under `--release 17`.
 
 ### Exit Codes
 
@@ -142,10 +147,19 @@ Found: java.base (/path/to/jdk/lib/modules)
 ```
 
 ```sh
+$ jux explain java.sql.Connection --release 17 --add-modules java.sql
+java.sql.Connection — module app, target Java 17
+Platform: --release 17 (ct.sym)
+Found: java.sql (/path/to/jdk/lib/ct.sym)
+  java/sql/Connection — host JDK ct.sym stub classfile 69.0, flags 0x0601
+  ...
+```
+
+```sh
 $ jux explain org.slf4j.Logger --format json | jq .winner.origin
 ```
 
-For statically discovered Maven/Gradle projects, the output lists `Partial project model` gaps; use `--sync` or an explicit `--project` to inspect a complete ordered view. `jux explain` shares the same `CompilationView` and classpath ordering as `jux check` / `jux lsp`, so explanations match checker behavior.
+For statically discovered Maven/Gradle projects, the output lists `Partial project model` gaps; use `--sync` or an explicit `--project` to inspect a complete ordered view. A freshly initialized dependency-free native project with no `jux.lock` is complete and does not report a lockfile gap; missing JDKs, corrupt lockfiles, and actual model gaps remain visible. `jux explain` shares the same `CompilationView` and classpath ordering as `jux check` / `jux lsp`, so explanations match checker behavior.
 
 ## Recommended Troubleshooting Workflow
 

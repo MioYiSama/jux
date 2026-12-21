@@ -64,7 +64,7 @@ jux explain    解释类或成员的解析来源
 jux init [--name <NAME>] [--group <GROUP>] [--lib | --bin]
 ```
 
-创建新的原生项目。`--name` 默认取当前目录名，`--group` 默认 `com.example`；`--bin` 为默认，生成 `src/main/java/<group path>/App.java`，`--lib` 生成无主类的库类；两者互斥。生成的 `[package].version` 为 `0.1.0`，`[compile].release` 取检测到的 JDK 17/21/25 LTS，否则为 `21`。会创建或更新 `.gitignore` 添加 `/target/`，并拒绝覆盖已存在的 `jux.toml` 或源码文件。写入前会用严格清单校验验证生成的 `jux.toml`。
+创建新的原生项目。`--name` 默认取当前目录名，`--group` 默认 `com.example`；`--bin` 为默认，生成 `src/main/java/<group path>/App.java`，`--lib` 生成无主类的库类；两者互斥。生成的 `[package].version` 为 `0.1.0`，`[compile].release` 取检测到的 JDK 17/21/25 LTS，否则为 `21`。两种模板生成后即符合默认格式化布局（2/4 空格），`jux fmt --check` 可直接通过，不会写入格式配置或锁文件。会创建或更新 `.gitignore` 添加 `/target/`，并拒绝覆盖已存在的 `jux.toml` 或源码文件。写入前会用严格清单校验验证生成的 `jux.toml`。
 
 ### `jux add`
 
@@ -119,7 +119,7 @@ jux tree [-p <PACKAGE>] [--scope <compile|runtime|test-compile|test-runtime|proc
 jux clean
 ```
 
-删除 Workspace 各模块的受管输出目录：`target/classes`、`target/test-classes` 与 `target/jux`。删除前检查这些目录不包含其它 Workspace 模块或源码输入；不会删除 `jux pack` 生成的 JAR。
+删除 Workspace 各模块的受管输出目录：`target/classes`、`target/test-classes` 与 `target/jux`。删除前检查这些目录不包含其它 Workspace 模块或源码输入；不会删除 `jux pack` 生成的 JAR（或每个模块 `target/` 目录顶层的其它 `.jar` 文件）。成功清理后，保留的顶层普通 `.jar` 文件（扩展名按 ASCII 大小写不敏感匹配，不跟随符号链接）会按路径排序去重后写入 stderr：`kept JAR: <path>`；嵌套 JAR 与符号链接 JAR 不列出，缺失的 target 目录跳过，枚举目录出错会带路径失败；没有保留 JAR 时不输出。
 
 ### `jux pack`
 
@@ -176,7 +176,7 @@ jux x [--jdk <SPEC>] [--main <CLASS>] [--resolver <pubgrub|maven-compat>]
 jux task [<NAME>] [--list] [--no-cache] [-p <PACKAGE>]
 ```
 
-执行 `[tasks.<name>]` 声明的任务。必须给出任务名或 `--list`；`--no-cache` 忽略任务输入/输出缓存强制运行；`--package` 选择模块。详见[构建与测试](../guides/build-and-test.md)。
+执行 `[tasks.<name>]` 声明的任务。必须给出任务名或 `--list`；`--no-cache` 忽略任务输入/输出缓存强制运行；`--package` 选择模块。对每个因缓存真正跳过的任务，jux 按执行顺序向 stderr 写入一次 `{name}: up-to-date (cached)`（共享依赖不重复报告），不改变任务 stdout；首次运行、输入变化、输出缺失与 `--no-cache` 不输出该提示。详见[构建与测试](../guides/build-and-test.md)。
 
 ---
 
@@ -190,7 +190,7 @@ jux fmt [PATH...] [--check] [--diff] [--stdin-filename <PATH>]
         [--indent-width <N>] [--config <FILE>] [--threads <N>]
 ```
 
-格式化 Java 源文件（默认当前目录）。`--check` 与 `--diff` 不写盘且互斥，发现需要重排时返回 1；`--stdin-filename` 从 stdin 读取并按该路径解析配置，不能与位置参数 `PATH` 同时使用；冲突组合以退出码 2 拒绝。`--config` 指定配置文件；`--threads 0` 自动。详见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
+格式化 Java 源文件（默认当前目录）。`--check` 与 `--diff` 不写盘且互斥，发现需要重排时返回 1；`--stdin-filename` 从 stdin 读取并按该路径解析配置，不能与位置参数 `PATH` 同时使用；冲突组合以退出码 2 拒绝。TTY 输出与 unified diff 头中，cwd 下的路径显示为相对路径并去掉开头 `./`（不会出现 `a/./...`），cwd 之外的路径保留原样，Windows 路径分量显示为 `/`；实际读写路径不变。`--config` 指定配置文件；`--threads 0` 自动。详见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
 
 ### `jux lint`
 
@@ -201,7 +201,7 @@ jux lint [PATH...] [--fix] [--unsafe-fixes] [--format <tty|json|sarif|checkstyle
          [--color <auto|always|never>] [--threads <N>] [--list-rules]
 ```
 
-单文件语法与规则检查。`--fix` 应用安全修复，`--unsafe-fixes`（需配合 `--fix`）允许不安全修复；`--stdin-filename` 搭配 `--fix` 时把修复源码写到 stdout，诊断写到 stderr；`--list-rules` 列出规则代码与摘要。详见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
+单文件语法与规则检查（Tier 1）。`--fix` 应用安全修复，`--unsafe-fixes`（需配合 `--fix`）允许不安全修复；`--stdin-filename` 搭配 `--fix` 时把修复源码写到 stdout，诊断写到 stderr。TTY 输出下 `--fix` 在诊断之后向 stderr 写入一行 `Applied N fixes; M diagnostics remaining`（`N` 为实际采用且改变源码的修复数，格式化修改不计入；JSON/SARIF/Checkstyle 不包含该行），TTY 源码路径按当前目录规范化展示。`--format sarif` 对 `jux lint` 只列出 Tier 1 语法/单文件规则（`jux check` 则包含两层规则），保留注册顺序，并在没有结果时仍输出规则元数据。`--list-rules` 列出完整 56 条规则目录。strict 的语义规则（`style/unused-local`、`style/unused-method`）不由 `jux lint` 执行，需使用 `jux check` 或 LSP。详见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
 
 ### `jux check`
 
@@ -216,7 +216,7 @@ jux check [PATH...] [--fix] [--unsafe-fixes] [--fmt]
           [--experimental-channel <PROFILE:BUILD>]
 ```
 
-项目级语法、语义与 Lint 检查。继承 `jux lint` 的检查与输出参数；`--fmt` 同时检查格式，`--fmt --fix` 在修复后排版；`--project` 读取显式 `jux-project.json`；`--module` 选择模块；`--release` 使用目标版本标准库视图，`--source` 与 `--target` 必须成对给出并保留本机 JDK 的 API 视图；`--add-modules` 添加平台模块；`--classpath` 使用独立类路径；`--sync` 运行构建工具导出模型；`--experimental-channel` 启用实验规范通道。详见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
+项目级语法、语义与 Lint 检查。继承 `jux lint` 的检查与输出参数；`--fmt` 同时检查格式，`--fmt --fix` 在修复后排版。TTY 输出下 `--fix` 同样在诊断后向 stderr 写入一行 `Applied N fixes; M diagnostics remaining`；TTY 源码路径按 `jux fmt` 规则规范化。SARIF 同时包含 Tier 1 与 Tier 2 规则。`--project` 读取显式 `jux-project.json`；`--module` 选择模块；`--release` 使用目标版本标准库视图，`--source` 与 `--target` 必须成对给出并保留本机 JDK 的 API 视图；`--add-modules` 添加平台模块；`--classpath` 使用独立的 detached 类路径；`--sync` 运行构建工具导出模型；`--experimental-channel` 启用实验规范通道。strict 预设增加语义规则 `style/unused-local` 与 `style/unused-method`（不提供自动修复；包可见方法只在完整项目视图检查，不适用于 detached 的 `--classpath`）。partial 提示只针对真实缺口：无依赖且无 `jux.lock` 的原生项目视为完整，测试缺图提示仅当被检查文件实际使用对应模块测试视图时按模块输出一次，stdin `--fix` 抑制两类 partial note；缺失 JDK 与过期/损坏锁文件不会被静默忽略。详见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
 
 ---
 
@@ -246,7 +246,7 @@ jux metadata [PATH] [--project <FILE>] [--format-version <0|1>]
 jux explain [OPTIONS] <QUERY> [PATH]
 ```
 
-解释类或成员（`Class#member`）解析来源、MR-JAR 选择、遮蔽与不可见原因。参数：`--project`、`--module`、`--release`、`--source` + `--target`、`--add-modules`、`--jdk`、`--classpath`、`--sync`、`--format <tty|json>`、`--color <auto|always|never>`。类/成员不可见时返回 1。详见[性能剖析与 jux explain](../guides/profiling-and-explain.md)。
+解释类或成员（`Class#member`）解析来源、MR-JAR 选择、遮蔽与不可见原因。参数：`--project`、`--module`、`--release`、`--source` + `--target`、`--add-modules`、`--jdk`、`--classpath`、`--sync`、`--format <tty|json>`、`--color <auto|always|never>`。项目视图下，选中模块已有的主输出（`target/classes`）会在 module path 之后、依赖 classpath 之前查找，不会隐式构建或扫描测试输出；未构建的输出会跳过，显式 `--classpath` 走 detached 视图且不注入模块输出。`--release` 下本机 JDK `ct.sym` stub 的标签为 `host JDK ct.sym stub classfile <major>.<minor>`，显示实际 stub 版本。类/成员不可见时返回 1。详见[性能剖析与 jux explain](../guides/profiling-and-explain.md)。
 
 ---
 
@@ -277,7 +277,7 @@ jux migrate --from <checkstyle|maven> [PATH]
 转换现有配置：
 
 - `--from checkstyle`：读取 Checkstyle XML（默认 `checkstyle.xml`），可选 `.editorconfig`（默认 XML 同目录）与输出（默认同目录 `jux.toml`），`--dry-run` 打印拟议 TOML；
-- `--from maven`：读取 `pom.xml`（可显式给出路径），`--dry-run` 打印各模块拟议清单；`--editorconfig` 与 `--output` 不适用于 Maven 迁移；
+- `--from maven`：读取 `pom.xml`（可显式给出路径），`--dry-run` 打印各模块拟议清单；单模块项目生成的根 `[workspace]` 保留 `resolver = "maven-compat"` 但省略 `members`，Reactor 项目则按 Maven 模块顺序写入 `members`，已有键与注释保留，重复迁移保持稳定；`--editorconfig` 与 `--output` 不适用于 Maven 迁移；
 - 无法迁移的插件、模块或资源目录以 `not migrated: ...` 输出到 stderr。
 
 详见[从 Checkstyle 与 EditorConfig 迁移](../migration/from-checkstyle.md)与[从 Maven 迁移](../migration/from-maven.md)。

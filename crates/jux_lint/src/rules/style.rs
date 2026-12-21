@@ -193,6 +193,24 @@ fn type_declaration(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     }
 }
 
+fn boolean_operand(expr: &SyntaxNode, source: &str, negate: bool) -> String {
+    let raw = text(expr, source);
+    if matches!(
+        expr.kind(),
+        K::NameExpr | K::FieldAccessExpr | K::CallExpr | K::ParenExpr
+    ) {
+        if negate {
+            format!("!{raw}")
+        } else {
+            raw.to_owned()
+        }
+    } else if negate {
+        format!("!({raw})")
+    } else {
+        format!("({raw})")
+    }
+}
+
 fn boolean_return(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     let children: Vec<_> = node.children().collect();
     if let [condition, yes, no] = children.as_slice()
@@ -205,11 +223,10 @@ fn boolean_return(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
             let a = text(&y, ctx.source);
             let b = text(&n, ctx.source);
             if matches!((a, b), ("true", "false") | ("false", "true")) {
-                let expr = text(condition, ctx.source);
                 let replacement = if a == "true" {
-                    format!("return {expr};")
+                    format!("return {};", text(condition, ctx.source))
                 } else {
-                    format!("return !({expr});")
+                    format!("return {};", boolean_operand(condition, ctx.source, true))
                 };
                 let suggestion = if has_comment(node) {
                     None
@@ -537,16 +554,18 @@ fn boolean(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
         return;
     };
     let negate = (lit == "false") ^ (op.kind() == K::BangEq);
-    let replacement = if negate {
-        format!("!({})", text(expr, ctx.source))
-    } else {
-        format!("({})", text(expr, ctx.source))
-    };
-    let suggestion = (!has_comment(node)).then(|| {
+    let commented = tokens(node).any(|token| {
+        token
+            .leading_trivia()
+            .into_iter()
+            .chain(token.trailing_trivia())
+            .any(|trivia| trivia.kind().is_comment())
+    });
+    let suggestion = (!commented).then(|| {
         fix(
             ctx,
             node.text_range(),
-            replacement,
+            boolean_operand(expr, ctx.source, negate),
             "Simplify boolean comparison (may affect boxed values)",
             Applicability::Unsafe,
         )

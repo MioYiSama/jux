@@ -72,7 +72,13 @@ pub(crate) fn run(args: &TaskArgs) -> Result<ExitCode> {
         } else {
             current()?.id.as_str()
         };
-        jux_build::task(&workspace, id, name, args.no_cache)?;
+        let cached = jux_build::task(&workspace, id, name, args.no_cache)?;
+        if !cached.is_empty() {
+            let mut stderr = io::stderr().lock();
+            for task in cached {
+                writeln!(stderr, "{task}: up-to-date (cached)")?;
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

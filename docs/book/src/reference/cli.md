@@ -64,7 +64,7 @@ Repository credentials can also be stored in `$JUX_CONFIG_HOME/credentials.toml`
 jux init [--name <NAME>] [--group <GROUP>] [--lib | --bin]
 ```
 
-Creates a new native project. `--name` defaults to the current directory name and `--group` defaults to `com.example`. `--bin` is the default and generates `src/main/java/<group path>/App.java`; `--lib` generates a library class without a main method. The two flags are mutually exclusive. The generated `[package].version` is `0.1.0`, and `[compile].release` uses the detected JDK 17/21/25 LTS, or `21` otherwise. Creates or updates `.gitignore` to add `/target/`, and refuses to overwrite an existing `jux.toml` or source file. Validates the generated `jux.toml` with strict manifest validation before writing.
+Creates a new native project. `--name` defaults to the current directory name and `--group` defaults to `com.example`. `--bin` is the default and generates `src/main/java/<group path>/App.java`; `--lib` generates a library class without a main method. The two flags are mutually exclusive. The generated `[package].version` is `0.1.0`, and `[compile].release` uses the detected JDK 17/21/25 LTS, or `21` otherwise. Both generated templates are already compliant with the default formatter (2/4-space layout), so `jux fmt --check` passes immediately without creating formatter overrides or a lockfile. Creates or updates `.gitignore` to add `/target/`, and refuses to overwrite an existing `jux.toml` or source file. Validates the generated `jux.toml` with strict manifest validation before writing.
 
 ### `jux add`
 
@@ -119,7 +119,7 @@ Displays the ordered search-path entries from the lockfile for each module and t
 jux clean
 ```
 
-Removes the managed output directories for each module in the Workspace: `target/classes`, `target/test-classes`, and `target/jux`. Before deleting, checks that these directories do not contain other Workspace modules or source inputs. Does not delete JARs produced by `jux pack`.
+Removes the managed output directories for each module in the Workspace: `target/classes`, `target/test-classes`, and `target/jux`. Before deleting, checks that these directories do not contain other Workspace modules or source inputs. Does not delete JARs produced by `jux pack` (or any other top-level `.jar` files in each module's `target/` directory): after a successful clean, retained immediate regular `.jar` files (ASCII case-insensitive extension, symlinks not followed) are reported to stderr as `kept JAR: <path>`, sorted and deduplicated; nested or symlinked JARs are not listed, missing target directories are skipped, and enumeration errors fail with the path. With no retained JARs the command is silent.
 
 ### `jux pack`
 
@@ -176,7 +176,7 @@ Resolves and runs a Maven application's transitive runtime dependencies in an is
 jux task [<NAME>] [--list] [--no-cache] [-p <PACKAGE>]
 ```
 
-Executes tasks declared under `[tasks.<name>]`. Either a task name or `--list` is required. `--no-cache` ignores task input/output caching and forces execution; `--package` selects a module. See [Building and Testing](../guides/build-and-test.md).
+Executes tasks declared under `[tasks.<name>]`. Either a task name or `--list` is required. `--no-cache` ignores task input/output caching and forces execution; `--package` selects a module. For every task actually skipped by the cache, jux writes `{name}: up-to-date (cached)` to stderr once in execution order (shared dependencies are not reported twice), without changing task stdout. First runs, input changes, missing outputs, and `--no-cache` produce no cache notice. See [Building and Testing](../guides/build-and-test.md).
 
 ---
 
@@ -190,7 +190,7 @@ jux fmt [PATH...] [--check] [--diff] [--stdin-filename <PATH>]
         [--indent-width <N>] [--config <FILE>] [--threads <N>]
 ```
 
-Formats Java source files (defaults to the current directory). `--check` and `--diff` do not write to disk, are mutually exclusive, and return 1 when reformatting is needed. `--stdin-filename` reads from stdin, resolves configuration using that path, and cannot be combined with positional `PATH` arguments. Conflicting combinations are rejected with exit code 2. `--config` specifies a configuration file; `--threads 0` selects automatically. See [Formatting and Linting](../guides/formatting-and-linting.md).
+Formats Java source files (defaults to the current directory). `--check` and `--diff` do not write to disk, are mutually exclusive, and return 1 when reformatting is needed. `--stdin-filename` reads from stdin, resolves configuration using that path, and cannot be combined with positional `PATH` arguments. Conflicting combinations are rejected with exit code 2. TTY paths and unified diff headers display paths relative to the cwd when inside it, dropping a leading `./` (never `a/./...`), preserve paths outside the cwd, and render Windows separators as `/`; actual read/write paths remain unchanged. `--config` specifies a configuration file; `--threads 0` selects automatically. See [Formatting and Linting](../guides/formatting-and-linting.md).
 
 ### `jux lint`
 
@@ -201,7 +201,7 @@ jux lint [PATH...] [--fix] [--unsafe-fixes] [--format <tty|json|sarif|checkstyle
          [--color <auto|always|never>] [--threads <N>] [--list-rules]
 ```
 
-Single-file syntax and rule checks. `--fix` applies safe fixes, and `--unsafe-fixes` (with `--fix`) enables unsafe fixes. When `--stdin-filename` is combined with `--fix`, the fixed source is written to stdout and diagnostics to stderr. `--list-rules` lists rule codes and summaries. See [Formatting and Linting](../guides/formatting-and-linting.md).
+Single-file syntax and rule checks (Tier 1). `--fix` applies safe fixes, and `--unsafe-fixes` (with `--fix`) enables unsafe fixes. When `--stdin-filename` is combined with `--fix`, the fixed source is written to stdout and diagnostics to stderr. In TTY output, `--fix` also writes one `Applied N fixes; M diagnostics remaining` line to stderr after diagnostics (`N` counts accepted fixes that changed source; formatting changes are not counted; the line is never included in JSON/SARIF/Checkstyle), and TTY source paths use cwd-relative display. `--format sarif` lists only Tier 1 syntax/single-file rules for `jux lint` (unlike `jux check`, which includes both tiers), preserving registry order and rule metadata even with zero results. `--list-rules` lists the complete 56-rule catalog. The semantic strict rules (`style/unused-local`, `style/unused-method`) are not run by `jux lint`; use `jux check` or LSP. See [Formatting and Linting](../guides/formatting-and-linting.md).
 
 ### `jux check`
 
@@ -216,7 +216,7 @@ jux check [PATH...] [--fix] [--unsafe-fixes] [--fmt]
           [--experimental-channel <PROFILE:BUILD>]
 ```
 
-Project-level syntax, semantic, and lint checks. Inherits the check and output flags from `jux lint`. `--fmt` also checks formatting, and `--fmt --fix` formats after applying fixes. `--project` reads an explicit `jux-project.json`; `--module` selects a module; `--release` uses the target version's standard library view; `--source` and `--target` must be given as a pair and retain the host JDK's API view; `--add-modules` adds platform modules; `--classpath` uses a standalone classpath; `--sync` runs the build tool to export the model; `--experimental-channel` enables an experimental specification channel. See [Formatting and Linting](../guides/formatting-and-linting.md).
+Project-level syntax, semantic, and lint checks. Inherits the check and output flags from `jux lint`. `--fmt` also checks formatting, and `--fmt --fix` formats after applying fixes. TTY output with `--fix` writes the same single `Applied N fixes; M diagnostics remaining` stderr summary; TTY source paths are normalized as in `jux fmt`. SARIF includes both Tier 1 and Tier 2 rules. `--project` reads an explicit `jux-project.json`; `--module` selects a module; `--release` uses the target version's standard library view; `--source` and `--target` must be given as a pair and retain the host JDK's API view; `--add-modules` adds platform modules; `--classpath` uses a standalone detached classpath; `--sync` runs the build tool to export the model; `--experimental-channel` enables an experimental specification channel. Strict mode adds semantic `style/unused-local` and `style/unused-method` diagnostics (no auto-fixes; package-private method checks require a complete project view, not detached `--classpath`). Partial-model notes are limited to real gaps: a dependency-free native project without `jux.lock` is complete, the missing-test-graph note is printed once per module only when checked files actually use that module's test view, and stdin `--fix` suppresses both partial notes; missing JDKs and stale/corrupt locks are never silent. See [Formatting and Linting](../guides/formatting-and-linting.md).
 
 ---
 
@@ -246,7 +246,7 @@ Exports `jux-project.json`. `--format-version` defaults to `1` (frozen v1); `0` 
 jux explain [OPTIONS] <QUERY> [PATH]
 ```
 
-Explains the resolution source, MR-JAR selection, shadowing, and invisibility reasons for a class or member (`Class#member`). Options: `--project`, `--module`, `--release`, `--source` + `--target`, `--add-modules`, `--jdk`, `--classpath`, `--sync`, `--format <tty|json>`, `--color <auto|always|never>`. Returns 1 if the class/member is not visible. See [Profiling and `jux explain`](../guides/profiling-and-explain.md).
+Explains the resolution source, MR-JAR selection, shadowing, and invisibility reasons for a class or member (`Class#member`). Options: `--project`, `--module`, `--release`, `--source` + `--target`, `--add-modules`, `--jdk`, `--classpath`, `--sync`, `--format <tty|json>`, `--color <auto|always|never>`. For project views, the selected module's existing main output (`target/classes`) is searched after module path and before dependency class path without building the project or scanning test outputs; unbuilt output is skipped and explicit `--classpath` remains detached without injecting it. Host JDK `ct.sym` stubs under `--release` are labeled `host JDK ct.sym stub classfile <major>.<minor>` with the actual stub version. Returns 1 if the class/member is not visible. See [Profiling and `jux explain`](../guides/profiling-and-explain.md).
 
 ---
 
@@ -277,7 +277,7 @@ jux migrate --from <checkstyle|maven> [PATH]
 Converts existing configurations:
 
 - `--from checkstyle`: reads Checkstyle XML (defaults to `checkstyle.xml`), optional `.editorconfig` (defaults to the same directory as the XML), and output (defaults to `jux.toml` in the same directory). `--dry-run` prints the proposed TOML.
-- `--from maven`: reads `pom.xml` (path can be given explicitly). `--dry-run` prints the proposed manifest for each module. `--editorconfig` and `--output` do not apply to Maven migration.
+- `--from maven`: reads `pom.xml` (path can be given explicitly). `--dry-run` prints the proposed manifest for each module. The root `[workspace]` keeps `resolver = "maven-compat"` but omits `members` for a single-module project unless the POM is a Reactor; Reactor modules are written in Maven order, existing keys/comments are preserved, and re-running migration is stable. `--editorconfig` and `--output` do not apply to Maven migration.
 - Plugins, modules, or resource directories that cannot be migrated are printed to stderr as `not migrated: ...`.
 
 See [Migrating from Checkstyle and EditorConfig](../migration/from-checkstyle.md) and [Migrating from Maven](../migration/from-maven.md).

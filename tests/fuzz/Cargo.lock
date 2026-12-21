@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "jux_base"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "jux_cache"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "fs4",
  "jux_base",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "jux_classfile"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "foldhash",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "jux_diagnostics"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "serde",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "jux_fmt"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bumpalo",
  "jux_base",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "jux_jdk"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "jux_base",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "jux_lexer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "memchr",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "jux_manifest"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "indexmap",
  "jux_base",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "jux_maven"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_cache",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "jux_project"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dunce",
  "indexmap",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "jux_resolver"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_cache",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "jux_stub"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_classfile",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "jux_syntax"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jux_base",
  "jux_diagnostics",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "jux_vfs"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dunce",
  "jux_base",

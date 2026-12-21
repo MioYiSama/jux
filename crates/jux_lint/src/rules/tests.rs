@@ -2,7 +2,7 @@ use crate::{
     check_file_diagnostics,
     config::{ConfigError, LintConfig, RuleSetting},
     engine::{LintEngine, LintSession},
-    rule::{LintPreset, RuleLevel, RuleTier, rules},
+    rule::{LintPreset, RuleCategory, RuleLevel, RuleTier, rules},
 };
 use jux_base::{FileId, Utf8Offset, Utf8Range};
 use jux_diagnostics::{Diagnostic, FileSpan, Severity};
@@ -466,6 +466,35 @@ fn rule_metadata_codes_are_unique_and_defaults_are_selectable() {
 }
 
 #[test]
+fn strict_unused_rules_have_expected_registry_metadata() {
+    let default = LintConfig::default();
+    let strict = LintConfig {
+        preset: LintPreset::Strict,
+        ..LintConfig::default()
+    };
+    for (code, summary) in [
+        ("style/unused-local", "Unused local variable"),
+        (
+            "style/unused-method",
+            "Unused private or package-private method",
+        ),
+    ] {
+        let meta = rules()
+            .iter()
+            .find(|meta| meta.code == code)
+            .unwrap_or_else(|| panic!("missing rule metadata for {code}"));
+        assert_eq!(meta.tier, RuleTier::Semantic, "{code}");
+        assert_eq!(meta.category, RuleCategory::Style, "{code}");
+        assert_eq!(meta.default_level, RuleLevel::Warn, "{code}");
+        assert_eq!(meta.min_preset, Some(LintPreset::Strict), "{code}");
+        assert_eq!(meta.summary, summary, "{code}");
+        assert_eq!(default.level(meta), RuleLevel::Allow, "{code}");
+        assert_eq!(strict.level(meta), RuleLevel::Warn, "{code}");
+    }
+    assert_eq!(rules().len(), 56, "full rule registry count");
+}
+
+#[test]
 fn default_levels_emit_with_matching_severity() {
     for meta in rules().iter().filter(|meta| meta.tier == RuleTier::Syntax) {
         let (_, positive, _) = SYNTAX_RULE_CASES
@@ -698,4 +727,194 @@ fn all_caps_names_require_constant_fields() {
     }
     assert!(has("style/type-naming-convention", "class lower {}"));
     assert!(!has("style/type-naming-convention", "class Upper {}"));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the fixture and its end-to-end assertions together"
+)]
+fn boolean_literal_comparisons_simplify_without_rewriting_user_parentheses() {
+    use crate::{FixPolicy, FixResult};
+
+    fn fix(source: &str, policy: FixPolicy) -> FixResult {
+        let config = LintConfig {
+            preset: crate::LintPreset::Minimal,
+            select: vec!["style/redundant-boolean-literal".into()],
+            ..LintConfig::default()
+        };
+        let engine = LintEngine::new(&config);
+        engine.fix(&mut LintSession::new(), FileId::new(0), source, policy)
+    }
+
+    let cases = [
+        (
+            "class A { boolean f(boolean flag) { return flag == true; } }",
+            "class A { boolean f(boolean flag) { return flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return true == flag; } }",
+            "class A { boolean f(boolean flag) { return flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return flag == false; } }",
+            "class A { boolean f(boolean flag) { return !flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return false == flag; } }",
+            "class A { boolean f(boolean flag) { return !flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return flag != true; } }",
+            "class A { boolean f(boolean flag) { return !flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return true != flag; } }",
+            "class A { boolean f(boolean flag) { return !flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return flag != false; } }",
+            "class A { boolean f(boolean flag) { return flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return false != flag; } }",
+            "class A { boolean f(boolean flag) { return flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean a, boolean b) { return a == true || b == false; } }",
+            "class A { boolean f(boolean a, boolean b) { return a || !b; } }",
+        ),
+        (
+            "class A { boolean f(boolean a, boolean b) { return (a && b) == false; } }",
+            "class A { boolean f(boolean a, boolean b) { return !(a && b); } }",
+        ),
+        (
+            "class A { boolean f(boolean a, boolean b) { return (a && b) == true; } }",
+            "class A { boolean f(boolean a, boolean b) { return (a && b); } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return !flag == true; } }",
+            "class A { boolean f(boolean flag) { return (!flag); } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { return (flag) == false; } }",
+            "class A { boolean f(boolean flag) { return !(flag); } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { if (flag == true) {} return flag; } }",
+            "class A { boolean f(boolean flag) { if (flag) {} return flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { if (flag == false) {} return flag; } }",
+            "class A { boolean f(boolean flag) { if (!flag) {} return flag; } }",
+        ),
+        (
+            "class A { boolean flag; boolean f() { return this.flag == true; } }",
+            "class A { boolean flag; boolean f() { return this.flag; } }",
+        ),
+        (
+            "class A { boolean g() { return g(); } boolean f() { return g() == true; } }",
+            "class A { boolean g() { return g(); } boolean f() { return g(); } }",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fixed = fix(source, FixPolicy::IncludeUnsafe);
+        assert_eq!(fixed.source, expected, "source {source:?}");
+        assert!(
+            !fixed
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == "style/redundant-boolean-literal"),
+            "source {source:?}"
+        );
+        assert_eq!(
+            fix(&fixed.source, FixPolicy::IncludeUnsafe).source,
+            expected,
+            "second fix for {source:?}"
+        );
+    }
+
+    let source = "class A { boolean f(boolean flag) { return flag == true; } }";
+    let safe = fix(source, FixPolicy::SafeOnly);
+    assert_eq!(safe.source, source);
+    assert!(
+        safe.diagnostics
+            .iter()
+            .any(|d| d.code.as_str() == "style/redundant-boolean-literal")
+    );
+
+    for comments in [
+        "class A { boolean f(boolean flag) { return flag /* keep */ == true; } }",
+        "class A { boolean f(boolean flag) { if (flag /* keep */) return true; else return false; } }",
+    ] {
+        let result = fix(comments, FixPolicy::IncludeUnsafe);
+        assert_eq!(result.source, comments);
+        assert!(result.diagnostics.iter().any(|d| {
+            d.code.as_str() == "style/redundant-boolean-literal" && d.fixes.is_empty()
+        }));
+    }
+}
+
+#[test]
+fn boolean_return_simplifies_with_direct_returns_and_shared_negation() {
+    use crate::{FixPolicy, FixResult};
+
+    fn fix(source: &str, policy: FixPolicy) -> FixResult {
+        let config = LintConfig {
+            preset: crate::LintPreset::Minimal,
+            select: vec!["style/redundant-boolean-literal".into()],
+            ..LintConfig::default()
+        };
+        let engine = LintEngine::new(&config);
+        engine.fix(&mut LintSession::new(), FileId::new(0), source, policy)
+    }
+
+    let cases = [
+        (
+            "class A { boolean f(boolean flag) { if (flag) return true; else return false; } }",
+            "class A { boolean f(boolean flag) { return flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { if (flag) return false; else return true; } }",
+            "class A { boolean f(boolean flag) { return !flag; } }",
+        ),
+        (
+            "class A { boolean f(boolean a, boolean b) { if (a && b) return false; else return true; } }",
+            "class A { boolean f(boolean a, boolean b) { return !(a && b); } }",
+        ),
+        (
+            "class A { boolean f(boolean a, boolean b) { if (a && b) return true; else return false; } }",
+            "class A { boolean f(boolean a, boolean b) { return a && b; } }",
+        ),
+        (
+            "class A { boolean f(boolean flag) { if ((flag)) return false; else return true; } }",
+            "class A { boolean f(boolean flag) { return !(flag); } }",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fixed = fix(source, FixPolicy::IncludeUnsafe);
+        assert_eq!(fixed.source, expected, "source {source:?}");
+        assert!(
+            !fixed
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == "style/redundant-boolean-literal"),
+            "source {source:?}"
+        );
+        assert_eq!(
+            fix(&fixed.source, FixPolicy::IncludeUnsafe).source,
+            expected,
+            "second fix for {source:?}"
+        );
+    }
+
+    let source =
+        "class A { boolean f(boolean flag) { if (flag) return false; else return true; } }";
+    let safe = fix(source, FixPolicy::SafeOnly);
+    assert_eq!(safe.source, source);
+    assert!(
+        safe.diagnostics
+            .iter()
+            .any(|d| d.code.as_str() == "style/redundant-boolean-literal")
+    );
 }

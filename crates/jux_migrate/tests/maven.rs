@@ -381,6 +381,89 @@ fn maven_toolchain_plugin_sets_jdk_without_existing_manifest() {
 }
 
 #[test]
+fn single_module_omits_members_and_remigration_is_stable() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path();
+    write(
+        root,
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>app</artifactId><version>1</version></project>",
+    );
+    let plan = migrate_maven_workspace(&root.join("pom.xml")).expect("migration");
+    assert_eq!(plan.files.len(), 1);
+    let manifest: Value = toml::from_str(&plan.files[0].content).expect("manifest");
+    assert_eq!(
+        manifest["workspace"]["resolver"].as_str(),
+        Some("maven-compat")
+    );
+    assert!(
+        manifest["workspace"].get("members").is_none(),
+        "single-module migration must omit empty members"
+    );
+    fs::write(root.join("jux.toml"), &plan.files[0].content).expect("apply migration");
+    let again = migrate_maven_workspace(&root.join("pom.xml")).expect("remigration");
+    assert_eq!(
+        again.files[0].original.as_deref(),
+        Some(plan.files[0].content.as_str())
+    );
+    assert_eq!(again.files[0].content, plan.files[0].content);
+
+    let existing = "# keep existing settings\n[workspace]\nresolver = \"pubgrub\"\nmembers = [\"custom\"]\n[fmt]\nline-width = 100\n";
+    write(root, "jux.toml", existing);
+    let preserved =
+        migrate_maven_workspace(&root.join("pom.xml")).expect("migration with existing manifest");
+    assert_eq!(preserved.files[0].original.as_deref(), Some(existing));
+    let manifest: Value = toml::from_str(&preserved.files[0].content).expect("manifest");
+    assert_eq!(manifest["workspace"]["resolver"].as_str(), Some("pubgrub"));
+    assert_eq!(manifest["workspace"]["members"][0].as_str(), Some("custom"));
+    assert_eq!(manifest["fmt"]["line-width"].as_integer(), Some(100));
+    assert!(
+        preserved.files[0]
+            .content
+            .contains("# keep existing settings")
+    );
+}
+
+#[test]
+fn reactor_members_keep_declaration_order_and_existing_configuration() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path();
+    write(
+        root,
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging><modules><module>zeta</module><module>alpha</module></modules></project>",
+    );
+    for name in ["zeta", "alpha"] {
+        write(
+            root,
+            &format!("{name}/pom.xml"),
+            &format!(
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>{name}</artifactId></project>"
+            ),
+        );
+    }
+    let existing = "# root settings\n[workspace]\nresolver = \"pubgrub\"\n[workspace.dependencies]\n\"ext:keep\" = \"2\"\n[fmt]\nstyle = \"google\"\n";
+    write(root, "jux.toml", existing);
+    let plan = migrate_maven_workspace(&root.join("pom.xml")).expect("migration");
+    assert_eq!(plan.files[0].original.as_deref(), Some(existing));
+    let manifest: Value = toml::from_str(&plan.files[0].content).expect("root manifest");
+    let members: Vec<_> = manifest["workspace"]["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .map(|member| member.as_str().expect("member path"))
+        .collect();
+    assert_eq!(members, ["zeta", "alpha"]);
+    assert_eq!(manifest["workspace"]["resolver"].as_str(), Some("pubgrub"));
+    assert_eq!(
+        manifest["workspace"]["dependencies"]["ext:keep"].as_str(),
+        Some("2")
+    );
+    assert_eq!(manifest["fmt"]["style"].as_str(), Some("google"));
+    assert!(plan.files[0].content.contains("# root settings"));
+}
+
+#[test]
 fn compiler_release_only_does_not_invent_toolchain() {
     let dir = TempDir::new().expect("temporary directory");
     write(

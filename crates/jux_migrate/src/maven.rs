@@ -684,7 +684,9 @@ pub fn migrate_maven_workspace(pom_path: &Path) -> Result<MavenMigrationPlan, Mi
                 .filter(|m| m.node.value("packaging") != Some("pom"))
                 .map(|m| relative(root_dir, m.path.parent().unwrap_or(Path::new("."))))
                 .collect::<Result<Vec<_>, _>>()?;
-            values.insert("members".into(), strings(members));
+            if reactor || !members.is_empty() {
+                values.insert("members".into(), strings(members));
+            }
             values.insert("resolver".into(), value("maven-compat"));
             defaults(workspace, values);
         }

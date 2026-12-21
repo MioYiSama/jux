@@ -1,4 +1,4 @@
-# jux CLI Reference (v1.0.0)
+# jux CLI Reference (v1.1.0)
 
 `jux` has **21 top-level subcommands** and **8 `jux jdk` subcommands**. All subcommands support `-h`/`--help` and `-V`/`--version`.
 
@@ -44,6 +44,7 @@ Global `config.toml` keys mentioned in docs: `auto_install` (boolean, enables on
 jux init [--name <NAME>] [--group <GROUP>] [--lib | --bin]
 ```
 - Defaults: `--name` = current directory name, `--group` = `com.example`, `--bin` (generates `src/main/java/<group>/App.java`). `--lib` and `--bin` are mutually exclusive.
+- Both `--bin` and `--lib` templates are generated default-formatter compliant (2/4-space layout), so `jux fmt --check` passes immediately without writing format config or a lockfile.
 - Sets `[package].version = "0.1.0"` and `[compile].release` to detected LTS 17/21/25 (fallback `21`).
 - Adds `/target/` to `.gitignore`; refuses to overwrite existing `jux.toml` or source file; validates manifest before writing.
 
@@ -87,7 +88,8 @@ jux tree [-p <PACKAGE>] [--scope <compile|runtime|test-compile|test-runtime|proc
 ```text
 jux clean
 ```
-- Removes `target/classes`, `target/test-classes`, and `target/jux` per module after safety-checking they do not contain other modules or source inputs. Does *not* delete JARs from `jux pack`.
+- Removes `target/classes`, `target/test-classes`, and `target/jux` per module after safety-checking they do not contain other modules or source inputs. Does *not* delete JARs from `jux pack` or other top-level `.jar` files in each module's `target/`.
+- After successful removal, retained immediate regular `.jar` files (ASCII case-insensitive extension; symlinks not followed) are written to stderr as sorted, deduplicated `kept JAR: <path>` notices. Nested or symlinked JARs are not listed; missing target directories are skipped; enumeration errors fail with the path; silent when none remain.
 
 ### `jux pack`
 ```text
@@ -141,6 +143,7 @@ jux task [<NAME>] [--list] [--no-cache] [-p <PACKAGE>]
 ```
 - Runs `[tasks.<name>]` (`sh -c` on Unix, `cmd /C` on Windows). Requires either `<NAME>` or `--list`.
 - Skips execution only when both `inputs` and `outputs` are non-empty, outputs exist, and digests of `run`, `cwd`, `env`, inputs, and outputs match `target/jux/state/task-<blake3(name)>.txt`.
+- Each task actually skipped by the cache writes `{name}: up-to-date (cached)` to stderr once in execution order (shared dependencies deduplicated), never altering task stdout. First runs, input changes, missing outputs, and `--no-cache` print no notice.
 
 ---
 
@@ -154,6 +157,7 @@ jux fmt [PATH...] [--check] [--diff] [--stdin-filename <PATH>]
 ```
 - Zero-JVM, respects `.gitignore` and `.juxignore`. `--check` and `--diff` are mutually exclusive and non-writing.
 - `--stdin-filename` cannot be combined with positional `PATH` args. `--threads 0` = auto.
+- TTY paths and unified diff headers normalize relative to cwd when inside it, drop leading `./` (headers `a/src/...`, never `a/./...`), preserve outside paths/`..`, and use `/` on Windows; actual file identity and read/write paths are unchanged.
 
 ### `jux lint`
 ```text
@@ -163,6 +167,8 @@ jux lint [PATH...] [--fix] [--unsafe-fixes] [--format <tty|json|sarif|checkstyle
          [--color <auto|always|never>] [--threads <N>] [--list-rules]
 ```
 - Zero-JVM single-file syntax and Tier 1 rules. `--stdin-filename` + `--fix` writes fixed source to stdout, diagnostics to stderr.
+- TTY `--fix` writes one `Applied N fixes; M diagnostics remaining` line to stderr after diagnostics (`N` counts accepted source-changing fixes, not formatting; never in JSON/SARIF/Checkstyle); TTY paths normalize relative to cwd.
+- `--format sarif` for `jux lint` includes only Tier 1 rules (registry order preserved; rule catalog emitted even with zero results). Semantic strict rules (`style/unused-local`, `style/unused-method`) are not run by `jux lint`; use `jux check`/LSP. `--list-rules` shows all 56 rules.
 
 ### `jux check`
 ```text
@@ -177,6 +183,9 @@ jux check [PATH...] [--fix] [--unsafe-fixes] [--fmt]
           [--experimental-channel <PROFILE:BUILD>]
 ```
 - Project-level semantic + Tier 2 lint checks. `--fmt` checks formatting (`format/not-formatted`); `--fmt --fix` fixes then formats.
+- TTY `--fix` writes the same single `Applied N fixes; M diagnostics remaining` stderr summary; TTY paths normalize to cwd; SARIF includes both Tier 1 and Tier 2 rules.
+- Strict mode adds `style/unused-local` and `style/unused-method` (`warn`, no fixes; package-private method checks need a complete project view, not detached `--classpath`).
+- Partial notes only for real gaps: dependency-free native projects without `jux.lock` are complete; missing-test-graph notes print once per module only when checked files actually use that module's test view; stdin `--fix` suppresses both partial notes; missing JDKs and stale/corrupt locks are never silent.
 - `--project` conflicts with `--sync`. `--classpath` conflicts with `--project`, `--module`, `--sync`. `--source` and `--target` must be paired and keep host JDK's API view (unlike `--release`).
 
 ---
@@ -203,6 +212,7 @@ jux explain [OPTIONS] <QUERY> [PATH]
 ```
 - `<QUERY>`: fully qualified class name or `Class#member`.
 - Options: `--project`, `--module`, `--release`, `--source` + `--target`, `--add-modules`, `--jdk`, `--classpath`, `--sync`, `--format <tty|json>`, `--color <auto|always|never>`.
+- Project views search the selected module's existing main output (`target/classes`) after module path and before dependency class path, without building or scanning tests; unbuilt output is skipped and explicit `--classpath` stays detached (no injected output). Host JDK `ct.sym` stubs under `--release` use the `host JDK ct.sym stub classfile <major>.<minor>` label with the actual stub version.
 
 ---
 
@@ -230,5 +240,5 @@ jux migrate --from <checkstyle|maven> [PATH]
             [--editorconfig <PATH>] [--output <FILE>] [--dry-run]
 ```
 - `--from checkstyle`: defaults to `checkstyle.xml`, sibling `.editorconfig`, output `jux.toml`.
-- `--from maven`: defaults to `pom.xml`; `--editorconfig` and `--output` are rejected.
+- `--from maven`: defaults to `pom.xml`; `--editorconfig` and `--output` are rejected. Root `[workspace]` keeps `resolver = "maven-compat"` and omits `members` for single-module projects; Reactor projects write members in Maven order without removing existing keys, and re-running migration is stable.
 - `jux migrate --from gradle` does *not* exist in v1.

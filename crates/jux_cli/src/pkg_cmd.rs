@@ -1,5 +1,6 @@
 //! Lock and inspect the ordered workspace dependency graph.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -352,7 +353,12 @@ pub(crate) fn init(args: &InitArgs) -> Result<ExitCode> {
         (false, _) => ProjectKind::Binary,
         (true, true) => bail!("--lib and --bin are mutually exclusive"),
     };
-    let source = project_source(kind, &group, &name);
+    let mut source = project_source(kind, &group, &name);
+    let mut format_session = jux_fmt::FormatSession::new();
+    let formatted = format_session.format(&source.content, &jux_fmt::FormatOptions::default());
+    if formatted.changed {
+        source.content = formatted.output;
+    }
     let manifest_path = cwd.join("jux.toml");
     ensure!(
         !path_exists(&manifest_path)?,
@@ -428,7 +434,7 @@ fn project_source(kind: ProjectKind, group: &str, name: &str) -> ProjectSource {
             ProjectSource {
                 relative: source_root.join("App.java"),
                 content: format!(
-                    "package {group};\n\npublic final class App {{\n    public static void main(String[] args) {{\n        System.out.println(\"Hello from {name}!\");\n    }}\n}}\n"
+                    "package {group};\n\npublic final class App {{\n  public static void main(String[] args) {{\n    System.out.println(\"Hello from {name}!\");\n  }}\n}}\n"
                 ),
                 main: Some(main),
             }
@@ -438,7 +444,7 @@ fn project_source(kind: ProjectKind, group: &str, name: &str) -> ProjectSource {
             ProjectSource {
                 relative: source_root.join(format!("{class}.java")),
                 content: format!(
-                    "package {group};\n\npublic final class {class} {{\n    private {class}() {{}}\n}}\n"
+                    "package {group};\n\npublic final class {class} {{\n  private {class}() {{}}\n}}\n"
                 ),
                 main: None,
             }
@@ -1040,6 +1046,34 @@ fn clean_directory_exists(path: &std::path::Path) -> Result<bool> {
     }
 }
 
+fn collect_kept_jars(target: &Path, kept: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let entries = match fs::read_dir(target) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot enumerate {}", target.display()));
+        }
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("cannot enumerate {}", target.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let is_jar = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jar"));
+        if is_jar {
+            kept.insert(path);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn clean() -> Result<ExitCode> {
     let workspace = workspace()?;
     let mut inputs = Vec::new();
@@ -1071,11 +1105,13 @@ pub(crate) fn clean() -> Result<ExitCode> {
         }
     }
     let mut destinations = Vec::new();
+    let mut kept_jars = BTreeSet::new();
     for module in &workspace.modules {
         let target = module.root.join("target");
         if !clean_directory_exists(&target)? {
             continue;
         }
+        collect_kept_jars(&target, &mut kept_jars)?;
         for name in ["classes", "test-classes", "jux"] {
             let path = target.join(name);
             if !clean_directory_exists(&path)? {
@@ -1112,6 +1148,12 @@ pub(crate) fn clean() -> Result<ExitCode> {
             Err(error) => {
                 return Err(error).with_context(|| format!("cannot clean {}", path.display()));
             }
+        }
+    }
+    if !kept_jars.is_empty() {
+        let mut stderr = io::stderr().lock();
+        for path in kept_jars {
+            writeln!(stderr, "kept JAR: {}", path.display())?;
         }
     }
     Ok(ExitCode::SUCCESS)

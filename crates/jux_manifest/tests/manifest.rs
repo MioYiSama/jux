@@ -614,6 +614,27 @@ fn rejects_unknown_keys_across_all_sections_while_allowing_fmt_and_lint() {
             error.contains("unknown manifest key") || error.contains("must be a table"),
             "{text:?}: {error}"
         );
+        assert!(
+            !error.contains("hint: use top-level [fmt] or .editorconfig"),
+            "unexpected fmt hint for {text:?}: {error}"
+        );
+    }
+
+    for text in [
+        "[workspace]\nfmt = { style = \"google\" }",
+        "[workspace]\nfmt = \"google\"",
+    ] {
+        let error = Manifest::from_toml(text)
+            .expect_err("workspace fmt should be rejected with a hint")
+            .to_string();
+        assert!(
+            error.contains("workspace.fmt: unknown manifest key"),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("\nhint: use top-level [fmt] or .editorconfig"),
+            "{error}"
+        );
     }
 
     let error = Manifest::from_toml(
@@ -627,14 +648,31 @@ fn rejects_unknown_keys_across_all_sections_while_allowing_fmt_and_lint() {
 #[test]
 fn enforces_toolchain_jux_version_constraints() {
     let version = env!("CARGO_PKG_VERSION");
+    let series = concat!(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR")
+    );
+    for req in ["~1.0.0", "=1.0.0", "=1.0"] {
+        for table in ["toolchain", "workspace.toolchain"] {
+            let text = format!("[{table}]\njux = \"{req}\"\n");
+            let error = Manifest::from_toml(&text).expect_err("1.0-only constraint");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{table}.jux: requires jux {req}")),
+                "{error}"
+            );
+        }
+    }
     for req in [
         "1.0",
         "1.0.0",
         ">=1.0, <2.0",
         "^1.0",
-        "~1.0.0",
-        "=1.0.0",
-        "=1.0",
+        &format!("~{version}"),
+        &format!("={version}"),
+        &format!("={series}"),
     ] {
         let text = format!("[toolchain]\njux = \"{req}\"\n");
         Manifest::from_toml(&text).unwrap_or_else(|error| panic!("{req}: {error}"));

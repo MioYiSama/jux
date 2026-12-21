@@ -1,6 +1,6 @@
-# `jux.toml` v1 配置参考（jux 1.0 冻结）
+# `jux.toml` v1 配置参考（jux 1.1.0）
 
-> 本文档记录 `jux` 1.0 / v1 协议中实际解析并生效的 `jux.toml` 字段、默认值、校验规则，以及 `/// jux` 单文件脚本头格式。`jux.toml` v1 已随 jux 1.0 冻结。
+> 本文档记录 `jux` 1.1.0 中实际解析并生效的 `jux.toml` v1 字段、默认值、校验规则，以及 `/// jux` 单文件脚本头格式。v1 协议自 jux 1.0 起冻结；1.1.0 保持清单字段与版本约束语法兼容，新增内容为兼容的 Lint 规则和行为说明。
 > 长期目标态架构蓝图见 [01-cli-and-manifest.md](architecture/01-cli-and-manifest.md)；该蓝图包含尚未实现的配置，实际可用字段以本文档为准。
 > 事实来源：`crates/jux_manifest/src/manifest.rs`、`crates/jux_manifest/src/script.rs`、`crates/jux_fmt/src/options.rs`、`crates/jux_lint/src/config.rs`、`crates/jux_cli/src/lint_cmd.rs`。
 
@@ -9,7 +9,7 @@
 ## 1. 解析与严格校验规则
 
 - `jux.toml` 是纯声明式 TOML；`Manifest::from_toml` / `Manifest::load` 先执行**严格键白名单校验**，再反序列化并校验 `toolchain.jux` / `workspace.toolchain.jux` 版本约束。
-- 除 `[fmt]` 与 `[lint]`（以及 `[workspace.lint]`）的表内容外，各结构表出现未知键都会报错，例如 `compile.relase: unknown manifest key`、`dependencies["a:b"].exlusions: unknown manifest key`。`fmt` 与 `lint` 必须在顶层为表，`[workspace.lint]` 在 Workspace 根清单中必须是表；其内容分别由格式化器与 Lint 解析器处理（`[lint]` / `[workspace.lint]` 也会拒绝未知键，`[fmt]` 当前忽略未识别的键）。
+- 除 `[fmt]` 与 `[lint]`（以及 `[workspace.lint]`）的表内容外，各结构表出现未知键都会报错，例如 `compile.relase: unknown manifest key`、`dependencies["a:b"].exlusions: unknown manifest key`。`fmt` 与 `lint` 必须在顶层为表，`[workspace.lint]` 在 Workspace 根清单中必须是表；其内容分别由格式化器与 Lint 解析器处理（`[lint]` / `[workspace.lint]` 也会拒绝未知键，`[fmt]` 当前忽略未识别的键）。拒绝 `[workspace.fmt]` 时会在原错误后追加 `hint: use top-level [fmt] or .editorconfig`，其他未知键不附加该提示。
 - 顶层允许的键仅限：`package`、`workspace`、`toolchain`、`compile`、`sources`、`dependencies`、`provided-dependencies`、`runtime-dependencies`、`test-dependencies`、`boms`、`annotation-processors`、`test`、`tasks`、`repositories`、`fmt`、`lint`。
 - 清单被识别为原生项目/Workspace 的条件：存在 `[package]` 表，或存在包含 `members` 键的 `[workspace]` 表。Workspace 根清单可以同时声明 `[package]`，此时根目录本身也是一个模块。
 - 除特别说明外，路径字段均相对于声明它的模块根目录；列表字段一旦显式给出，会整体替换默认列表（不会与默认值追加合并）。
@@ -51,7 +51,7 @@ Workspace 中所有模块 ID（`group:name` 或 `name`）必须唯一，否则�
 - 省略操作符与 `^` 采用 caret 语义：`1.0` 等价于 `>=1.0.0, <2.0.0`；`0.0.3` 等价于 `>=0.0.3, <0.0.4`；`1.2` 等价于 `>=1.2.0, <2.0.0`。
 - `~`：指定 1 段时允许到下一个 major（`~1` 为 `>=1.0.0, <2.0.0`），否则允许到下一个 minor（`~1.0.0` 为 `>=1.0.0, <1.1.0`）。
 - `=`：3 段精确匹配；2 段匹配同一 major.minor（`=1.0` 匹配 `1.0.x`）；1 段匹配同一 major。
-- 当前 `jux` 版本为 `1.0.0`；v1 将 `toolchain.jux` 冻结为**清单解析期版本门禁**：约束不满足或语法非法时返回 `toolchain.jux` / `workspace.toolchain.jux` 诊断；透明代理或自动下载匹配版本的二进制属于 post-1.0 功能。
+- 当前 `jux` 版本为 `1.1.0`；v1 将 `toolchain.jux` 冻结为**清单解析期版本门禁**：约束不满足或语法非法时返回 `toolchain.jux` / `workspace.toolchain.jux` 诊断；透明代理或自动下载匹配版本的二进制属于 post-1.0 功能。
 
 ```toml
 [toolchain]
@@ -370,7 +370,7 @@ import-order = ["static", "*", "module"]
 - 规则设置支持两种等价写法：级别字符串 `"allow"`、`"info"`、`"warn"`、`"error"`；或表 `{ level = "warn", max = 20 }`，其中 `level` 必填，`max` 可选且必须大于 0（`max = 0` 报错 `invalid threshold for lint rule: <id>`）。
 - 生效优先级：预设启用 → `select` 启用 → `ignore` 禁用 → `rules` 显式级别（可把规则设为 `"allow"` 关闭，或直接启用预设未包含的规则）。
 - `max` 当前由复杂度规则消费，默认阈值为：`complexity/cyclomatic-complexity` 15、`complexity/too-many-parameters` 7、`complexity/deep-nesting` 4、`complexity/method-too-long` 100（行）。
-- 预设按 `minimal < recommended < strict` 累积：`minimal` 启用最低预设为 `minimal` 的规则；`recommended`（默认）在其上增加最低预设为 `recommended` 的规则；`strict` 再增加最低预设为 `strict` 的规则。两条 `restriction/*` 规则不随任何预设启用，需用 `select` 或 `rules` 显式开启。
+- 预设按 `minimal < recommended < strict` 累积：`minimal` 启用最低预设为 `minimal` 的规则；`recommended`（默认）在其上增加最低预设为 `recommended` 的规则；`strict` 再增加最低预设为 `strict` 的规则，其中包含 `style/unused-local` 与 `style/unused-method`。两条 `restriction/*` 规则不随任何预设启用，需用 `select` 或 `rules` 显式开启。`style/unused-local` 与 `style/unused-method` 默认级别为 `warn`、仅诊断且无自动修复；它们是 Tier 2 语义规则，`jux lint` 不执行，由 `jux check` 与 IDE 共享。
 
 > **配置位置说明（v1）**：顶层 `[lint]` 与 Workspace 根的 `[workspace.lint]` 均为合法且已冻结的配置入口，结构相同；`Manifest` 的严格键校验要求 `[workspace.lint]` 必须是表。`LintConfig::from_toml` 可读取两种写法，同一清单中顶层 `[lint]` 优先于 `[workspace.lint]`。`jux lint` / `jux check` 从被检查文件所在目录向上查找最近的、包含 `[lint]` 或 `[workspace.lint]` 的 `jux.toml`（不含 Lint 表的清单会被跳过）；因此成员清单自己的 `[lint]` 会覆盖祖先根清单的 `[workspace.lint]`。迁移工具复用已有的 `[workspace.lint]`。
 
@@ -387,11 +387,13 @@ ignore = ["suspicious/lowercase-long-suffix"]
 "complexity/cyclomatic-complexity" = { level = "warn", max = 20 }
 ```
 
-### 12.1 规则清单（共 54 条）
+### 12.1 规则清单（共 56 条）
 
 | 规则 ID | 默认级别 | 最低启用预设 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `style/unused-import` | `warn` | `recommended` | 未使用的导入（语义规则）。 |
+| `style/unused-local` | `warn` | `strict` | 未使用的普通局部变量（语义规则，仅诊断）。 |
+| `style/unused-method` | `warn` | `strict` | 未使用的私有/包可见方法（语义规则，仅诊断）。 |
 | `nullness/nullable-dereference` | `error` | `recommended` | 解引用可空值。 |
 | `nullness/nullable-assignment` | `error` | `recommended` | 可空赋值。 |
 | `nullness/redundant-null-check` | `warn` | `strict` | 冗余的空值检查。 |
@@ -445,6 +447,12 @@ ignore = ["suspicious/lowercase-long-suffix"]
 | `complexity/method-too-long` | `warn` | `strict` | 方法过长（默认阈值 100 行）。 |
 | `restriction/avoid-star-import` | `warn` | 无（需显式启用） | 通配符导入。 |
 | `restriction/no-system-print` | `warn` | 无（需显式启用） | 使用系统输出。 |
+
+**strict 未使用规则的默认级别与边界**：
+
+- `style/unused-local`（`warn`，`strict`，无修复）：只报告普通局部声明名（各 `VarDeclarator`、`for` 初始化与增强 `for` 局部），诊断锚定名字而非整行；排除字段、资源、参数、模式变量与匿名占位符，参数参与遮蔽但不报告。单纯赋值左侧不算读取，复合运算、接收者调用、lambda 捕获与方法引用算读取，成员名不算同名局部的读取。
+- `style/unused-method`（`warn`，`strict`，无修复）：私有方法检查整份文件（含嵌套类）；包可见方法仅在完整 Project 视图（`session.view(file).complete`，Detached 为 false）下按 package 检查同包全部已登记源码，包含测试、未选中文件与覆盖源。跳过构造器、无源码体、`public`/`protected`、接口隐式公开、入口 `main`、注解方法、序列化钩子、覆盖/实现及合成方法；继承关系不确定且可能构成覆盖时保守不报。每个视图解析一次调用与 `::` 引用，未解析/歧义引用保守跳过，不拿同名其他类型的已解析调用充数；诊断说明“在当前项目中未发现调用”，并提示反射无法完全判定。
+- 两条规则只由 `jux check`（Project 范围）与 IDE 的语义诊断执行，`jux lint` 不执行；不会出现在 `jux check --fix` 的自动修复候选中。
 
 ---
 

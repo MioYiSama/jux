@@ -1851,6 +1851,7 @@ fn task_visit(
     no_cache: bool,
     active: &mut BTreeSet<String>,
     done: &mut BTreeSet<String>,
+    cached: &mut Vec<String>,
 ) -> Result<(), BuildError> {
     if done.contains(name) {
         return Ok(());
@@ -1864,7 +1865,7 @@ fn task_visit(
         .get(name)
         .ok_or_else(|| invalid(format!("unknown task {name}")))?;
     for dep in &task.depends {
-        task_visit(module, dep, no_cache, active, done)?;
+        task_visit(module, dep, no_cache, active, done, cached)?;
     }
     let mut input = blake3::Hasher::new();
     feed(&mut input, "jux.task.v1");
@@ -1929,6 +1930,8 @@ fn task_visit(
                 )?;
             }
         }
+    } else {
+        cached.push(name.to_owned());
     }
     active.remove(name);
     done.insert(name.to_owned());
@@ -1937,6 +1940,8 @@ fn task_visit(
 
 /// Executes a named task and its prerequisites, caching only declared input/output tasks.
 ///
+/// Returns the names of tasks whose cached results were reused, in execution order.
+///
 /// # Errors
 /// Returns an error for invalid dependencies, unsafe patterns, I/O, or a failed command.
 pub fn task(
@@ -1944,7 +1949,7 @@ pub fn task(
     module_id: &str,
     name: &str,
     no_cache: bool,
-) -> Result<(), BuildError> {
+) -> Result<Vec<String>, BuildError> {
     let root_module;
     let module = if module_id.is_empty() {
         root_module = jux_manifest::WorkspaceModule {
@@ -1960,13 +1965,16 @@ pub fn task(
             .find(|m| m.id == module_id)
             .ok_or_else(|| invalid(format!("unknown module {module_id}")))?
     };
+    let mut cached = Vec::new();
     task_visit(
         module,
         name,
         no_cache,
         &mut BTreeSet::new(),
         &mut BTreeSet::new(),
-    )
+        &mut cached,
+    )?;
+    Ok(cached)
 }
 
 #[cfg(test)]

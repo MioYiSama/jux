@@ -2,7 +2,50 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Component, Path};
+
+/// Renders `path` relative to `cwd` for terminal and patch output.
+///
+/// Absolute paths beneath `cwd` lose the `cwd` prefix; relative paths lose a
+/// leading `.` component. Paths outside `cwd` keep their prefix, and
+/// components are joined with `/` regardless of platform separators.
+pub(crate) fn display_path(path: &Path, cwd: &Path) -> String {
+    let display = if path.is_absolute() {
+        path.strip_prefix(cwd).unwrap_or(path)
+    } else {
+        path
+    };
+    let mut out = String::new();
+    for component in display.components() {
+        match component {
+            Component::CurDir => {}
+            Component::RootDir => {
+                if !out.ends_with('/') {
+                    out.push('/');
+                }
+            }
+            Component::Prefix(prefix) => {
+                out.push_str(&prefix.as_os_str().to_string_lossy().replace('\\', "/"));
+            }
+            Component::Normal(part) => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(&part.to_string_lossy());
+            }
+            Component::ParentDir => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str("..");
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push('.');
+    }
+    out
+}
 
 pub(crate) fn replace_file_safely(path: &Path, content: &[u8]) -> io::Result<()> {
     replace_file_with_writer(path, |file| file.write_all(content))
@@ -130,6 +173,30 @@ fn temp_for(path: &Path) -> io::Result<tempfile::NamedTempFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_path_strips_cwd_and_curdir_without_losing_outside_prefixes() {
+        let cwd = std::env::temp_dir().join("jux-display-cwd");
+        assert_eq!(
+            display_path(&cwd.join("src").join("Scratch.java"), &cwd),
+            "src/Scratch.java"
+        );
+        assert_eq!(
+            display_path(Path::new("./src/Scratch.java"), &cwd),
+            "src/Scratch.java"
+        );
+        assert_eq!(
+            display_path(Path::new("../src/Scratch.java"), &cwd),
+            "../src/Scratch.java"
+        );
+        let outside = cwd
+            .parent()
+            .expect("temp dir has parent")
+            .join("outside")
+            .join("Scratch.java");
+        let expected = outside.to_string_lossy().replace('\\', "/");
+        assert_eq!(display_path(&outside, &cwd), expected);
+    }
 
     #[test]
     fn source_revision_conflicts_and_cleans_up() -> io::Result<()> {

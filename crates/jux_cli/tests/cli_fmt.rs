@@ -1233,3 +1233,137 @@ fn cli_trace_chrome_emits_valid_perfetto_json() {
         "expected the fmt phase span: {document:?}"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the fixture and its end-to-end assertions together"
+)]
+fn fmt_paths_are_cwd_relative_and_keep_outside_prefixes() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = dunce::canonicalize(temp.path()).expect("canonical temp path");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    let scratch = root.join("src/Scratch.java");
+    let messy = "class Scratch{void f(){int x=1;}}\n";
+    fs::write(&scratch, messy).expect("write Scratch.java");
+
+    let abs = scratch.to_string_lossy().into_owned();
+    let run_in = |cwd: &std::path::Path, args: &[String]| {
+        Command::new(JUX_BIN)
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("run jux fmt")
+    };
+
+    let check_invocations = [
+        vec!["fmt".to_owned(), "--check".to_owned()],
+        vec![
+            "fmt".to_owned(),
+            "--check".to_owned(),
+            "./src/Scratch.java".to_owned(),
+        ],
+        vec!["fmt".to_owned(), "--check".to_owned(), abs.clone()],
+    ];
+    for args in &check_invocations {
+        let output = run_in(&root, args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "expected unformatted file for {args:?}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            "Would reformat: src/Scratch.java",
+            "unexpected display path for {args:?}"
+        );
+    }
+
+    let diff_invocations = [
+        vec!["fmt".to_owned(), "--diff".to_owned()],
+        vec![
+            "fmt".to_owned(),
+            "--diff".to_owned(),
+            "./src/Scratch.java".to_owned(),
+        ],
+        vec!["fmt".to_owned(), "--diff".to_owned(), abs.clone()],
+    ];
+    for args in &diff_invocations {
+        let output = run_in(&root, args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "expected diff exit code for {args:?}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("--- a/src/Scratch.java"),
+            "expected relative header for {args:?}: {stdout}"
+        );
+        assert!(
+            stdout.contains("+++ b/src/Scratch.java"),
+            "expected relative header for {args:?}: {stdout}"
+        );
+        assert!(!stdout.contains("a/./"), "unexpected a/./ header: {stdout}");
+        assert!(!stdout.contains("b/./"), "unexpected b/./ header: {stdout}");
+    }
+    assert_eq!(
+        fs::read_to_string(&scratch).expect("unmodified Scratch.java"),
+        messy
+    );
+
+    let work = root.join("work");
+    fs::create_dir_all(&work).expect("mkdir work");
+    let absolute_outside = run_in(
+        &work,
+        &["fmt".to_owned(), "--check".to_owned(), abs.clone()],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&absolute_outside.stdout).trim_end(),
+        format!("Would reformat: {}", abs.replace('\\', "/"))
+    );
+    let relative_outside = run_in(
+        &work,
+        &[
+            "fmt".to_owned(),
+            "--check".to_owned(),
+            "../src/Scratch.java".to_owned(),
+        ],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&relative_outside.stdout).trim_end(),
+        "Would reformat: ../src/Scratch.java"
+    );
+    let normalized_abs = abs.replace('\\', "/");
+    let absolute_diff = run_in(&work, &["fmt".to_owned(), "--diff".to_owned(), abs.clone()]);
+    assert_eq!(absolute_diff.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&absolute_diff.stdout);
+    assert!(
+        stdout.contains(&format!("--- a/{normalized_abs}")),
+        "outside-cwd diff must keep the full prefix: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("+++ b/{normalized_abs}")),
+        "outside-cwd diff must keep the full prefix: {stdout}"
+    );
+    let relative_diff = run_in(
+        &work,
+        &[
+            "fmt".to_owned(),
+            "--diff".to_owned(),
+            "../src/Scratch.java".to_owned(),
+        ],
+    );
+    assert_eq!(relative_diff.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&relative_diff.stdout);
+    assert!(
+        stdout.contains("--- a/../src/Scratch.java"),
+        "relative outside-cwd diff must keep parent components: {stdout}"
+    );
+    assert!(
+        stdout.contains("+++ b/../src/Scratch.java"),
+        "relative outside-cwd diff must keep parent components: {stdout}"
+    );
+}

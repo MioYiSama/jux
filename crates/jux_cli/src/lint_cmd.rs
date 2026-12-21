@@ -16,9 +16,15 @@ use jux_diagnostics::{
     SourceLookup, render_diagnostic, render_diagnostics_checkstyle_xml, render_diagnostics_json,
     render_diagnostics_sarif,
 };
-use jux_lint::{FixPolicy, LintConfig, LintEngine, LintPreset, LintSession};
+use jux_lint::{FixPolicy, LintConfig, LintEngine, LintPreset, LintSession, RuleTier};
 
 use crate::file_io;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportKind {
+    Lint,
+    Check,
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum Format {
@@ -123,6 +129,7 @@ pub(crate) struct CheckedFile {
 #[derive(Debug, Default)]
 struct Batch {
     checked_count: usize,
+    applied_fixes: usize,
     checked: Vec<CheckedFile>,
     errors: Vec<String>,
 }
@@ -258,9 +265,9 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn check(&mut self, path: &Path) -> Result<Option<CheckedFile>> {
+    fn check(&mut self, path: &Path) -> Result<(Option<CheckedFile>, usize)> {
         let source = fs::read_to_string(path).context("failed to read Java source")?;
-        let (fixed, diagnostics) = self.analyze(path, &source)?;
+        let (fixed, diagnostics, applied_fixes) = self.analyze(path, &source)?;
         let source = if let Some(fixed) = fixed {
             if fixed != source {
                 file_io::replace_source_safely(path, source.as_bytes(), fixed.as_bytes())
@@ -270,23 +277,34 @@ impl<'a> Worker<'a> {
         } else {
             source
         };
-        Ok((!diagnostics.is_empty()).then(|| CheckedFile {
-            original_id: None,
-            path: path.to_path_buf(),
-            source,
-            diagnostics,
-        }))
+        Ok((
+            (!diagnostics.is_empty()).then(|| CheckedFile {
+                original_id: None,
+                path: path.to_path_buf(),
+                source,
+                diagnostics,
+            }),
+            applied_fixes,
+        ))
     }
 
-    fn analyze(&mut self, path: &Path, source: &str) -> Result<(Option<String>, Vec<Diagnostic>)> {
+    fn analyze(
+        &mut self,
+        path: &Path,
+        source: &str,
+    ) -> Result<(Option<String>, Vec<Diagnostic>, usize)> {
         u32::try_from(source.len()).context("Java source is larger than 4 GiB")?;
         let engine = self.resolver.resolve(path)?;
         let active = engine.as_ref();
         Ok(if let Some(policy) = self.args.fix_policy() {
             let result = active.fix(&mut self.session, LOCAL_FILE, source, policy);
-            (Some(result.source), result.diagnostics)
+            (
+                Some(result.source),
+                result.diagnostics,
+                result.applied_fixes,
+            )
         } else {
-            (None, active.lint(&mut self.session, LOCAL_FILE, source))
+            (None, active.lint(&mut self.session, LOCAL_FILE, source), 0)
         })
     }
 }
@@ -422,6 +440,31 @@ pub(crate) fn parse_ancestor_config(text: &str) -> Result<Option<LintConfig>> {
         .map_err(Into::into)
 }
 
+fn lint_stdin(args: &LintArgs, worker: &mut Worker<'_>, path: &Path) -> Result<ExitCode> {
+    let mut source = String::new();
+    io::stdin()
+        .read_to_string(&mut source)
+        .context("failed to read Java source from stdin")?;
+    let (fixed, diagnostics, applied_fixes) = worker.analyze(path, &source)?;
+    let file = CheckedFile {
+        original_id: None,
+        path: path.to_owned(),
+        source: fixed.unwrap_or(source),
+        diagnostics,
+    };
+    if args.fix {
+        io::stdout().lock().write_all(file.source.as_bytes())?;
+    }
+    report(
+        args,
+        vec![file],
+        1,
+        args.fix,
+        ReportKind::Lint,
+        applied_fixes,
+    )
+}
+
 pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
     let _span = jux_base::trace::span("cli", "lint");
     if args.list_rules {
@@ -436,21 +479,7 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
     let mut worker = Worker::new(resolver.fork());
 
     if let Some(path) = &args.stdin_filename {
-        let mut source = String::new();
-        io::stdin()
-            .read_to_string(&mut source)
-            .context("failed to read Java source from stdin")?;
-        let (fixed, diagnostics) = worker.analyze(path, &source)?;
-        let file = CheckedFile {
-            original_id: None,
-            path: path.clone(),
-            source: fixed.unwrap_or(source),
-            diagnostics,
-        };
-        if args.fix {
-            io::stdout().lock().write_all(file.source.as_bytes())?;
-        }
-        return report(args, vec![file], 1, args.fix);
+        return lint_stdin(args, &mut worker, path);
     }
 
     let default = [PathBuf::from(".")];
@@ -493,9 +522,11 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
                     Ok(_) => (),
                     Err(error) => result.errors.push(error.to_string()),
                 }
-                if result.checked_count > 0 || !result.errors.is_empty() {
+                if result.checked_count > 0 || result.applied_fixes > 0 || !result.errors.is_empty()
+                {
                     let mut batch = batch.lock().expect("lint batch lock poisoned");
                     batch.checked_count += result.checked_count;
+                    batch.applied_fixes += result.applied_fixes;
                     batch.checked.append(&mut result.checked);
                     batch.errors.append(&mut result.errors);
                 }
@@ -506,9 +537,17 @@ pub(crate) fn run(args: &LintArgs) -> Result<ExitCode> {
     let Batch {
         checked,
         checked_count,
+        applied_fixes,
         mut errors,
     } = batch.into_inner().expect("lint batch lock poisoned");
-    let code = report(args, checked, checked_count, false)?;
+    let code = report(
+        args,
+        checked,
+        checked_count,
+        false,
+        ReportKind::Lint,
+        applied_fixes,
+    )?;
     if !errors.is_empty() {
         errors.sort_unstable();
         bail!("{}", errors.join("\n"));
@@ -565,8 +604,9 @@ fn collect_file(
         worker.check(path).map(Some)
     })();
     match result {
-        Ok(Some(checked)) => {
+        Ok(Some((checked, applied_fixes))) => {
             batch.checked_count += 1;
+            batch.applied_fixes += applied_fixes;
             if let Some(checked) = checked {
                 batch.checked.push(checked);
             }
@@ -592,8 +632,14 @@ pub(crate) fn report(
     mut checked: Vec<CheckedFile>,
     checked_count: usize,
     stderr: bool,
+    kind: ReportKind,
+    applied_fixes: usize,
 ) -> Result<ExitCode> {
     checked.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let cwd = matches!(args.format, Format::Tty)
+        .then(std::env::current_dir)
+        .transpose()
+        .context("failed to resolve the current directory")?;
     let mut diagnostics = Vec::new();
     let mut sources = Sources::default();
     let mut ids = HashMap::new();
@@ -605,9 +651,11 @@ pub(crate) fn report(
     for file in checked {
         let id = FileId::new(u32::try_from(sources.0.len())?);
         let index = LineIndex::try_new(&file.source)?;
-        sources
-            .0
-            .push((file.path.to_string_lossy().into_owned(), file.source, index));
+        let path = match &cwd {
+            Some(cwd) => file_io::display_path(&file.path, cwd),
+            None => file.path.to_string_lossy().into_owned(),
+        };
+        sources.0.push((path, file.source, index));
         let remap = |original| {
             if file.original_id.is_none() {
                 id
@@ -642,6 +690,7 @@ pub(crate) fn report(
             &sources,
             checked_count,
             color,
+            kind,
             &mut io::stderr().lock(),
         )?;
     } else {
@@ -651,7 +700,15 @@ pub(crate) fn report(
             &sources,
             checked_count,
             color,
+            kind,
             &mut io::stdout().lock(),
+        )?;
+    }
+    if matches!(args.format, Format::Tty) && args.fix {
+        writeln!(
+            io::stderr().lock(),
+            "Applied {applied_fixes} fixes; {} diagnostics remaining",
+            diagnostics.len()
         )?;
     }
     Ok(ExitCode::from(u8::from(diagnostics.iter().any(|d| {
@@ -665,6 +722,7 @@ fn render(
     sources: &Sources,
     checked_count: usize,
     color: bool,
+    kind: ReportKind,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let version = env!("CARGO_PKG_VERSION");
@@ -684,6 +742,7 @@ fn render(
         OutputFormat::Sarif => {
             let rules: Vec<_> = jux_lint::rules()
                 .iter()
+                .filter(|rule| kind == ReportKind::Check || rule.tier == RuleTier::Syntax)
                 .map(|rule| RuleDescriptor {
                     code: rule.code,
                     summary: rule.summary,

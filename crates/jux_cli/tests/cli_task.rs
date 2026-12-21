@@ -99,6 +99,132 @@ fn task_cache_boundaries() -> io::Result<()> {
 }
 
 #[test]
+fn cached_task_reports_once_without_executing() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    let input = project.join("Input.java");
+    fs::write(&input, "input")?;
+    fs::write(
+        project.join("jux.toml"),
+        "[package]\nname='fixture'\n[tasks.generate]\nrun='echo ran >> runs.txt'\ninputs=['Input.java']\noutputs=['runs.txt']\n",
+    )?;
+
+    let first = invoke(root, &project, &[])?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&first.stderr), "");
+    assert_eq!(String::from_utf8_lossy(&first.stdout), "");
+    assert_eq!(count_runs(&project)?, 1);
+
+    let cached = invoke(root, &project, &[])?;
+    assert!(
+        cached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cached.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cached.stderr),
+        "generate: up-to-date (cached)\n"
+    );
+    assert_eq!(count_runs(&project)?, 1, "cached task must not execute");
+
+    fs::write(&input, "changed")?;
+    let changed = invoke(root, &project, &[])?;
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&changed.stderr), "");
+    assert_eq!(count_runs(&project)?, 2);
+
+    fs::remove_file(project.join("runs.txt"))?;
+    let missing = invoke(root, &project, &[])?;
+    assert!(
+        missing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&missing.stderr), "");
+    assert_eq!(count_runs(&project)?, 1);
+
+    let no_cache = invoke(root, &project, &["--no-cache"])?;
+    assert!(
+        no_cache.status.success(),
+        "{}",
+        String::from_utf8_lossy(&no_cache.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&no_cache.stderr), "");
+    assert_eq!(count_runs(&project)?, 2);
+    Ok(())
+}
+
+#[test]
+fn cached_dependencies_report_once_in_execution_order() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    fs::write(project.join("Input.java"), "input")?;
+    fs::write(
+        project.join("jux.toml"),
+        r"[package]
+name = 'fixture'
+
+[tasks.prep]
+run = 'echo prep >> runs.txt && echo prep > prep.txt'
+inputs = ['Input.java']
+outputs = ['prep.txt']
+
+[tasks.first]
+depends = ['prep']
+run = 'echo first >> runs.txt && echo first > first.txt'
+inputs = ['Input.java']
+outputs = ['first.txt']
+
+[tasks.second]
+depends = ['prep']
+run = 'echo second >> runs.txt && echo second > second.txt'
+inputs = ['Input.java']
+outputs = ['second.txt']
+
+[tasks.generate]
+depends = ['first', 'second']
+run = 'echo generate >> runs.txt && echo generate > generate.txt'
+inputs = ['Input.java']
+outputs = ['generate.txt']
+",
+    )?;
+
+    let first = invoke(root, &project, &[])?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&first.stderr), "");
+    assert_eq!(count_runs(&project)?, 4);
+
+    let cached = invoke(root, &project, &[])?;
+    assert!(
+        cached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cached.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cached.stderr),
+        "prep: up-to-date (cached)\nfirst: up-to-date (cached)\nsecond: up-to-date (cached)\ngenerate: up-to-date (cached)\n"
+    );
+    assert_eq!(count_runs(&project)?, 4, "cached dependencies must not run");
+    Ok(())
+}
+
+#[test]
 fn missing_output_never_caches() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

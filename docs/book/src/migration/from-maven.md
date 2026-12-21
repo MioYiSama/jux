@@ -19,7 +19,7 @@ jux migrate --from maven
 
 ### Project Structure and Workspace
 
-- Follows local relative `<parent>` paths to resolve the effective POM; the root manifest always receives `[workspace]` and `resolver = "maven-compat"` (`members = []` for single-module projects, Reactor submodules become `[workspace] members`), skipping non-root `packaging = pom` aggregator modules.
+- Follows local relative `<parent>` paths to resolve the effective POM; the root manifest always receives `[workspace]` and `resolver = "maven-compat"`, skipping non-root `packaging = pom` aggregator modules. `members` is written only for Reactor projects (or a non-empty member list): a single-module project omits the key instead of writing `members = []`, while existing user keys are never removed. Reactor members are written in Maven module order, and re-running migration on its own output is stable.
 - Single-module projects write `[package]` and `[compile]` in the root manifest; Reactor roots declaring shared toolchains, BOMs, or dependency management write `[workspace.toolchain]`, `[workspace.boms]`, and `[workspace.dependencies]`.
 - Each buildable module gets `[package]`: `group`, `name` (`artifactId`), `version`, `description`, and `license` (the first name from `<licenses>`).
 - Dependencies on local modules within the Reactor are converted to relative `path = "..."` dependencies when versions match.
@@ -66,11 +66,10 @@ Migration reports the following items to stderr for manual review:
 
 ## Using the `maven-compat` Resolver
 
-By default, migration writes the following to the root manifest:
+By default, migration writes the following to the root manifest (single-module projects omit `members`; Reactor projects also add `members` in Maven module order):
 
 ```toml
 [workspace]
-members = [...]
 resolver = "maven-compat"
 ```
 

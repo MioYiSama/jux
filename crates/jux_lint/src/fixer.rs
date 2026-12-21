@@ -20,6 +20,8 @@ pub struct FixResult {
     pub source: String,
     /// Diagnostics on the final source.
     pub diagnostics: Vec<Diagnostic>,
+    /// Number of code fixes adopted by the final revision.
+    pub applied_fixes: usize,
 }
 fn conflicts(a: &TextEdit, b: &TextEdit) -> bool {
     let (a1, a2) = (a.range.start(), a.range.end());
@@ -88,25 +90,26 @@ fn stop_at_zero_errors<E>(_first_candidate: bool, errors: usize, _accepted: &[E]
 )]
 fn select_best<E, T, M: Copy>(
     baseline: M,
-    initial: Option<(T, M)>,
-    candidates: impl IntoIterator<Item = Vec<E>>,
+    initial: Option<(T, M, usize)>,
+    candidates: impl IntoIterator<Item = (Vec<E>, usize)>,
     mut can_extend: impl FnMut(&[E], &[E]) -> bool,
     mut evaluate: impl FnMut(&[E]) -> Option<(T, M)>,
     no_worse: impl Fn(M, M) -> bool,
     improves: impl Fn(M, M) -> bool,
     should_break: impl Fn(bool, M, &[E]) -> bool,
-) -> Option<T> {
+) -> Option<(T, usize)> {
     let mut accepted: Vec<E> = Vec::new();
     let (mut best, mut best_metric) = match initial {
-        Some((value, metric)) => (Some(value), Some(metric)),
+        Some((value, metric, groups)) => (Some((value, groups)), Some(metric)),
         None => (None, None),
     };
+    let mut applied_fixes = 0usize;
     if let Some(metric) = best_metric
         && should_break(true, metric, &accepted)
     {
         return best;
     }
-    for edits in candidates {
+    for (edits, groups) in candidates {
         let old_len = accepted.len();
         if old_len != 0 && !can_extend(&accepted, &edits) {
             continue;
@@ -120,9 +123,10 @@ fn select_best<E, T, M: Copy>(
             accepted.truncate(old_len);
             continue;
         }
+        applied_fixes += groups;
         if best_metric.is_none_or(|best| improves(metric, best)) {
             best_metric = Some(metric);
-            best = Some(value);
+            best = Some((value, applied_fixes));
             if should_break(old_len == 0, metric, &accepted) {
                 break;
             }
@@ -139,26 +143,8 @@ fn semantic_diagnostics(
     let snapshot = host.snapshot();
     let session = snapshot.session();
     let source = session.text(file).to_owned();
-    let report = session.check_file(file);
-    let mut diagnostics: Vec<_> = report
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| {
-            !crate::rule::rules().iter().any(|meta| {
-                meta.tier == crate::rule::RuleTier::Semantic
-                    && meta.code == diagnostic.code.as_str()
-            })
-        })
-        .cloned()
-        .collect();
-    diagnostics.extend(engine.lint_with_semantic(&report, &source, file));
-    diagnostics.extend(crate::tier2::lint_semantic(
-        &report,
-        &source,
-        &engine.config,
-    ));
-    diagnostics
-        .sort_by(|a, b| (a.primary_span.range, &a.code).cmp(&(b.primary_span.range, &b.code)));
+    let diagnostics =
+        crate::check_session_diagnostics(&session, file, engine, crate::UsageScope::File);
     (source, diagnostics)
 }
 
@@ -173,6 +159,7 @@ impl LintEngine {
         policy: FixPolicy,
     ) -> FixResult {
         let (mut source, mut diagnostics) = semantic_diagnostics(self, host, file_id);
+        let mut applied_fixes = 0;
         for _ in 0..10 {
             let baseline = error_counts(&diagnostics);
             let mut candidates: Vec<_> = diagnostics
@@ -203,10 +190,12 @@ impl LintEngine {
             if all.is_empty() {
                 break;
             }
+            let full_groups = selected.len();
             let best = select_best(
                 baseline,
                 None,
-                std::iter::once(all).chain(selected),
+                std::iter::once((all, full_groups))
+                    .chain(selected.into_iter().map(|edits| (edits, 1))),
                 |accepted, edits| {
                     !edits
                         .iter()
@@ -226,10 +215,14 @@ impl LintEngine {
                 improves_counts,
                 break_after_full_candidate,
             );
-            if let Some((next, remaining)) = best {
+            if let Some(((next, remaining), fixes)) = best {
+                let changed = next != source;
                 host.update_file(file_id, std::sync::Arc::from(next.as_str()));
                 source = next;
                 diagnostics = remaining;
+                if changed {
+                    applied_fixes += fixes;
+                }
             } else {
                 host.update_file(file_id, std::sync::Arc::from(source.as_str()));
                 break;
@@ -238,6 +231,7 @@ impl LintEngine {
         FixResult {
             source,
             diagnostics,
+            applied_fixes,
         }
     }
 
@@ -251,6 +245,7 @@ impl LintEngine {
     ) -> FixResult {
         let mut source = source.to_owned();
         let mut parsed = parse_with_cache(&source, ParseMode::Full, &mut session.cache);
+        let mut applied_fixes = 0;
         for _ in 0..10 {
             let diagnostics = self.lint_parsed(file_id, &source, &parsed);
             let mut candidates: Vec<(&str, &CodeFix)> = diagnostics
@@ -284,17 +279,19 @@ impl LintEngine {
                 return FixResult {
                     source,
                     diagnostics,
+                    applied_fixes,
                 };
             }
+            let full_groups = selected.len();
             let baseline = parsed.errors().len();
             let initial = candidate(&source, &all, baseline, session).map(|value| {
                 let errors = value.1.errors().len();
-                (value, errors)
+                (value, errors, full_groups)
             });
             let next = select_best(
                 baseline,
                 initial,
-                selected,
+                selected.into_iter().map(|edits| (edits, 1)),
                 |_, _| true,
                 |accepted| {
                     candidate(&source, accepted, baseline, session).map(|value| {
@@ -306,25 +303,29 @@ impl LintEngine {
                 improves_parse,
                 stop_at_zero_errors,
             );
-            let Some((next, next_parsed)) = next else {
+            let Some(((next, next_parsed), fixes)) = next else {
                 return FixResult {
                     source,
                     diagnostics,
+                    applied_fixes,
                 };
             };
             if next == source {
                 return FixResult {
                     source,
                     diagnostics,
+                    applied_fixes,
                 };
             }
             source = next;
             parsed = next_parsed;
+            applied_fixes += fixes;
         }
         let diagnostics = self.lint_parsed(file_id, &source, &parsed);
         FixResult {
             source,
             diagnostics,
+            applied_fixes,
         }
     }
 }
@@ -333,14 +334,16 @@ impl LintEngine {
 mod tests {
     use super::*;
 
+    type Metric = (usize, usize);
+
     #[test]
     fn selection_keeps_first_strictly_best_counts() {
-        let metrics = [(0, 1), (1, 1), (0, 1)];
+        let metrics = [(0usize, 1usize), (1, 1), (0, 1)];
         let mut next_metric = metrics.into_iter();
         let best = select_best(
             (1, 1),
-            None::<(usize, (usize, usize))>,
-            [vec![1], vec![2], vec![3]],
+            None::<(usize, Metric, usize)>,
+            [(vec![1], 1), (vec![2], 1), (vec![3], 1)],
             |_, _| true,
             |accepted| {
                 let metric = next_metric.next().expect("metric per candidate");
@@ -350,18 +353,30 @@ mod tests {
             improves_counts,
             |_, _, _| false,
         );
-        assert_eq!(best, Some(1));
+        assert_eq!(best, Some((1, 1)));
     }
 
     #[test]
     fn selection_truncates_rejected_candidates() {
-        let metrics = [Some((0, 0)), Some((0, 2)), None, Some((0, 1)), Some((0, 0))];
+        let metrics = [
+            Some((0usize, 0usize)),
+            Some((0, 2)),
+            None,
+            Some((0, 1)),
+            Some((0, 0)),
+        ];
         let mut next_metric = metrics.into_iter();
         let mut seen = Vec::new();
         let best = select_best(
             (1, 1),
-            None::<(usize, (usize, usize))>,
-            [vec![1], vec![2], vec![3], vec![4], vec![5]],
+            None::<(usize, Metric, usize)>,
+            [
+                (vec![1], 1),
+                (vec![2], 1),
+                (vec![3], 1),
+                (vec![4], 1),
+                (vec![5], 1),
+            ],
             |_, _| true,
             |accepted| {
                 seen.push(accepted.to_vec());
@@ -372,7 +387,7 @@ mod tests {
             improves_counts,
             |_, _, _| false,
         );
-        assert_eq!(best, Some(1));
+        assert_eq!(best, Some((1, 1)));
         assert_eq!(
             seen,
             [vec![1], vec![1, 2], vec![1, 3], vec![1, 4], vec![1, 4, 5],]
@@ -380,12 +395,46 @@ mod tests {
     }
 
     #[test]
+    fn selection_counts_groups_once_and_snapshots_only_improvements() {
+        let metrics = [
+            Some((1usize, 0usize)),
+            Some((1, 0)),
+            Some((0, 2)),
+            Some((0, 1)),
+            Some((0, 0)),
+            Some((1, 1)),
+        ];
+        let mut next_metric = metrics.into_iter();
+        let best = select_best(
+            (1, 1),
+            None::<(usize, Metric, usize)>,
+            [
+                (vec![1, 2], 1),
+                (vec![3], 1),
+                (vec![4], 1),
+                (vec![5, 6], 2),
+                (vec![7], 1),
+                (vec![8], 3),
+            ],
+            |_, _| true,
+            |accepted| {
+                let metric = next_metric.next().expect("metric per candidate")?;
+                Some((*accepted.last().expect("accepted edit"), metric))
+            },
+            no_worse_counts,
+            improves_counts,
+            |_, _, _| false,
+        );
+        assert_eq!(best, Some((7, 5)));
+    }
+
+    #[test]
     fn selection_breaks_after_accepted_full_candidate() {
         let mut seen = Vec::new();
         let best = select_best(
             (1, 1),
-            None::<(usize, (usize, usize))>,
-            [vec![1, 2], vec![3, 4]],
+            None::<(usize, Metric, usize)>,
+            [(vec![1, 2], 1), (vec![3, 4], 1)],
             |_, _| true,
             |accepted| {
                 seen.push(accepted.to_vec());
@@ -395,14 +444,14 @@ mod tests {
             improves_counts,
             break_after_full_candidate,
         );
-        assert_eq!(best, Some(1));
+        assert_eq!(best, Some((1, 1)));
         assert_eq!(seen, [vec![1, 2]]);
 
         let mut seen = Vec::new();
         let best = select_best(
             (1, 1),
-            None::<(usize, (usize, usize))>,
-            [vec![1], vec![2]],
+            None::<(usize, Metric, usize)>,
+            [(vec![1], 1), (vec![2], 1)],
             |_, _| true,
             |accepted| {
                 seen.push(accepted.to_vec());
@@ -412,7 +461,7 @@ mod tests {
             improves_counts,
             break_after_full_candidate,
         );
-        assert_eq!(best, Some(1));
+        assert_eq!(best, Some((1, 1)));
         assert_eq!(seen, [vec![1], vec![1, 2]]);
     }
 
@@ -420,21 +469,21 @@ mod tests {
     fn selection_respects_initial_parse_candidate() {
         let best = select_best(
             0usize,
-            Some((99usize, 0usize)),
-            [vec![1], vec![2]],
+            Some((99usize, 0usize, 7usize)),
+            [(vec![1], 1), (vec![2], 1)],
             |_, _| true,
             |accepted| Some((*accepted.last().expect("accepted edit"), 0usize)),
             |errors, baseline| errors <= baseline,
             improves_parse,
             |_, _, _| false,
         );
-        assert_eq!(best, Some(99));
+        assert_eq!(best, Some((99, 7)));
 
         let mut errors = [1usize, 0, 1].into_iter();
         let best = select_best(
             1usize,
-            None::<(usize, usize)>,
-            [vec![1], vec![2], vec![3]],
+            None::<(usize, usize, usize)>,
+            [(vec![1], 1), (vec![2], 1), (vec![3], 1)],
             |_, _| true,
             |accepted| {
                 Some((
@@ -446,7 +495,7 @@ mod tests {
             improves_parse,
             |_, _, _| false,
         );
-        assert_eq!(best, Some(2));
+        assert_eq!(best, Some((2, 2)));
     }
 
     #[test]
@@ -454,8 +503,8 @@ mod tests {
         let mut evaluations = 0;
         let best = select_best(
             0usize,
-            Some((0usize, 0usize)),
-            [vec![1], vec![2]],
+            Some((0usize, 0usize, 4usize)),
+            [(vec![1], 1), (vec![2], 1)],
             |_, _| true,
             |accepted| {
                 evaluations += 1;
@@ -465,14 +514,14 @@ mod tests {
             improves_parse,
             stop_at_zero_errors,
         );
-        assert_eq!(best, Some(0));
+        assert_eq!(best, Some((0, 4)));
         assert_eq!(evaluations, 0);
 
         let mut evaluations = 0;
         let best = select_best(
             1usize,
-            Some((0usize, 1usize)),
-            [vec![1], vec![2], vec![3]],
+            Some((0usize, 1usize, 5usize)),
+            [(vec![1], 1), (vec![2], 1), (vec![3], 1)],
             |_, _| true,
             |accepted| {
                 evaluations += 1;
@@ -485,7 +534,33 @@ mod tests {
             improves_parse,
             stop_at_zero_errors,
         );
-        assert_eq!(best, Some(1));
+        assert_eq!(best, Some((1, 1)));
         assert_eq!(evaluations, 1);
+    }
+
+    #[test]
+    fn fix_reports_applied_code_fixes_and_stops_when_clean() {
+        let config = crate::LintConfig::from_toml(
+            "[lint]\npreset = 'minimal'\n[lint.rules]\n'suspicious/lowercase-long-suffix' = 'warn'\n",
+        )
+        .expect("lint config");
+        let engine = LintEngine::new(&config);
+        let mut session = LintSession::new();
+        let first = engine.fix(
+            &mut session,
+            FileId::new(0),
+            "class X { long a = 1l, b = 2l; }\n",
+            FixPolicy::SafeOnly,
+        );
+        assert_eq!(first.source, "class X { long a = 1L, b = 2L; }\n");
+        assert_eq!(first.applied_fixes, 2);
+        let second = engine.fix(
+            &mut session,
+            FileId::new(0),
+            &first.source,
+            FixPolicy::SafeOnly,
+        );
+        assert_eq!(second.source, first.source);
+        assert_eq!(second.applied_fixes, 0);
     }
 }

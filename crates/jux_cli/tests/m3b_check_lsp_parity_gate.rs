@@ -368,3 +368,210 @@ fn check_and_editor_have_identical_diagnostics_and_safe_fixes() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compares CLI and LSP strict diagnostics across opening and two document edits"
+)]
+fn strict_unused_diagnostics_match_check_and_refresh_on_edits() {
+    fn assert_parity(root: &Path, path: &Path, source: &str, cli: &Value, lsp_items: &Value) {
+        let relative = path.strip_prefix(root).expect("file under root");
+        let cli_items = cli["diagnostics"].as_array().expect("CLI diagnostics");
+        let expected: Vec<Value> = cli_items
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic["primary_span"]["path"]
+                    .as_str()
+                    .is_some_and(|candidate| Path::new(candidate).ends_with(relative))
+            })
+            .cloned()
+            .collect();
+        let lsp_items = lsp_items.as_array().expect("LSP diagnostics");
+        let mut actual: Vec<_> = lsp_items.iter().map(lsp_key).collect();
+        let mut wanted: Vec<_> = expected.iter().map(cli_key).collect();
+        actual.sort();
+        wanted.sort();
+        assert_eq!(actual, wanted, "diagnostics for {}", path.display());
+        for item in lsp_items {
+            let start = byte_offset(source, &item["range"]["start"]);
+            let end = byte_offset(source, &item["range"]["end"]);
+            let matching = expected
+                .iter()
+                .find(|diagnostic| cli_key(diagnostic) == lsp_key(item))
+                .expect("matching CLI diagnostic");
+            let range = &matching["primary_span"]["utf8_range"];
+            assert_eq!(
+                start,
+                usize::try_from(range["start"].as_u64().expect("CLI start")).expect("start fits"),
+                "UTF-8 start offset"
+            );
+            assert_eq!(
+                end,
+                usize::try_from(range["end"].as_u64().expect("CLI end")).expect("end fits"),
+                "UTF-8 end offset"
+            );
+        }
+    }
+
+    let temp = TempDir::new().expect("workspace");
+    let root_path = fs::canonicalize(temp.path()).expect("canonical workspace");
+    let root = root_path.as_path();
+    fs::write(
+        root.join("jux.toml"),
+        "[package]\nname = \"strictparity\"\n\n[lint]\npreset = \"strict\"\n",
+    )
+    .expect("manifest");
+    let dir = root.join("src/main/java/parity");
+    fs::create_dir_all(&dir).expect("source directory");
+    let app = dir.join("App.java");
+    let base = r"package parity;
+
+public final class App {
+    public static void main(String[] args) {
+        int x = 1;
+        int y = 2;
+        int z = 3;
+        App app = new App();
+        app.run();
+        app.shared();
+    }
+
+    private void run() {
+    }
+
+    void shared() {
+    }
+
+    void unused() {
+    }
+}
+";
+    let called = base.replace(
+        "        app.shared();\n",
+        "        app.shared();\n        app.unused();\n",
+    );
+    assert_ne!(called, base, "edit must add a call");
+    let peer = r"package parity;
+
+public final class Peer {
+    public void invoke(App app) {
+        app.shared();
+    }
+}
+";
+    fs::write(&app, base).expect("write App source");
+    fs::write(dir.join("Peer.java"), peer).expect("write Peer source");
+
+    let cli = run_check(root, &[]);
+    let cli_items = cli["diagnostics"].as_array().expect("CLI diagnostics");
+    assert_eq!(
+        cli_items
+            .iter()
+            .filter(|diagnostic| diagnostic["code"] == "style/unused-local")
+            .count(),
+        3,
+        "{cli}"
+    );
+    assert_eq!(
+        cli_items
+            .iter()
+            .filter(|diagnostic| diagnostic["code"] == "style/unused-method")
+            .count(),
+        1,
+        "{cli}"
+    );
+
+    let mut lsp = Lsp::new(root);
+    lsp.until(|message| {
+        message["method"] == "jux/status" && message["params"]["stage"] == "GlobalIndexReady"
+    });
+    let document_uri = uri(&app);
+    lsp.notify(
+        "textDocument/didOpen",
+        &json!({"textDocument":{"uri":document_uri,"languageId":"java","version":1,"text":base}}),
+    );
+    let published_open = lsp.until(|message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == document_uri
+            && message["params"]["version"] == 1
+    });
+    let initial = published_open["params"]["diagnostics"].clone();
+    assert_parity(root, &app, base, &cli, &initial);
+    let unused_start = base.find("void unused()").expect("unused method") + "void ".len();
+    let initial_methods: Vec<_> = initial
+        .as_array()
+        .expect("initial diagnostics")
+        .iter()
+        .filter(|diagnostic| diagnostic["code"] == "style/unused-method")
+        .collect();
+    assert_eq!(initial_methods.len(), 1, "{initial}");
+    assert_eq!(
+        byte_offset(base, &initial_methods[0]["range"]["start"]),
+        unused_start
+    );
+    assert_eq!(
+        byte_offset(base, &initial_methods[0]["range"]["end"]),
+        unused_start + "unused".len()
+    );
+
+    lsp.notify(
+        "textDocument/didChange",
+        &json!({
+            "textDocument":{"uri":document_uri,"version":2},
+            "contentChanges":[{"text":called.as_str()}]
+        }),
+    );
+    let published_called = lsp.until(|message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == document_uri
+            && message["params"]["version"] == 2
+    });
+    let after_call = published_called["params"]["diagnostics"].clone();
+    let after_call_items = after_call.as_array().expect("diagnostics after call");
+    assert!(
+        after_call_items
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "style/unused-method"),
+        "{after_call}"
+    );
+    assert_eq!(
+        after_call_items
+            .iter()
+            .filter(|diagnostic| diagnostic["code"] == "style/unused-local")
+            .count(),
+        3,
+        "{after_call}"
+    );
+
+    lsp.notify(
+        "textDocument/didChange",
+        &json!({
+            "textDocument":{"uri":document_uri,"version":3},
+            "contentChanges":[{"text":base}]
+        }),
+    );
+    let published_restored = lsp.until(|message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == document_uri
+            && message["params"]["version"] == 3
+    });
+    let restored = published_restored["params"]["diagnostics"].clone();
+    drop(lsp);
+
+    fs::write(&app, &called).expect("write called App source");
+    let cli_called = run_check(root, &[]);
+    assert_parity(root, &app, &called, &cli_called, &after_call);
+
+    fs::write(&app, base).expect("restore App source");
+    let cli_restored = run_check(root, &[]);
+    assert_parity(root, &app, base, &cli_restored, &restored);
+    let restored_methods: Vec<_> = restored
+        .as_array()
+        .expect("restored diagnostics")
+        .iter()
+        .filter(|diagnostic| diagnostic["code"] == "style/unused-method")
+        .collect();
+    assert_eq!(restored_methods.len(), 1, "{restored}");
+    assert_eq!(restored_methods[0]["range"], initial_methods[0]["range"]);
+}

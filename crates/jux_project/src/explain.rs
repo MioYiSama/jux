@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    fmt, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -21,7 +21,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::model::{
-    ModelCompleteness, ModelGap, ModelGapKind, ModuleModel, ProjectModel, SearchPathEntry,
+    BuildSystemKind, DependencyScope, ModelCompleteness, ModelGap, ModelGapKind, ModuleModel,
+    ProjectModel, SearchPathEntry,
 };
 
 /// Overrides for one symbol lookup; these never alter the imported project.
@@ -386,6 +387,7 @@ pub fn explain_symbol<'a>(
 ) -> Result<Explanation<'a>, ExplainError> {
     let (name, member) = parse_query(query)?;
     let module = select_module(model, options)?;
+    let own_output = module_main_output(model, module)?;
     let jdk = model.jdks.get(&module.jdk);
     let host_release = jdk
         .filter(|jdk| jdk.home.is_some())
@@ -443,7 +445,7 @@ pub fn explain_symbol<'a>(
         search.scan(
             &name,
             SearchRole::Classpath,
-            &module.ordered_classpath,
+            classpath_with_own(model, module, own_output.as_ref()),
             &mut result,
         )?;
         if result.winner.is_some() {
@@ -475,6 +477,64 @@ pub fn explain_symbol<'a>(
         invisibility,
         completeness: explanation_completeness(&model.completeness, module),
     })
+}
+
+fn module_main_output(
+    model: &ProjectModel,
+    module: &ModuleModel,
+) -> Result<Option<(SearchPathEntry, PathBuf)>, ExplainError> {
+    if model.build_system == BuildSystemKind::Detached
+        || module.output_dirs.main.as_os_str().is_empty()
+    {
+        return Ok(None);
+    }
+    let directory = model.workspace_root.join(&module.output_dirs.main);
+    match fs::metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some((
+            SearchPathEntry::ModuleOutput {
+                module_id: module.id.clone(),
+                classes_dir: module.output_dirs.main.clone(),
+                scope: DependencyScope::Compile,
+            },
+            directory,
+        ))),
+        Ok(_) => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(ExplainError::Directory {
+            path: directory,
+            error,
+        }),
+    }
+}
+
+fn classpath_with_own<'a>(
+    model: &'a ProjectModel,
+    module: &'a ModuleModel,
+    own: Option<&'a (SearchPathEntry, PathBuf)>,
+) -> impl Iterator<Item = &'a SearchPathEntry> + 'a {
+    let own_entry = own.map(|(entry, _)| entry);
+    let own_directory = own.map(|(_, directory)| directory.as_path());
+    let classpath = module
+        .ordered_classpath
+        .iter()
+        .filter(move |entry| own_directory.is_none_or(|dir| !is_own_output(model, entry, dir)));
+    own_entry.into_iter().chain(classpath)
+}
+
+fn is_own_output(model: &ProjectModel, entry: &SearchPathEntry, own_directory: &Path) -> bool {
+    match entry {
+        SearchPathEntry::ModuleOutput { classes_dir, .. } => {
+            model.workspace_root.join(classes_dir).as_path() == own_directory
+        }
+        _ => false,
+    }
 }
 
 fn explanation_completeness<'a>(
@@ -660,14 +720,14 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn scan(
+    fn scan<'p>(
         &self,
         name: &str,
         role: SearchRole,
-        paths: &[SearchPathEntry],
+        paths: impl IntoIterator<Item = &'p SearchPathEntry>,
         result: &mut Matches,
     ) -> Result<(), ExplainError> {
-        for (slot, entry) in paths.iter().enumerate() {
+        for (slot, entry) in paths.into_iter().enumerate() {
             match entry {
                 SearchPathEntry::ExternalJar {
                     jar,

@@ -9,7 +9,7 @@
   `package`、`workspace`、`toolchain`、`compile`、`sources`、`dependencies`、`provided-dependencies`、`runtime-dependencies`、`test-dependencies`、`boms`、`annotation-processors`、`test`、`tasks`、`repositories`、`fmt`、`lint`。
 
 - 各结构表（`package`、`toolchain`、`compile`、`sources`、`test`、`tasks.*`、`repositories`、`workspace` 及所有依赖表）执行严格白名单校验；未知键报错 `...: unknown manifest key`。
-- `[fmt]` 与 `[lint]` 在顶层必须是表。`[lint]` 的内容由 `jux_lint` 解析并严格拒绝未知键；`[fmt]` 的内容由 `jux_fmt` 解析，未识别的键当前被忽略。清单层将二者视为工具自有配置（不递归校验其内容）。
+- `[fmt]` 与 `[lint]` 在顶层必须是表。`[lint]` 的内容由 `jux_lint` 解析并严格拒绝未知键；`[fmt]` 的内容由 `jux_fmt` 解析，未识别的键当前被忽略。清单层将二者视为工具自有配置（不递归校验其内容）。拒绝 `[workspace.fmt]` 时会在未知键错误后追加 `hint: use top-level [fmt] or .editorconfig`。
 - 项目被静态发现识别为原生项目或 Workspace 的条件：存在 `[package]` 表，或存在包含 `members` 键的 `[workspace]` 表（`has_project_or_workspace_manifest`）；Workspace 根清单可以同时声明 `[package]`（根目录自身也是模块）。
 - Workspace 内所有模块 ID（`group:name`，省略 `group` 时为 `name`）必须唯一。
 - `repositories` 中拒绝 `username`、`password`、`token` 键及 URL 中的 `user:pass@host` userinfo；错误消息不会回显凭证。
@@ -320,7 +320,8 @@ env = { CI = "1" }
 - 规则设置支持两种等价写法：级别字符串 `"allow"`、`"info"`、`"warn"`、`"error"`；或表 `{ level = "warn", max = 20 }`，其中 `level` 必填，`max` 可选且必须大于 0（`max = 0` 报错 `invalid threshold for lint rule: <id>`）。
 - 生效优先级：预设启用 → `select` 启用 → `ignore` 禁用 → `rules` 显式级别（可设为 `"allow"` 关闭，或直接启用预设未包含的规则）。
 - 预设按 `minimal < recommended < strict` 累积。`max` 当前由复杂度规则消费，默认阈值为：`complexity/cyclomatic-complexity` 15、`complexity/too-many-parameters` 7、`complexity/deep-nesting` 4、`complexity/method-too-long` 100（行）。两条 `restriction/*` 规则（`restriction/avoid-star-import`、`restriction/no-system-print`）不随任何预设启用，需用 `select` 或 `rules` 显式开启。
-- 完整规则清单可通过 `jux lint --list-rules` 查看，共 54 条（语法与语义 Tier 1/Tier 2 规则）。配置查找优先使用 `--config`；否则从目标文件向上查找最近的含 `[lint]` 或 `[workspace.lint]` 的 `jux.toml`；CLI 的 `--preset` / `--select` / `--ignore` 会覆盖配置对应字段。
+- `strict` 还会启用两条仅诊断的 Tier 2 规则 `style/unused-local` 与 `style/unused-method`（默认级别 `warn`，不提供自动修复）。`jux lint` 不执行语义规则，由 `jux check` 与 `jux lsp` 执行。`style/unused-local` 报告未使用的普通局部声明（排除字段、资源、参数、模式变量与匿名占位符；单纯赋值左侧不算读取，复合运算、接收者调用、lambda 捕获与方法引用算读取，成员名不计入）。`style/unused-method` 对私有方法检查整份文件（含嵌套类），对包可见方法仅在完整项目视图下按同包检查（包含测试、未选中文件与覆盖源，不含 detached 的 `--classpath` 或仅局部文件分析），跳过构造器、无源码体、`public`/`protected`、接口隐式公开、`main`、注解、序列化钩子、覆盖/实现与合成方法，也保守跳过继承关系不确定且可能构成覆盖的方法；反射无法完全判定。
+- 完整规则清单可通过 `jux lint --list-rules` 查看，共 56 条（语法与语义 Tier 1/Tier 2 规则）。配置查找优先使用 `--config`；否则从目标文件向上查找最近的含 `[lint]` 或 `[workspace.lint]` 的 `jux.toml`；CLI 的 `--preset` / `--select` / `--ignore` 会覆盖配置对应字段。
 
 ```toml
 [lint]

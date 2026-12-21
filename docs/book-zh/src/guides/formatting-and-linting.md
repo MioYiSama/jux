@@ -37,6 +37,8 @@ jux fmt --stdin-filename src/Foo.java < src/Foo.java
 
 退出码：`0` 表示完成（或 `--check` / `--diff` 下无需修改）；`1` 表示检查发现需要重排；配置或 I/O 等工具错误返回 `2`。
 
+面向终端的 TTY 输出与 unified diff 头会按命令当前工作目录规范化展示路径：cwd 下的文件显示为相对路径（隐式遍历、显式 `./src/Foo.java` 以及 cwd 下的绝对路径都显示为 `src/Foo.java`），去掉开头的 `./`，cwd 之外的路径保留原前缀或 `..`，Windows 路径分量统一显示为 `/`。因此补丁头是 `a/src/...` 与 `b/src/...`，不会出现 `a/./...`。这只影响展示：文件身份、读写路径、stdin 虚拟文件名与机器可读格式均保持不变。
+
 ### 风格预设与配置
 
 内置预设：
@@ -125,8 +127,12 @@ jux lint --list-rules
 
 - `minimal`：仅启用最低预设为 `minimal` 的确定性正确性规则（如自赋值、`finally` 中 `return`、字面量除零等）；
 - `recommended`（默认）：在 `minimal` 基础上增加高信噪比规则，包括语法风格、`suspicious/*`，以及需要语义信息的高价值规则（`nullness/*`、`correctness/unclosed-resource`、`style/unused-import` 等）；
-- `strict`：再增加命名规范、复杂度限制（圈复杂度、参数数量、嵌套深度、方法长度）等规则；
+- `strict`：再增加命名规范、复杂度限制（圈复杂度、参数数量、嵌套深度、方法长度）以及两条语义未使用代码规则 `style/unused-local` 与 `style/unused-method`（默认均为 `warn`，只诊断不提供修复）；
 - 两条 `restriction/*` 规则（`restriction/avoid-star-import`、`restriction/no-system-print`）不随任何预设启用，必须通过 `select` 或 `rules` 显式开启。
+
+两条 strict 未使用代码规则属于语义（Tier 2）规则：`jux lint` 只做语法/单文件检查，不执行它们；`jux check` 与 `jux lsp` 共用同一实现。`--list-rules` 会列出完整规则目录（含这两条）。
+
+`--format sarif` 输出 SARIF 2.1.0。`jux lint` 的 SARIF 规则清单与结果只包含 Tier 1 语法/单文件规则；`jux check` 同时包含 Tier 1 与 Tier 2 规则。`runs[0].tool.driver.rules` 按全局注册顺序列出规则元数据，结果的 `ruleId` 引用对应规则，即使没有任何结果也保留该规则清单。`--list-rules` 行为不变。
 
 `[lint]` 配置（也支持工作区根清单中的 `[workspace.lint]`）：
 
@@ -178,6 +184,10 @@ long n = 12l;
 
 带 `CodeFix` 的诊断附带适用性（`Safe` / `Unsafe` / `DisplayOnly`）。`--fix` 只应用互不重叠的安全修复，最多迭代 10 轮（并拒绝任何会新增语法或语义错误的修订），然后在修复后的源码上报告剩余诊断；`--unsafe-fixes` 才包含可能改变行为的修复。修复后的诊断位置会映射到更新后的源码。`jux lsp` 复用同一批修复作为编辑器 Code Action，因此编辑器中的一键修复与 CI 中的 `--fix` 结果一致。
 
+在 TTY 输出下使用 `--fix` 时，诊断之后会向 stderr 写入一行汇总：`Applied N fixes; M diagnostics remaining`。`N` 是实际采用且改变了源码的修复数量（无变化时显示 `0`；一个修复包含多处编辑只计一次，试探/回滚的候选修复以及 `--fmt` 的格式修改不计入）；`M` 是最终报告中的诊断数。JSON、SARIF 与 Checkstyle 输出永不包含该文本；`--stdin-filename` 下 stdout 仍只有修复后的源码，诊断与汇总写到 stderr。
+
+TTY 诊断的源码路径使用与 `jux fmt` 相同的当前目录规范化方式（如 `src/Foo.java`）；JSON、SARIF、Checkstyle 与 stdin 虚拟文件名保持机器协议中的原路径。
+
 ## 项目检查：`jux check`
 
 `jux check` 在语法与单文件 Lint 之上叠加语义分析：它根据项目源码和类路径检查类型、空值流与资源使用，并运行 Tier 2 规则（如空安全、未使用导入等）。省略路径时检查项目源码根；指定测试源码路径时会切换到对应的测试编译视图。
@@ -206,13 +216,24 @@ jux check --format sarif > jux.sarif
 - `--sync`：运行项目构建工具导出编译视图（Maven/Gradle）；仅用于信任的项目；
 - `--experimental-channel <PROFILE:BUILD>`：启用实验性规范通道。
 
+### Strict 未使用代码检查
+
+`strict` 预设启用两条仅诊断的语义规则（默认级别 `warn`）：
+
+- `style/unused-local` 报告未使用的普通局部声明名（各变量声明符、`for` 初始化变量与增强 `for` 变量），诊断锚定名字而非整行。字段、资源、参数、模式变量与匿名占位符不在报告范围内；参数会参与遮蔽但自身不报告。单纯赋值左侧不算读取，复合运算、接收者调用、lambda 捕获与方法引用算读取；成员名不算对同名局部的读取。
+- `style/unused-method` 报告在当前项目中未发现调用的私有与包可见方法。私有方法在整份文件（含嵌套类）范围内检查；包可见方法仅在完整项目视图下检查（`jux check` 的项目范围，不适用于 detached 的 `--classpath` 视图或仅局部的编辑器分析），覆盖同包所有已登记源码（含测试、未选中文件与覆盖源）。跳过构造器、无源码体的方法、`public`/`protected` 方法、接口隐式公开方法、`main` 入口、注解方法、序列化钩子、覆盖/实现方法及合成方法；继承关系不确定且可能构成覆盖的方法也会保守跳过。每个视图对项目调用与 `::` 方法引用解析一次；未解析或存在歧义的引用不能作为已调用证据，解析到无关类型同名方法的调用也不计入。诊断会说明“在当前项目中未发现调用”，并提示反射无法完全判定。
+
+两条规则都不提供自动修复（局部变量初始化可能有副作用，方法也可能被反射调用），`jux lint` 不会执行它们。`jux check` 与 `jux lsp` 共用同一检查，编辑器在全局索引就绪后可获得项目级结果。
+
 ### 模型、外部依赖与 `--sync`
 
 默认情况下 `jux check` **不运行构建工具**：
 
-- 对于原生项目，读取 `jux.toml`、`jux.lock` 与本地依赖缓存；
+- 对于原生项目，读取 `jux.toml`、`jux.lock` 与本地依赖缓存。没有 `jux.lock` 且所有依赖表（compile/provided/runtime/test、BOM 与注解处理器）均为空的原生项目（例如 `jux init` 刚生成的项目）视为已知空依赖图：不输出 partial note，测试编译视图仍包含模块主输出。已有锁文件即使所有依赖表均为空也仍会校验；过期/损坏的锁文件、无法访问的锁路径与缺失 JDK 不会被静默当作完整项目。
 - 对于 Maven/Gradle 项目，使用静态发现模型；外部依赖或动态生成源码可能不完整，stderr 会输出 `note: partial project model: ...`，部分符号无法验证；
-- 可用 `--classpath` 手动提供搜索路径，或在信任项目构建脚本时运行 `jux check --sync`（调用 Maven/Gradle 导出编译视图）。
+- 可用 `--classpath` 手动提供搜索路径，或在信任项目构建脚本时运行 `jux check --sync`（调用 Maven/Gradle 导出编译视图）。显式 `--classpath` 是 detached 视图，不会仅因 detached 就报告 partial，只有真实模型缺口才产生 note；缺口没有具体详情时输出 `compilation information is incomplete`。
+- 测试视图提示（`note: partial test compilation for <module>: test graph unavailable; run jux sync`）只针对实际被选中文件或 stdin 使用到测试视图的模块输出，每个模块按模型顺序仅输出一次。只检查主源码以及空的或不存在的测试目录不会触发该提示。存在依赖但缺少锁文件时，只检查主源码仅报告项目级 partial note；检查测试 Java 文件时才追加对应模块的测试视图提示。
+- 无依赖的 `/// jux` 脚本无需 `--sync` 或 `--classpath`，两类 note 都不会输出；声明了依赖或 BOM、尚未同步且未显式提供 `--classpath` 的脚本仍会输出脚本依赖提示，且优先于通用缺口提示。
 
 `--release` 选择目标版本的标准库视图（按 JEP 247 区分历史 `ct.sym`、同版本 `lib/modules` 与当前 JDK 映像）；`--source` 与 `--target` 则保持本机 JDK 的 API 视图。未指定 JDK 且无可用平台视图时，平台 API 相关诊断可能缺失或呈现为部分模型。
 
@@ -220,7 +241,9 @@ jux check --format sarif > jux.sarif
 
 - `--fix` 写入安全修复（含具备语义证明的未使用 Import 清理）；`--unsafe-fixes` 额外允许不安全修复；
 - `--fmt --fix` 在修复后执行排版；单用 `--fmt` 只检查格式；
-- `--stdin-filename <PATH> --fix` 把修复后的源码写到 stdout，诊断写到 stderr；
+- TTY 输出下使用 `--fix` 时，诊断之后同样向 stderr 写入一行 `Applied N fixes; M diagnostics remaining`。`N` 只统计实际采用且改变源码的修复（格式修改不计入；无变化时为 `0`），`M` 为最终诊断数。JSON、SARIF 与 Checkstyle 不包含该汇总；
+- `--stdin-filename <PATH> --fix` 把修复后的源码写到 stdout，诊断写到 stderr，并抑制项目 partial-model 与测试缺图两类 note；
+- TTY 诊断路径使用与 `jux fmt` 相同的当前目录规范化方式；结构化格式与 stdin 虚拟文件名不变；
 - 文件写回采用保留原内容的检查替换，避免覆盖检查期间被外部修改的文件。
 
 退出码与 `jux lint` 相同：诊断错误（或 `--deny-warnings` 下的警告、`--fmt` 下的格式差异）返回 1；清单、配置、模型或工具错误返回 2。

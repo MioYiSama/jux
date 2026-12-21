@@ -149,6 +149,25 @@ fn main() -> ExitCode {
     code
 }
 
+fn error_message(error: &anyhow::Error) -> String {
+    let mut message = String::new();
+    for cause in error.chain() {
+        let cause = cause.to_string();
+        let already_reported = message == cause
+            || message
+                .strip_suffix(&cause)
+                .is_some_and(|prefix| prefix.ends_with(": "));
+        if already_reported {
+            continue;
+        }
+        if !message.is_empty() {
+            message.push_str(": ");
+        }
+        message.push_str(&cause);
+    }
+    message
+}
+
 fn finish(result: anyhow::Result<ExitCode>) -> ExitCode {
     match result {
         Ok(code) => code,
@@ -166,9 +185,89 @@ fn finish(result: anyhow::Result<ExitCode>) -> ExitCode {
                     let _ = build_cmd::write_compiler_diagnostic(&mut stderr, diagnostic);
                 }
             } else {
-                let _ = writeln!(stderr, "error: {err:#}");
+                let _ = writeln!(stderr, "error: {}", error_message(&err));
             }
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_message;
+    use std::io;
+
+    fn raw_os_error() -> io::Error {
+        io::Error::from_raw_os_error(1)
+    }
+
+    #[test]
+    fn error_message_reports_duplicate_display_once() {
+        let reason = raw_os_error().to_string();
+        let error = anyhow::Error::new(raw_os_error())
+            .context(reason.clone())
+            .context(reason.clone());
+        let message = error_message(&error);
+        assert_eq!(message, reason);
+        assert_eq!(message.matches(&reason).count(), 1, "{message}");
+    }
+
+    #[test]
+    fn error_message_keeps_path_and_reason_after_duplicate_layers() {
+        let reason = raw_os_error().to_string();
+        let path = if cfg!(windows) {
+            r"C:\tmp\input.java"
+        } else {
+            "/tmp/input.java"
+        };
+        let error = anyhow::Error::new(raw_os_error())
+            .context(reason.clone())
+            .context(reason.clone())
+            .context(format!("failed to read {path}"));
+        let message = error_message(&error);
+        assert_eq!(message, format!("failed to read {path}: {reason}"));
+        assert_eq!(message.matches(&reason).count(), 1, "{message}");
+    }
+
+    #[test]
+    fn error_message_preserves_distinct_context_order() {
+        let reason = raw_os_error().to_string();
+        let error = anyhow::Error::new(raw_os_error())
+            .context(format!("failed to read input: {reason}"))
+            .context("cannot load source");
+        let message = error_message(&error);
+        assert_eq!(
+            message,
+            format!("cannot load source: failed to read input: {reason}")
+        );
+        assert_eq!(message.matches(&reason).count(), 1, "{message}");
+    }
+
+    #[test]
+    fn error_message_skips_reason_already_present_as_suffix() {
+        let reason = raw_os_error().to_string();
+        let message = error_message(
+            &anyhow::Error::new(raw_os_error())
+                .context(format!("failed to read /tmp/input.java: {reason}")),
+        );
+        assert_eq!(message, format!("failed to read /tmp/input.java: {reason}"));
+        assert_eq!(message.matches(&reason).count(), 1, "{message}");
+    }
+
+    #[test]
+    fn error_message_does_not_split_paths_on_colons() {
+        let reason = raw_os_error().to_string();
+        let path = if cfg!(windows) {
+            r"C:\tmp\a.java"
+        } else {
+            "/tmp/a:b.java"
+        };
+        let message = error_message(
+            &anyhow::Error::new(raw_os_error())
+                .context(format!("failed to read {path}"))
+                .context("outer"),
+        );
+        assert_eq!(message, format!("outer: failed to read {path}: {reason}"));
+        assert_eq!(message.matches(&reason).count(), 1, "{message}");
     }
 }

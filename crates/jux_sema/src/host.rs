@@ -13,10 +13,11 @@ use std::{
     io,
     ops::Index,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::AnalysisSession;
+use crate::usage::MethodUses;
 
 /// File-id partition size for copy-on-write source snapshotting.
 #[cfg(not(test))]
@@ -317,6 +318,7 @@ impl AnalysisHost {
         AnalysisSnapshot {
             storage: state.db.snapshot(),
             sources: Arc::clone(&self.sources),
+            method_uses: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -326,6 +328,7 @@ impl AnalysisHost {
 pub struct AnalysisSnapshot {
     storage: DatabaseSnapshot,
     sources: Arc<SourceRegistry>,
+    method_uses: Arc<OnceLock<MethodUses>>,
 }
 
 impl AnalysisSnapshot {
@@ -334,6 +337,7 @@ impl AnalysisSnapshot {
         AnalysisSession {
             db: self.storage.worker(),
             sources: &self.sources,
+            method_uses: &self.method_uses,
         }
     }
 

@@ -109,6 +109,20 @@ static RULES: &[RuleMeta] = &[
         "Unused import"
     ),
     semantic_rule!(
+        "style/unused-local",
+        Style,
+        Warn,
+        Some(Strict),
+        "Unused local variable"
+    ),
+    semantic_rule!(
+        "style/unused-method",
+        Style,
+        Warn,
+        Some(Strict),
+        "Unused private or package-private method"
+    ),
+    semantic_rule!(
         "nullness/nullable-dereference",
         Nullness,
         Error,

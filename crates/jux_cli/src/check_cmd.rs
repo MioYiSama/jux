@@ -18,7 +18,7 @@ use jux_cache::JuxDirs;
 use jux_diagnostics::{Diagnostic, FileSpan};
 use jux_fmt::{FormatOptions, FormatSession};
 use jux_lint::LintEngine;
-use jux_project::model::{BuildSystemKind, CompletenessStatus, ModuleModel, ProjectModel};
+use jux_project::model::{CompletenessStatus, ModuleModel, ProjectModel};
 use jux_project::{discover, sync};
 use jux_sema::{AnalysisHost, CompilationView};
 
@@ -186,8 +186,12 @@ fn walk_java_sources(roots: &[PathBuf], threads: usize, out: &mut Vec<PathBuf>) 
 fn analyze(snapshot: &jux_sema::AnalysisSnapshot, file: &InputFile) -> CheckedFile {
     let session = snapshot.session();
     let source = session.text(file.id);
-    let report = session.check_file(file.id);
-    let diagnostics = jux_lint::check_file_diagnostics(&report, source, &file.engine);
+    let diagnostics = jux_lint::check_session_diagnostics(
+        &session,
+        file.id,
+        &file.engine,
+        jux_lint::UsageScope::Project,
+    );
     CheckedFile {
         original_id: Some(file.id),
         path: file.path.clone(),
@@ -264,18 +268,23 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
     } else {
         None
     };
-    let script_source = if let Some(source) = &stdin_source {
-        Some(source.clone())
-    } else if args.lint.paths.len() == 1 && args.lint.paths[0].is_file() {
-        Some(fs::read_to_string(&args.lint.paths[0])?)
-    } else {
-        None
+    let script_path =
+        args.lint
+            .stdin_filename
+            .as_ref()
+            .or_else(|| match args.lint.paths.as_slice() {
+                [path] if path.is_file() => Some(path),
+                _ => None,
+            });
+    let disk_source = script_path
+        .filter(|_| stdin_source.is_none())
+        .map(fs::read_to_string)
+        .transpose()?;
+    let script_source = stdin_source.as_deref().or(disk_source.as_deref());
+    let script = match script_source.zip(script_path) {
+        Some((source, path)) => crate::run_cmd::parse_script_header(source, path)?,
+        None => None,
     };
-    let script = script_source
-        .as_deref()
-        .map(jux_manifest::ScriptHeader::parse)
-        .transpose()?
-        .flatten();
     let requested_jdk = script.as_ref().and_then(|header| {
         header
             .java
@@ -315,26 +324,19 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
         && !args.sync
         && args.classpath.is_none();
     if !(args.lint.fix && args.lint.stdin_filename.is_some())
-        && (script_missing
-            || model.completeness.status == CompletenessStatus::Partial
-            || model.build_system == BuildSystemKind::Detached)
+        && (script_missing || model.completeness.status == CompletenessStatus::Partial)
     {
         let detail = if script_missing {
             "script dependencies are unavailable without --sync or --classpath"
         } else if let Some(gap) = model.completeness.gaps.first() {
             gap.detail.as_str()
         } else {
-            "external dependencies may be unavailable in the detached project"
+            "compilation information is incomplete"
         };
         writeln!(io::stderr().lock(), "note: partial project model: {detail}")?;
     }
-    let (mut host, views) = create_host(
-        args,
-        &model,
-        script.as_ref(),
-        script_source.as_deref(),
-        script_owner,
-    )?;
+    let (mut host, views) =
+        create_host(args, &model, script.as_ref(), script_source, script_owner)?;
     let files = register_files(
         args,
         &model,
@@ -350,20 +352,23 @@ struct ModuleViews {
     main: jux_sema::CompilationViewInput,
     test: Option<jux_sema::CompilationViewInput>,
     roots: Vec<(PathBuf, bool)>,
+    missing_test_graph: bool,
 }
 
 impl ModuleViews {
-    fn for_path(&self, path: &Path) -> jux_sema::CompilationViewInput {
-        let test = self
-            .roots
+    fn is_test(&self, path: &Path) -> bool {
+        self.roots
             .iter()
             .filter(|(root, _)| path.starts_with(root))
             .max_by_key(|(root, _)| root.components().count())
-            .is_some_and(|(_, test)| *test);
-        if test {
-            self.test.unwrap_or(self.main)
+            .is_some_and(|(_, test)| *test)
+    }
+
+    fn for_path(&self, path: &Path) -> (jux_sema::CompilationViewInput, bool) {
+        if self.is_test(path) {
+            (self.test.unwrap_or(self.main), self.missing_test_graph)
         } else {
-            self.main
+            (self.main, false)
         }
     }
 }
@@ -470,6 +475,7 @@ fn add_module_views(
             jux_project::workspace_layout::ClasspathMode::FromModel
         },
     )?;
+    let mut missing_test_graph = false;
     let test = if let Some(mut test) = layout.test {
         if let Some(graph) = script_graph {
             if args.classpath.is_none() {
@@ -483,19 +489,12 @@ fn add_module_views(
                 matches!(entry, jux_resolver::ResolvedEntry::ExternalJar { logical_filename, .. } if logical_filename.to_ascii_lowercase().contains("lombok"))
             });
         }
-        if !test.complete
+        missing_test_graph = !test.complete
             && module
                 .test_compilation
                 .as_ref()
                 .and_then(|test| test.ordered_classpath.as_ref())
-                .is_none()
-        {
-            writeln!(
-                io::stderr().lock(),
-                "note: partial test compilation for {}: test graph unavailable; run jux sync",
-                module.id
-            )?;
-        }
+                .is_none();
         Some(host.add_module(test))
     } else {
         None
@@ -505,6 +504,7 @@ fn add_module_views(
         main,
         test,
         roots: layout.roots,
+        missing_test_graph,
     })
 }
 
@@ -682,6 +682,7 @@ fn register_files(
     let read_results = read_sources(&files, args.lint.threads);
     let mut inputs = Vec::new();
     let mut other_files = Vec::new();
+    let mut missing = vec![false; views.len()];
     let mut resolver = lint_cmd::EngineResolver::new(&args.lint);
     for ((path, absolute), result) in files.iter().zip(read_results) {
         let text = result.with_context(|| format!("cannot read {}", path.display()))?;
@@ -695,7 +696,9 @@ fn register_files(
         };
         let index = owners.owner(model, absolute, selector)?;
         let original = (is_selected && args.lint.fix).then(|| Arc::clone(&text));
-        let id = host.try_add_file(views[index].for_path(absolute), path.clone(), text)?;
+        let (view, missing_graph) = views[index].for_path(absolute);
+        missing[index] |= is_selected && missing_graph;
+        let id = host.try_add_file(view, path.clone(), text)?;
         if is_selected {
             inputs.push(InputFile {
                 engine: resolver.resolve(path)?,
@@ -713,17 +716,26 @@ fn register_files(
         let (identity, module_index) = stdin_identity
             .as_ref()
             .context("stdin identity was not resolved")?;
-        let id = host.try_add_file(
-            views[*module_index].for_path(identity),
-            path.clone(),
-            Arc::from(text),
-        )?;
+        let (view, missing_graph) = views[*module_index].for_path(identity);
+        missing[*module_index] |= missing_graph;
+        let id = host.try_add_file(view, path.clone(), Arc::from(text))?;
         inputs.push(InputFile {
             engine: resolver.resolve(path)?,
             path: path.clone(),
             id,
             original: None,
         });
+    }
+    if !(args.lint.fix && source.stdin_selected) {
+        for (module, missing) in model.modules.iter().zip(missing) {
+            if missing {
+                writeln!(
+                    io::stderr().lock(),
+                    "note: partial test compilation for {}: test graph unavailable; run jux sync",
+                    module.id
+                )?;
+            }
+        }
     }
     Ok(Files {
         inputs,
@@ -737,6 +749,7 @@ fn execute(args: &CheckArgs, mut host: AnalysisHost, files: Files) -> Result<Exi
         other_files,
     } = files;
     let mut checked = Vec::with_capacity(inputs.len());
+    let mut applied_fixes = 0;
 
     if let Some(policy) = args.lint.fix_policy() {
         for input in &inputs {
@@ -759,6 +772,7 @@ fn execute(args: &CheckArgs, mut host: AnalysisHost, files: Files) -> Result<Exi
                     &source,
                 )?;
             }
+            applied_fixes += result.applied_fixes;
         }
         let snapshot = host.snapshot();
         checked.extend(inputs.iter().map(|input| analyze(&snapshot, input)));
@@ -820,6 +834,8 @@ fn execute(args: &CheckArgs, mut host: AnalysisHost, files: Files) -> Result<Exi
         checked,
         inputs.len(),
         args.lint.fix && args.lint.stdin_filename.is_some(),
+        lint_cmd::ReportKind::Check,
+        applied_fixes,
     )
 }
 

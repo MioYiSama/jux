@@ -4,7 +4,11 @@ mod checks;
 mod cursor;
 mod hierarchy;
 mod host;
+pub mod locals;
 mod navigation;
+pub mod usage;
+
+use std::sync::OnceLock;
 
 use jux_base::{FileId, Utf8Offset, Utf8Range};
 use jux_db::{RootDatabase, file_source_map};
@@ -22,6 +26,7 @@ pub use navigation::{NavigationTarget, ResolvedMethod, ResolvedSymbol, TypeDispl
 pub struct AnalysisSession<'db> {
     db: RootDatabase,
     sources: &'db host::SourceRegistry,
+    method_uses: &'db OnceLock<usage::MethodUses>,
 }
 
 /// Results shared between the compiler checks, lint rules and fix engine.

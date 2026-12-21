@@ -151,14 +151,17 @@ pub(crate) fn run(args: &RunArgs, invocation: Invocation) -> Result<ExitCode> {
     launch_java(&build.jdk, &java_args, &args.command)
 }
 
+pub(crate) fn parse_script_header(source: &str, path: &Path) -> Result<Option<ScriptHeader>> {
+    ScriptHeader::parse(source)
+        .map_err(|error| anyhow::anyhow!("invalid header in {}: {}", path.display(), error.message))
+}
+
 fn run_script(path: &Path, program_args: &[OsString], args: &RunArgs) -> Result<ExitCode> {
     let path = path
         .canonicalize()
         .with_context(|| format!("cannot open script {}", path.display()))?;
     let text = fs::read_to_string(&path)?;
-    let header = ScriptHeader::parse(&text)
-        .with_context(|| format!("invalid header in {}", path.display()))?
-        .unwrap_or_default();
+    let header = parse_script_header(&text, &path)?.unwrap_or_default();
     let manager = JdkManager::discover()?;
     let cwd = path.parent().context("script path has no parent")?;
     let requested = header

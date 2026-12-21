@@ -456,8 +456,14 @@ fn write_multi_line_span(
                 .as_usize()
                 .saturating_sub(line_range.start().as_usize())
                 .min(line_text.len());
+            let leading_bytes = line_text.len() - line_text.trim_start_matches([' ', '\t']).len();
+            let start_col = if leading_bytes < rel_end {
+                display_width_prefix(line_text, leading_bytes, tab_width)
+            } else {
+                0
+            };
             let ec = display_width_prefix(line_text, rel_end, tab_width);
-            (0, ec)
+            (start_col, ec)
         } else {
             let ec = display_width_prefix(line_text, line_text.len(), tab_width);
             (0, ec)
@@ -679,5 +685,95 @@ impl Palette {
             Severity::Info => self.cyan_bold,
             Severity::Hint => self.green_bold,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_catch_render(source: &str) -> String {
+        let catch = source.find("catch").expect("catch clause");
+        let start = catch + source[catch..].find('{').expect("catch block start");
+        let end = start + source[start..].find('}').expect("catch block end") + 1;
+        let range = Utf8Range::new(
+            Utf8Offset::new(u32::try_from(start).expect("fixture fits")),
+            Utf8Offset::new(u32::try_from(end).expect("fixture fits")),
+        );
+        let index = LineIndex::new(source);
+        let diagnostic = Diagnostic::warning(
+            "style/empty-catch",
+            "empty catch block",
+            FileSpan::new(FileId::new(0), range),
+        );
+        let sources = SingleFileSource::new(FileId::new(0), "src/Scratch.java", source, &index);
+        render_diagnostic(&diagnostic, &sources, RenderOptions::plain())
+    }
+
+    fn assert_end_line_caret(rendered: &str, expected_indent_columns: usize) {
+        let lines: Vec<_> = rendered.lines().collect();
+        let end_line = lines
+            .iter()
+            .position(|line| line.starts_with("5 |"))
+            .expect("closing brace line");
+        let underline = lines[end_line + 1];
+        let after_gutter = underline.split_once("| ").expect("underline gutter").1;
+        let spaces = after_gutter
+            .bytes()
+            .take_while(|byte| *byte == b' ')
+            .count();
+        assert_eq!(
+            spaces, expected_indent_columns,
+            "underline must start at the closing brace indent: {rendered}"
+        );
+        assert_eq!(
+            after_gutter.trim_start_matches(' '),
+            "^",
+            "closing brace must have exactly one caret: {rendered}"
+        );
+    }
+
+    #[test]
+    fn multiline_end_line_caret_aligns_with_eight_space_indent() {
+        let source = concat!(
+            "class Scratch {\n",
+            "    void f() {\n",
+            "        try {\n",
+            "        } catch (Exception e) {\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_end_line_caret(&empty_catch_render(source), 8);
+    }
+
+    #[test]
+    fn multiline_end_line_caret_expands_tab_indent() {
+        let source = concat!(
+            "class Scratch {\n",
+            "    void f() {\n",
+            "        try {\n",
+            "\t} catch (Exception e) {\n",
+            "\t}\n",
+            "        }\n",
+            "}\n",
+        );
+        // The catch line's leading tab is intentionally before the brace; the
+        // closing line also starts with one tab, which expands to four columns.
+        assert_end_line_caret(&empty_catch_render(source), 4);
+    }
+
+    #[test]
+    fn multiline_end_line_caret_ignores_crlf_terminator() {
+        let source = concat!(
+            "class Scratch {\r\n",
+            "    void f() {\r\n",
+            "        try {\r\n",
+            "        } catch (Exception e) {\r\n",
+            "        }\r\n",
+            "    }\r\n",
+            "}\r\n",
+        );
+        assert_end_line_caret(&empty_catch_render(source), 8);
     }
 }

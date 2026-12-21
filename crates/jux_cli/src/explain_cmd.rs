@@ -1,6 +1,6 @@
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, IsTerminal as _, Write},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -222,9 +222,19 @@ fn label(out: &mut impl Write, text: &str, ansi: &str, color: bool) -> io::Resul
 }
 
 fn write_candidate(out: &mut impl Write, winner: &Candidate) -> io::Result<()> {
+    let is_ct_sym_stub = matches!(
+        &winner.origin,
+        Origin::Platform { archive, .. }
+            if archive.file_name().is_some_and(|name| name == OsStr::new("ct.sym"))
+    );
+    let classfile = if is_ct_sym_stub {
+        "host JDK ct.sym stub classfile"
+    } else {
+        "classfile"
+    };
     writeln!(
         out,
-        "  {} — classfile {}.{}, flags {:#06x}",
+        "  {} — {classfile} {}.{}, flags {:#06x}",
         winner.name, winner.major, winner.minor, winner.access_flags
     )?;
     if let Some(signature) = &winner.signature {

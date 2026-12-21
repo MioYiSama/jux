@@ -566,10 +566,11 @@ fn reject_unknown_keys(
             } else {
                 format!("{location}.{key}")
             };
-            return Err(ManifestError::new(
-                path,
-                format!("{full_key}: unknown manifest key"),
-            ));
+            let mut message = format!("{full_key}: unknown manifest key");
+            if location == "workspace" && key.as_str() == "fmt" {
+                message.push_str("\nhint: use top-level [fmt] or .editorconfig");
+            }
+            return Err(ManifestError::new(path, message));
         }
     }
     Ok(())

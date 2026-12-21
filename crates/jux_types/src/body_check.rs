@@ -1673,26 +1673,11 @@ impl Checker<'_> {
             {
                 receiver_ty = actual.to_owned();
             }
-            if receiver.kind() == SyntaxKind::NameExpr {
-                let key = name(receiver);
-                if let Some(value) = self.vars.get_mut(&key) {
-                    if method_name == "close" {
-                        value.closed = true;
-                    }
-                    if matches!(
-                        method_name.as_str(),
-                        "get" | "getAsInt" | "getAsLong" | "getAsDouble"
-                    ) && value.ty.contains("Optional")
-                        && !value.present
-                    {
-                        self.report(
-                            "correctness/optional-get-without-is-present",
-                            "optional value is read without a presence check",
-                            node,
-                            Severity::Warning,
-                        );
-                    }
-                }
+            if receiver.kind() == SyntaxKind::NameExpr
+                && method_name == "close"
+                && let Some(value) = self.vars.get_mut(&name(receiver))
+            {
+                value.closed = true;
             }
         }
         let args: Vec<_> = children
@@ -1788,6 +1773,84 @@ impl Checker<'_> {
                 Severity::Error,
             );
         }
+        if args.is_empty()
+            && let Some(expected) = optional_access_type(method_name)
+            && let Some(owner) = members::Owner::lookup(
+                self.db,
+                self.body.file(self.db),
+                Some(self.class),
+                &Ty::parse(receiver_ty),
+            )
+            && owner.is_binary_named(expected)
+            && owner
+                .shape()
+                .methods
+                .iter()
+                .any(|method| method.name == method_name && method.params.is_empty())
+        {
+            self.check_optional_presence(site, receiver, expected);
+        }
+    }
+
+    fn check_optional_presence(
+        &mut self,
+        site: &CallSite<'_>,
+        receiver: Option<&SyntaxNode>,
+        expected: &str,
+    ) {
+        let Some(receiver) = receiver else {
+            return;
+        };
+        let mut receiver = SyntaxNode::clone(receiver);
+        while receiver.kind() == SyntaxKind::ParenExpr {
+            let Some(inner) = receiver.children().find(expression) else {
+                return;
+            };
+            receiver = inner;
+        }
+        if receiver.kind() == SyntaxKind::NameExpr {
+            if self
+                .vars
+                .get(&name(&receiver))
+                .is_some_and(|value| !value.present)
+            {
+                self.report(
+                    "correctness/optional-get-without-is-present",
+                    "optional value is read without a presence check",
+                    site.node,
+                    Severity::Warning,
+                );
+            }
+            return;
+        }
+        if !self.direct_optional_of(&receiver, expected) {
+            self.report(
+                "correctness/optional-get-without-is-present",
+                "optional value is read without a presence check",
+                site.node,
+                Severity::Warning,
+            );
+        }
+    }
+
+    fn direct_optional_of(&self, receiver: &SyntaxNode, expected: &str) -> bool {
+        receiver.kind() == SyntaxKind::CallExpr
+            && self
+                .result
+                .resolved_symbols
+                .iter()
+                .rev()
+                .find(|(range, _)| *range == receiver.text_range())
+                .is_some_and(|(_, symbol)| match symbol {
+                    Symbol::Bytecode(id) => {
+                        id.class_name(self.db) == expected
+                            && id
+                                .signature(self.db)
+                                .as_deref()
+                                .is_some_and(|signature| signature.starts_with("of("))
+                    }
+                    _ => false,
+                })
     }
 
     fn selected(
@@ -2239,6 +2302,15 @@ fn primitive(ty: &str) -> bool {
         ty,
         "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double"
     )
+}
+fn optional_access_type(method: &str) -> Option<&'static str> {
+    match method {
+        "get" => Some("java.util.Optional"),
+        "getAsInt" => Some("java.util.OptionalInt"),
+        "getAsLong" => Some("java.util.OptionalLong"),
+        "getAsDouble" => Some("java.util.OptionalDouble"),
+        _ => None,
+    }
 }
 fn is_resource_type(ty: &str) -> bool {
     [

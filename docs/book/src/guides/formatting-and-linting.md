@@ -37,6 +37,8 @@ Common flags:
 
 Exit codes: `0` when done (or no changes needed under `--check` / `--diff`); `1` when formatting changes are required; `2` for configuration, I/O, or other tooling errors.
 
+Human-readable TTY output and unified diff headers normalize displayed paths against the command's current working directory: files below it are shown relative to it (implicit traversal, an explicit `./src/Foo.java`, and an absolute path under the cwd all render as `src/Foo.java`), a leading `./` is removed, paths outside the cwd keep their prefix or `..`, and Windows path components are rendered with `/`. Diff headers therefore read `a/src/...` and `b/src/...`, never `a/./...`. This is presentation only: file identity, read/write paths, stdin virtual filenames, and machine-readable formats are unchanged.
+
 ### Style Presets and Configuration
 
 Built-in presets:
@@ -125,8 +127,12 @@ Presets enable rules cumulatively as `minimal < recommended < strict`:
 
 - `minimal`: deterministic correctness rules whose minimum preset is `minimal` (such as self-assignment, `return` in `finally`, literal division by zero).
 - `recommended` (default): adds high-signal rules on top of `minimal`, including syntax style, `suspicious/*`, and high-value semantic rules (`nullness/*`, `correctness/unclosed-resource`, `style/unused-import`, and others).
-- `strict`: adds naming conventions and complexity limits (cyclomatic complexity, parameter count, nesting depth, method length).
+- `strict`: adds naming conventions, complexity limits (cyclomatic complexity, parameter count, nesting depth, method length), and two semantic unused-code rules, `style/unused-local` and `style/unused-method` (both default to `warn` and are diagnostic-only).
 - Two `restriction/*` rules (`restriction/avoid-star-import`, `restriction/no-system-print`) are not enabled by any preset and must be opted into via `select` or `rules`.
+
+The two strict unused-code rules are semantic (Tier 2) rules: `jux lint` is syntax/single-file only and does not run them; `jux check` and `jux lsp` share the same implementations. `--list-rules` includes them in the full catalog.
+
+`--format sarif` emits SARIF 2.1.0. `jux lint` includes only Tier 1 syntax/single-file rules in its SARIF rule list and results; `jux check` includes both Tier 1 and Tier 2 rules. Rule metadata in `runs[0].tool.driver.rules` follows the global registration order, result `ruleId` values reference those descriptors, and the rule catalog is still emitted when there are no results. `--list-rules` is unchanged.
 
 `[lint]` configuration (also supported as `[workspace.lint]` in a workspace root manifest):
 
@@ -178,6 +184,10 @@ long n = 12l;
 
 Diagnostics carrying a `CodeFix` mark its applicability as `Safe`, `Unsafe`, or `DisplayOnly`. `--fix` applies non-overlapping safe fixes for up to 10 iterations (rejecting any edit that introduces new syntax or semantic errors) and then reports remaining diagnostics on the updated source; `--unsafe-fixes` additionally applies fixes that may change behavior. Remaining diagnostic spans are mapped onto the updated source. `jux lsp` reuses the exact same fixes as editor code actions, keeping one-click editor fixes consistent with CI `--fix`.
 
+With `--fix` in TTY output, jux writes one summary line to stderr after the diagnostics: `Applied N fixes; M diagnostics remaining`. `N` counts fixes that were actually accepted and changed the source (`0` when nothing changed; a fix containing several edits counts once, while discarded trial/reverted candidates and formatting edits under `--fmt` are not counted). `M` is the number of diagnostics in the final report. JSON, SARIF, and Checkstyle output never include this summary. With `--stdin-filename`, stdout remains fixed source only, while diagnostics and the summary go to stderr.
+
+TTY diagnostic source paths use the same current-directory normalization as `jux fmt` (for example `src/Foo.java`); JSON, SARIF, Checkstyle, and stdin virtual filenames keep their machine-protocol paths.
+
 ## Project Checking: `jux check`
 
 `jux check` layers semantic analysis on top of syntax and single-file linting: it checks types, nullness flow, and resource usage against project sources and classpath, and runs Tier 2 rules (such as nullness and unused imports). When no paths are passed, it checks project source roots; passing test source paths switches to the corresponding test compilation view.
@@ -206,13 +216,24 @@ Common flags:
 - `--sync`: run the project's build tool to export the compilation view (Maven/Gradle); use only on trusted projects.
 - `--experimental-channel <PROFILE:BUILD>`: enable an experimental specification channel.
 
+### Strict unused-code checks
+
+The `strict` preset enables two semantic diagnostic-only rules (default `warn`):
+
+- `style/unused-local` reports the name of unused ordinary local declarations (each variable declarator, `for` initializer, and enhanced-`for` variable), not the whole line. Fields, resources, parameters, pattern variables, and anonymous placeholders are excluded; parameters still participate in shadowing without being reported. A plain assignment target is not a read, whereas compound operations, receiver calls, lambda captures, and method references count as reads. Member names do not count as reads of a same-named local.
+- `style/unused-method` reports private and package-private methods with no call found in the current project. Private methods are checked across the whole file including nested classes; package-private methods are checked only in a complete project view (`jux check` project scope, not detached `--classpath` views or local-only editor analysis) across all registered same-package sources, including tests, unselected files, and overlays. Constructors, methods without a source body, `public`/`protected` methods, implicitly public interface methods, `main` entry points, annotation methods, serialization hooks, overriding/implementing methods, and synthetic methods are skipped; methods that uncertain inheritance could make overrides are also skipped conservatively. Calls and `::` method references are resolved across the project once per view; unresolved or ambiguous references are not treated as proof, and resolved calls on unrelated types with the same name do not count. The diagnostic states that no call was found in the current project and notes that reflection cannot be fully determined.
+
+Neither rule offers an auto-fix (local initializers may have side effects and methods may be invoked reflectively), and `jux lint` never runs them. `jux check` and `jux lsp` share the same checks, with project-wide results available after global indexing.
+
 ### Project Model, External Dependencies, and `--sync`
 
 By default, `jux check` **does not run build tools**:
 
-- For native projects, it reads `jux.toml`, `jux.lock`, and the local dependency cache.
+- For native projects, it reads `jux.toml`, `jux.lock`, and the local dependency cache. A native project with no `jux.lock` and no entries in any dependency table (compile/provided/runtime/test, BOMs, or annotation processors), as produced by `jux init`, is treated as a known-empty dependency graph: no partial note is emitted and the test compilation view still includes main module outputs. An existing lockfile is still checked even when every dependency table is empty; stale or corrupt lockfiles, unreadable lock paths, and missing JDKs are never silently treated as complete.
 - For Maven/Gradle projects, it uses static discovery; external dependencies or dynamically generated sources may be incomplete, stderr prints `note: partial project model: ...`, and some symbols cannot be verified.
-- Supply search paths manually with `--classpath`, or run `jux check --sync` on trusted projects to invoke Maven/Gradle and export the compilation view.
+- Supply search paths manually with `--classpath`, or run `jux check --sync` on trusted projects to invoke Maven/Gradle and export the compilation view. Explicit `--classpath` is a detached view and is not reported as partial merely for being detached; only real model gaps produce notes. If a gap has no specific detail, jux prints `compilation information is incomplete`.
+- The test-view note (`note: partial test compilation for <module>: test graph unavailable; run jux sync`) is emitted only for modules whose test view is actually used by checked files or stdin, once per module in model order. Main-only checks and empty or absent test directories do not emit it. With dependencies but no lockfile, checking main sources reports only the project-level partial note; checking a test Java file then adds the test-view note.
+- A dependency-free `/// jux` script needs no `--sync` or `--classpath` and emits neither partial note. A script declaring dependencies or BOMs that has not been synced and uses no explicit `--classpath` still emits the script-dependency note, which takes precedence over a generic gap.
 
 `--release` selects the target release's standard-library view (distinguishing historical `ct.sym`, matching `lib/modules`, and the current JDK image per JEP 247); `--source` and `--target` keep the host JDK's API view. If no JDK is specified and no platform view is available, platform API diagnostics may be omitted or reported as a partial model.
 
@@ -220,7 +241,9 @@ By default, `jux check` **does not run build tools**:
 
 - `--fix` writes safe fixes (including semantically proven unused-import removals); `--unsafe-fixes` also allows unsafe fixes.
 - `--fmt --fix` formats after applying fixes; `--fmt` alone only checks formatting.
-- `--stdin-filename <PATH> --fix` writes fixed source to stdout and diagnostics to stderr.
+- With `--fix` in TTY output, the same single `Applied N fixes; M diagnostics remaining` summary line is written to stderr after diagnostics. `N` counts accepted fixes that changed source (formatting edits are not counted; `0` is shown when nothing changed), and `M` reflects the final diagnostic count after formatting. JSON, SARIF, and Checkstyle do not include the summary.
+- `--stdin-filename <PATH> --fix` writes fixed source to stdout and diagnostics to stderr, and suppresses both the project partial-model and missing-test-graph notes.
+- TTY diagnostic paths use the same current-directory normalization as `jux fmt`; structured formats and stdin virtual filenames are unchanged.
 - In-place writes perform a guarded compare-and-replace against the original contents so files modified externally during checking are not overwritten.
 
 Exit codes match `jux lint`: `1` on error diagnostics (or warnings under `--deny-warnings`, or formatting diffs under `--fmt`); `2` on manifest, configuration, model, or tooling errors.
