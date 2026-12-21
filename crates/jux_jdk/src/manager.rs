@@ -319,10 +319,28 @@ impl JdkManager {
         let mut document = original
             .parse::<toml_edit::DocumentMut>()
             .map_err(|e| JdkError::Invalid(e.to_string()))?;
-        let toolchain = document
+        let toolchain_entry = document
             .as_table_mut()
             .entry("toolchain")
-            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+        if toolchain_entry
+            .as_value()
+            .and_then(toml_edit::Value::as_str)
+            .is_some()
+        {
+            // Preserve shorthand formatting and decor; replace only the spec string.
+            if let Some(value) = toolchain_entry.as_value_mut() {
+                let mut replacement = toml_edit::Value::from(spec);
+                *replacement.decor_mut() = value.decor().clone();
+                *value = replacement;
+            }
+            let updated = document.to_string();
+            if updated == original && path.exists() {
+                return Ok(());
+            }
+            return publish_config(&path, updated.as_bytes(), permissions);
+        }
+        let toolchain = toolchain_entry
             .as_table_like_mut()
             .ok_or_else(|| JdkError::Invalid("toolchain is not a table".into()))?;
         let mut selectors = ["jdk", "java", "version"]

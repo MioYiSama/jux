@@ -291,6 +291,33 @@ fn pin_preserves_unrelated_toml() {
     );
     fixture.check_proxy(&proxy, &jdk, None, None);
 
+    fs::write(
+        &path,
+        "# note\ntoolchain = '11' # chosen\n[package]\nname = 'app'\n",
+    )
+    .expect("write shorthand config");
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    let expected_shorthand = "# note\ntoolchain = \"21\" # chosen\n[package]\nname = 'app'\n";
+    assert_eq!(
+        fs::read_to_string(&path).expect("read shorthand config"),
+        expected_shorthand
+    );
+    let loaded =
+        jux_manifest::LoadedWorkspace::load(&fixture.project).expect("load pinned workspace");
+    assert_eq!(
+        loaded.modules[0]
+            .manifest
+            .toolchain
+            .as_ref()
+            .and_then(|t| t.java.as_deref()),
+        Some("21")
+    );
+    assert_ok(&fixture.jdk(&["pin", "21"]));
+    assert_eq!(
+        fs::read_to_string(&path).expect("read repeated shorthand pin"),
+        expected_shorthand
+    );
+
     for invalid in ["[toolchain\njdk = '11'\n", "toolchain = 42\n"] {
         fs::write(&path, invalid).expect("write invalid config");
         assert!(!fixture.jdk(&["pin", "21"]).status.success());

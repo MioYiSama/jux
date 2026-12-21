@@ -181,8 +181,26 @@ fn validate_releases(releases: &[JdkRelease], os: &str, arch: &str) -> Result<()
         {
             return Err(JdkError::Invalid("invalid JDK index entry".into()));
         }
+        validate_download_url(&r.url)?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_download_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|error| JdkError::Invalid(format!("invalid JDK download URL: {error}")))?;
+    let loopback_http = url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        });
+    if url.scheme() != "https" && !loopback_http {
+        return Err(JdkError::Invalid(
+            "JDK download URL must use HTTPS or loopback HTTP".into(),
+        ));
+    }
+    Ok(url)
 }
 
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -328,7 +346,7 @@ fn remote(dirs: &JuxDirs, url: reqwest::Url, os: &str, arch: &str) -> Result<Vec
     }
 }
 
-fn redirect_allowed(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+pub(crate) fn redirect_allowed(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
     if index_scheme(next).is_err() {
         return false;
     }
@@ -517,6 +535,57 @@ mod tests {
                 .expect_err("must not follow redirect")
                 .kind(),
             std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn download_urls_require_https_or_loopback_http() {
+        for input in [
+            "https://example.com/jdk.tar.gz",
+            "http://127.0.0.1:8080/x",
+            "http://[::1]:8080/x",
+        ] {
+            assert!(
+                super::validate_download_url(input).is_ok(),
+                "accepted: {input}"
+            );
+        }
+        for input in [
+            "http://example.com/x",
+            "ftp://example.com/x",
+            "file:///tmp/x",
+        ] {
+            assert!(
+                matches!(
+                    super::validate_download_url(input),
+                    Err(crate::JdkError::Invalid(_))
+                ),
+                "rejected: {input}"
+            );
+        }
+        let (os, arch, _) = shard().expect("native shard");
+        let body = serde_json::json!({
+            "schema_version": 1,
+            "releases": [{
+                "vendor": "temurin",
+                "version": "21.0.1",
+                "channel": "ga",
+                "os": os,
+                "arch": arch,
+                "url": "http://example.com/x",
+                "sha256": "0".repeat(64),
+            }],
+        });
+        let result = super::parse(&serde_json::to_vec(&body).expect("encode index"), os, arch);
+        assert!(
+            matches!(result, Err(crate::JdkError::Invalid(_))),
+            "remote plain HTTP release must be rejected"
+        );
+        assert_eq!(
+            super::validate_download_url("https://example.com/jdk.tar.gz")
+                .expect("valid URL")
+                .as_str(),
+            "https://example.com/jdk.tar.gz"
         );
     }
 

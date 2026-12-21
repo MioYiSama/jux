@@ -72,6 +72,9 @@ pub(crate) fn install(
     )
 }
 
+// Match the Maven artifact ceiling; JDK archives are untrusted remote input.
+const MAX_JDK_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 fn download(
     release: &JdkRelease,
     config: &GlobalConfig,
@@ -83,10 +86,25 @@ fn download(
     let rt = index::runtime()?;
     rt.block_on(async {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() > 10 {
+                    return attempt.error("too many JDK download redirects");
+                }
+                if attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| index::redirect_allowed(previous, attempt.url()))
+                {
+                    attempt.follow()
+                } else {
+                    attempt.error("unsafe JDK download redirect")
+                }
+            }))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(600))
             .build()?;
         if let Some(url) = mirror {
+            let url = index::validate_download_url(&url)?;
             match fetch(&client, &url, output, &release.sha256).await {
                 Ok(()) => return Ok(()),
                 Err(JdkError::Http(e))
@@ -96,7 +114,8 @@ fn download(
                 Err(e) => return Err(e),
             }
         }
-        fetch(&client, &release.url, output, &release.sha256).await
+        let url = index::validate_download_url(&release.url)?;
+        fetch(&client, &url, output, &release.sha256).await
     })
 }
 
@@ -121,11 +140,40 @@ fn mirror_url(
     Some(format!("{base}/{}", path.trim_start_matches('/')))
 }
 
-async fn fetch(client: &reqwest::Client, url: &str, output: &Path, expected: &str) -> Result<()> {
-    let mut response = client.get(url).send().await?.error_for_status()?;
+async fn fetch(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    output: &Path,
+    expected: &str,
+) -> Result<()> {
+    fetch_with_limit(client, url, output, expected, MAX_JDK_ARCHIVE_BYTES).await
+}
+
+async fn fetch_with_limit(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    output: &Path,
+    expected: &str,
+    max_bytes: u64,
+) -> Result<()> {
+    let mut response = client.get(url.clone()).send().await?.error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes)
+    {
+        return Err(JdkError::Invalid("JDK archive exceeds size limit".into()));
+    }
     let mut file = fs::File::create(output)?;
     let mut hasher = Sha256Hasher::new();
+    let mut written = 0u64;
     while let Some(chunk) = response.chunk().await? {
+        let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        if len > max_bytes.saturating_sub(written) {
+            drop(file);
+            let _ = fs::remove_file(output);
+            return Err(JdkError::Invalid("JDK archive exceeds size limit".into()));
+        }
+        written += len;
         file.write_all(&chunk)?;
         hasher.update(&chunk);
     }
@@ -338,8 +386,92 @@ fn find_home(root: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
     use super::mirror_url;
-    use crate::{FixedRegionDetector, GlobalConfig, JdkRelease};
+    use crate::{FixedRegionDetector, GlobalConfig, JdkRelease, index};
+
+    fn serve_once(response: &'static str) -> (reqwest::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let url = reqwest::Url::parse(&format!(
+            "http://{}/archive",
+            listener.local_addr().expect("server address")
+        ))
+        .expect("server URL");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("incoming request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("request deadline");
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).expect("request header") == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn bounded_fetch_rejects_oversized_content_length() {
+        let (url, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n0123456789abcdefg",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = temp.path().join("archive");
+        let expected = "0".repeat(64);
+        let result = index::runtime()
+            .expect("runtime")
+            .block_on(super::fetch_with_limit(
+                &reqwest::Client::new(),
+                &url,
+                &output,
+                &expected,
+                8,
+            ));
+        assert!(matches!(result, Err(crate::JdkError::Invalid(_))));
+        assert!(
+            !output.exists(),
+            "rejected download must not leave an archive"
+        );
+        server.join().expect("server completed");
+    }
+
+    #[test]
+    fn bounded_fetch_rejects_oversized_chunked_body() {
+        let (url, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = temp.path().join("archive");
+        let expected = "0".repeat(64);
+        let result = index::runtime()
+            .expect("runtime")
+            .block_on(super::fetch_with_limit(
+                &reqwest::Client::new(),
+                &url,
+                &output,
+                &expected,
+                8,
+            ));
+        assert!(matches!(result, Err(crate::JdkError::Invalid(_))));
+        assert!(
+            !output.exists(),
+            "rejected download must not leave an archive"
+        );
+        server.join().expect("server completed");
+    }
 
     #[test]
     fn cernet_routing_respects_region_overrides_and_ea_isolation() {
