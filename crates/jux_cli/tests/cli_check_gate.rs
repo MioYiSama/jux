@@ -1589,6 +1589,73 @@ fn config_cache_errors_stdin_and_empty_selection() {
     assert_eq!(report["summary"]["total"], 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn check_permission_errors_include_failing_path_and_os_reason() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    let home = root.join("jux-home");
+    let file = root.join("Restricted.java");
+    fs::write(&file, "class Restricted {}\n").expect("write source");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).expect("restrict source");
+    let output = Command::new(JUX)
+        .current_dir(root)
+        .env("JUX_HOME", &home)
+        .args(["check", "--format", "json", "Restricted.java"])
+        .output()
+        .expect("check unreadable source");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("restore source");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("Restricted.java"), "{stderr}");
+    assert!(stderr.contains("Permission denied"), "{stderr}");
+
+    let directory = root.join("restricted");
+    fs::create_dir(&directory).expect("restricted directory");
+    let canonical = directory.canonicalize().expect("normalize directory path");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o000)).expect("restrict dir");
+    let output = Command::new(JUX)
+        .current_dir(root)
+        .env("JUX_HOME", &home)
+        .args(["check", "--format", "json"])
+        .output()
+        .expect("check unreadable directory");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).expect("restore dir");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&canonical.display().to_string()),
+        "missing directory path in {stderr:?}"
+    );
+    assert!(stderr.contains("Permission denied"), "{stderr}");
+
+    let manifest = root.join("jux.toml");
+    fs::write(&manifest, "[package]\nname = 'app'\n").expect("write manifest");
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).expect("restrict manifest");
+    let output = Command::new(JUX)
+        .current_dir(root)
+        .env("JUX_HOME", &home)
+        .args(["check", "--format", "json"])
+        .output()
+        .expect("check unreadable manifest");
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).expect("restore manifest");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            &manifest
+                .canonicalize()
+                .expect("manifest path")
+                .display()
+                .to_string()
+        ),
+        "missing manifest path in {stderr:?}"
+    );
+    assert!(stderr.contains("Permission denied"), "{stderr}");
+}
+
 #[test]
 fn project_notes_are_absent_for_empty_native_project_and_dependency_free_script() {
     let temp = TempDir::new().expect("temporary directory");
@@ -4194,7 +4261,7 @@ fn redundant_boolean_literal_cli_fix_requires_unsafe_and_is_idempotent() {
         "        if (a || !b) {",
         "            return !(a && b);",
         "        }",
-        "        return (a && b);",
+        "        return a && b;",
         "    }",
         "    boolean commented(boolean flag) {",
         "        if (flag == true /* keep */) {",

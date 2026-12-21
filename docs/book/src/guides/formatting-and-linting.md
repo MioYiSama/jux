@@ -37,9 +37,11 @@ Common flags:
 
 Exit codes: `0` when done (or no changes needed under `--check` / `--diff`); `1` when formatting changes are required; `2` for configuration, I/O, or other tooling errors.
 
-Human-readable TTY output and unified diff headers normalize displayed paths against the command's current working directory: files below it are shown relative to it (implicit traversal, an explicit `./src/Foo.java`, and an absolute path under the cwd all render as `src/Foo.java`), a leading `./` is removed, paths outside the cwd keep their prefix or `..`, and Windows path components are rendered with `/`. Diff headers therefore read `a/src/...` and `b/src/...`, never `a/./...`. This is presentation only: file identity, read/write paths, stdin virtual filenames, and machine-readable formats are unchanged.
+Human-readable TTY output and unified diff headers normalize displayed paths against the command's current working directory: files below it are shown relative to it (implicit traversal, an explicit `./src/Foo.java`, and an absolute path under the cwd all render as `src/Foo.java`), a leading `./` is removed, paths outside the cwd keep their prefix or `..`, and Windows path components are rendered with `/`. Diff headers therefore read `a/src/...` and `b/src/...`, never `a/./...`. For an external absolute path such as `/tmp/Ec.java`, the patch headers use `a/tmp/Ec.java` and `b/tmp/Ec.java`. This is presentation only: file identity, read/write paths, stdin virtual filenames, and machine-readable formats are unchanged.
 
 ### Style Presets and Configuration
+
+Presets do not guarantee byte-for-byte compatibility with other formatters. Wrapped calls normally keep `);` with the last argument unless a line comment or another hard break intervenes. A chain of additions shares one continuation indent.
 
 Built-in presets:
 

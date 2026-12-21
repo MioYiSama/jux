@@ -69,8 +69,14 @@ pub enum Doc<'a> {
     /// Raw verbatim source text emitted without re-indentation (for `ERROR` subtrees
     /// and `// @formatter:off` protection zones).
     Verbatim(&'a str),
+    /// Raw verbatim source text whose first line already carries its original
+    /// indentation. When the current output line contains only the formatter's pending
+    /// indentation, that prefix is replaced by the raw text's own leading indentation.
+    VerbatimLine(&'a str),
     /// Unclosed protected source through EOF; rendering terminates after this slice.
     VerbatimEof(&'a str),
+    /// Same as [`Doc::VerbatimEof`], keeping the first line's original indentation.
+    VerbatimEofLine(&'a str),
     /// Java Text Block literal (`"""..."""`) re-indented at print time to match the
     /// current indentation while strictly preserving its JLS §3.10.6 runtime string value.
     TextBlock(&'a str),
@@ -99,7 +105,8 @@ impl Doc<'_> {
                     ..
                 }
                 | Self::TextBlock(_)
-                | Self::VerbatimEof(_) => return true,
+                | Self::VerbatimEof(_)
+                | Self::VerbatimEofLine(_) => return true,
                 Self::Group { content, .. }
                 | Self::Indent(content)
                 | Self::ContinuationIndent(content)
@@ -111,7 +118,7 @@ impl Doc<'_> {
                         stack.push(first);
                     }
                 }
-                Self::Verbatim(s) => {
+                Self::Verbatim(s) | Self::VerbatimLine(s) => {
                     if s.contains('\n') || s.contains('\r') {
                         return true;
                     }
@@ -353,6 +360,16 @@ impl<'a> DocBuilder<'a> {
             Doc::Empty
         } else {
             Doc::Verbatim(s)
+        }
+    }
+
+    /// Wraps a raw verbatim source slice that starts at a source line's indentation.
+    #[inline]
+    pub const fn verbatim_line(self, s: &'a str) -> Doc<'a> {
+        if s.is_empty() {
+            Doc::Empty
+        } else {
+            Doc::VerbatimLine(s)
         }
     }
 

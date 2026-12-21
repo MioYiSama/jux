@@ -1,9 +1,9 @@
 ---
 name: jux
-description: Use this skill whenever working with `jux`, the unified Java toolchain (version 1.1.0) — creating or managing native `jux.toml` / `jux.lock` projects and workspaces, installing/switching/adopting JDKs or hardlink proxies with `jux jdk`, building/testing/running/packaging Java apps (`jux build`, `jux test`, `jux run`, `jux pack`, `jux task`), running Maven apps ephemerally (`jux x` / `juxx`) or single-file Java scripts with `/// jux` headers, formatting/linting/type-checking Java code (`jux fmt`, `jux lint`, `jux check`, suppressions, auto-fixes, Checkstyle/SARIF reports), migrating from Maven or Checkstyle (`jux migrate`), integrating with Gradle or custom build systems via `jux-project.json` / `jux metadata`, setting up `jux lsp` in VS Code/Zed/Neovim, or tracing class origins and build performance (`jux explain`, `JUX_TRACE_CHROME`, `--stats-json`). Make sure to trigger this skill even if the user only mentions `jux.toml`, `jux.lock`, `jux-project.json`, `/// jux`, `juxx`, or asks how to do a Java task in a repository that uses `jux`.
+description: Use this skill whenever working with `jux`, the unified Java toolchain (version 1.2.0) — creating or managing native `jux.toml` / `jux.lock` projects and workspaces, installing/switching/adopting JDKs or hardlink proxies with `jux jdk`, building/testing/running/packaging Java apps (`jux build`, `jux test`, `jux run`, `jux pack`, `jux task`), running Maven apps ephemerally (`jux x` / `juxx`) or single-file Java scripts with `/// jux` headers, formatting/linting/type-checking Java code (`jux fmt`, `jux lint`, `jux check`, suppressions, auto-fixes, Checkstyle/SARIF reports), migrating from Maven or Checkstyle (`jux migrate`), integrating with Gradle or custom build systems via `jux-project.json` / `jux metadata`, setting up `jux lsp` in VS Code/Zed/Neovim, or tracing class origins and build performance (`jux explain`, `JUX_TRACE_CHROME`, `--stats-json`). Make sure to trigger this skill even if the user only mentions `jux.toml`, `jux.lock`, `jux-project.json`, `/// jux`, `juxx`, or asks how to do a Java task in a repository that uses `jux`.
 ---
 
-# jux Usage Guide (v1.1.0)
+# jux Usage Guide (v1.2.0)
 
 `jux` is a single-binary unified Java toolchain covering JDK management, dependency locking, incremental compilation, JUnit testing, formatting, linting, semantic checking, single-file scripting, migration, and LSP editor support.
 
@@ -151,7 +151,7 @@ See [references/migration-and-interop.md](references/migration-and-interop.md) f
 ### 7. Diagnose Classpath & Performance Issues
 
 ```sh
-jux tree --scope runtime                         # Ordered runtime dependency paths
+jux tree --scope runtime                         # Runtime dependency tree
 jux explain java.util.List                       # Resolution origin & MR-JAR layer
 jux explain 'com.example.App#main' --format json # Structured origin + shadowing + gaps
 JUX_TRACE_CHROME=/tmp/jux.json jux check         # Chrome Trace JSON (open in Perfetto)

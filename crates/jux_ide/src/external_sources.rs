@@ -86,10 +86,30 @@ fn select(
     }
 }
 
+pub(crate) struct ExternalSource<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) shape: FileDeclShape,
+    pub(crate) map: DeclSourceMap,
+    pub(crate) range: Utf8Range,
+}
+
+impl<'a> ExternalSource<'a> {
+    fn parse(text: &'a str, class: &str, signature: Option<&str>) -> Option<Self> {
+        let parse = jux_syntax::parse(text, jux_syntax::ParseMode::Chameleon);
+        let (shape, map, _) = jux_stub::extract(&parse.syntax(), text);
+        let range = select(&shape, &map, class, signature)?;
+        Some(Self {
+            text,
+            shape,
+            map,
+            range,
+        })
+    }
+}
+
+#[cfg(test)]
 fn parse_select(text: &str, class: &str, signature: Option<&str>) -> Option<Utf8Range> {
-    let parse = jux_syntax::parse(text, jux_syntax::ParseMode::Chameleon);
-    let (shape, map, _) = jux_stub::extract(&parse.syntax(), text);
-    select(&shape, &map, class, signature)
+    Some(ExternalSource::parse(text, class, signature)?.range)
 }
 
 fn render(class: &str, ty: &TypeDeclShape) -> String {
@@ -207,12 +227,13 @@ fn render_members(out: &mut String, ty: &TypeDeclShape) {
     }
 }
 
-fn archive_source(
+fn archive_source<T>(
     ctx: &Context<'_>,
     archive: &Path,
     class: &str,
     signature: Option<&str>,
-) -> Option<Target> {
+    consume: &impl Fn(ExternalSource<'_>, &dyn Fn() -> std::path::PathBuf) -> Option<T>,
+) -> Option<T> {
     let jar = ctx.session.archives().jar(archive).ok()?;
     let outer = class.split('$').next().unwrap_or(class).replace('.', "/");
     let entry = format!("{outer}.java");
@@ -222,37 +243,50 @@ fn archive_source(
         .find(|(_, name)| *name == entry || name.ends_with(&suffix))?;
     let bytes = jar.read_entry(index).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
-    let range = parse_select(text, class, signature)?;
-    let path = ctx
-        .cache
-        .join("lsp-sources/src")
-        .join(jar.digest().to_hex())
-        .join(entry);
-    materialize(&path, text).ok()?;
-    Some(Target { path, range })
+    consume(ExternalSource::parse(text, class, signature)?, &|| {
+        ctx.cache
+            .join("lsp-sources/src")
+            .join(jar.digest().to_hex())
+            .join(&entry)
+    })
+}
+
+// Hover consumes the parsed declaration directly. Only navigation needs a file on disk.
+pub(crate) fn with_source<T>(
+    ctx: &Context<'_>,
+    class: &str,
+    signature: Option<&str>,
+    consume: impl Fn(ExternalSource<'_>, &dyn Fn() -> std::path::PathBuf) -> Option<T>,
+) -> Option<T> {
+    let binary = ctx.session.resolve_binary_class(ctx.file, class)?;
+    if let Some(result) = ctx
+        .archives
+        .get(&binary.archive)
+        .or_else(|| ctx.archives.get(binary.archive.parent()?.parent()?))
+        .and_then(|source| archive_source(ctx, source, class, signature, &consume))
+    {
+        return Some(result);
+    }
+    let text = render(class, &binary.shape);
+    consume(ExternalSource::parse(&text, class, signature)?, &|| {
+        ctx.cache
+            .join("lsp-sources/stubs")
+            .join(digest(&binary.bytes))
+            .join(format!("{}.java", class.replace('.', "/")))
+    })
 }
 
 /// Locates a binary symbol in attached sources or an immutable rendered stub.
 #[must_use]
 pub fn resolve(ctx: &Context<'_>, class: &str, signature: Option<&str>) -> Option<Target> {
-    let binary = ctx.session.resolve_binary_class(ctx.file, class)?;
-    if let Some(target) = ctx
-        .archives
-        .get(&binary.archive)
-        .or_else(|| ctx.archives.get(binary.archive.parent()?.parent()?))
-        .and_then(|source| archive_source(ctx, source, class, signature))
-    {
-        return Some(target);
-    }
-    let text = render(class, &binary.shape);
-    let range = parse_select(&text, class, signature)?;
-    let path = ctx
-        .cache
-        .join("lsp-sources/stubs")
-        .join(digest(&binary.bytes))
-        .join(format!("{}.java", class.replace('.', "/")));
-    materialize(&path, &text).ok()?;
-    Some(Target { path, range })
+    with_source(ctx, class, signature, |source, path| {
+        let path = path();
+        materialize(&path, source.text).ok()?;
+        Some(Target {
+            path,
+            range: source.range,
+        })
+    })
 }
 
 #[cfg(test)]

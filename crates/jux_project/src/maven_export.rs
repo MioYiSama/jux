@@ -52,7 +52,7 @@ pub(crate) fn export(model: &mut ProjectModel) -> Result<(), SyncError> {
     let configs = load_effective(model, &executable, temp.path(), &mut failures)?;
     // The compiler plugin emits its actual ordered classpath and modulepath at DEBUG.
     // dependency:list is deliberately not used: its output order is not javac's order.
-    let mut command = Command::new(executable);
+    let mut command = Command::new(&executable);
     command.current_dir(&model.workspace_root).args([
         "-B",
         "-X",
@@ -248,6 +248,10 @@ pub(crate) fn export(model: &mut ProjectModel) -> Result<(), SyncError> {
             module.test_compilation = Some(test);
         }
     }
+    if attach_sources_to_model(model) {
+        fetch_sources(model, &executable);
+        attach_sources_to_model(model);
+    }
     if !result.status.success() {
         failures.push((
             String::new(),
@@ -372,6 +376,39 @@ fn tag_test_scope(entry: &mut SearchPathEntry, main_paths: &HashSet<PathBuf>) {
             }
         }
     }
+}
+
+fn sibling_sources_jar(jar: &Path) -> Option<PathBuf> {
+    let stem = jar.file_stem()?;
+    let mut name = stem.to_os_string();
+    name.push("-sources.jar");
+    Some(jar.with_file_name(name))
+}
+
+// Returns whether any dependency still needs a source download.
+fn attach_sources_to_model(model: &mut ProjectModel) -> bool {
+    let mut missing = false;
+    for (jar, sources) in model.modules.iter_mut().flat_map(sync::external_jars) {
+        if sources.is_none() {
+            *sources = sibling_sources_jar(jar).filter(|path| path.is_file());
+            missing |= sources.is_none();
+        }
+    }
+    missing
+}
+
+fn fetch_sources(model: &ProjectModel, executable: &Path) {
+    let mut command = Command::new(executable);
+    command.current_dir(&model.workspace_root).args([
+        "-B",
+        "-fn",
+        "-DincludeScope=test",
+        "-DexcludeTransitive=false",
+        "dependency:sources",
+    ]);
+    sync::java_home(&mut command, model);
+    // Sources are optional: missing artifacts or plugin failures never block sync.
+    let _ = command.output();
 }
 
 fn load_effective(
@@ -733,10 +770,27 @@ fn map_entry(
 #[cfg(test)]
 mod tests {
     use super::{
-        CompilerGoal, compiler_views, map_entry, parse_compiler_options, split_command_line,
+        CompilerGoal, attach_sources_to_model, compiler_views, map_entry, parse_compiler_options,
+        sibling_sources_jar, split_command_line,
     };
-    use crate::model::SearchPathEntry;
+    use crate::model::{DependencyScope, SearchPathEntry, TestCompilation};
     use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn external(jar: &Path, scope: DependencyScope) -> SearchPathEntry {
+        SearchPathEntry::ExternalJar {
+            jar: jar.to_path_buf(),
+            logical_filename: jar
+                .file_name()
+                .expect("archive fixture filename")
+                .to_string_lossy()
+                .into_owned(),
+            sha256: None,
+            sources_jar: None,
+            scope,
+            coordinates: None,
+        }
+    }
 
     #[test]
     fn compiler_slots_preserve_output_and_archive_paths() {
@@ -825,6 +879,92 @@ mod tests {
         assert_eq!(
             split_command_line("--patch-module 'demo.main=a b'"),
             ["--patch-module", "demo.main=a b"]
+        );
+    }
+
+    #[test]
+    fn sibling_sources_jars_replace_jar_extensions() {
+        assert_eq!(
+            sibling_sources_jar(Path::new("/repo/app-1.0.jar")),
+            Some(PathBuf::from("/repo/app-1.0-sources.jar"))
+        );
+        assert_eq!(
+            sibling_sources_jar(Path::new("app-1.0-jdk17.jar")),
+            Some(PathBuf::from("app-1.0-jdk17-sources.jar"))
+        );
+        assert_eq!(sibling_sources_jar(Path::new("/")), None);
+    }
+
+    #[test]
+    fn attaches_present_sibling_sources_across_compiler_paths() {
+        let temp = tempfile::tempdir().expect("temporary project");
+        let root = &crate::workspace_layout::normalize_path(temp.path()).expect("normalized root");
+        let mut model = crate::discover::detached(root, None).expect("detached project");
+        assert!(!attach_sources_to_model(&mut model));
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("repository directory");
+        let available_jar = repo.join("library-1.2.jar");
+        let unpublished_jar = repo.join("missing-1.0.jar");
+        let fixture_jar = repo.join("test-fixture-2.0.jar");
+        for archive in [&available_jar, &unpublished_jar, &fixture_jar] {
+            fs::write(archive, []).expect("binary archive");
+        }
+        let library_sources = repo.join("library-1.2-sources.jar");
+        let fixture_sources = repo.join("test-fixture-2.0-sources.jar");
+        fs::write(&library_sources, []).expect("library sources");
+        fs::write(&fixture_sources, []).expect("fixture sources");
+        model.modules[0].test_compilation = Some(TestCompilation {
+            ordered_processor_path: Some(vec![external(&fixture_jar, DependencyScope::Test)]),
+            ..TestCompilation::default()
+        });
+        assert!(
+            !attach_sources_to_model(&mut model),
+            "cached test sources need no download"
+        );
+        let module = &mut model.modules[0];
+        module.ordered_classpath = vec![
+            external(&available_jar, DependencyScope::Compile),
+            external(&unpublished_jar, DependencyScope::Compile),
+            SearchPathEntry::ModuleOutput {
+                module_id: "library".into(),
+                classes_dir: root.join("target/classes"),
+                scope: DependencyScope::Compile,
+            },
+        ];
+        module.language_level.boot_classpath =
+            vec![external(&available_jar, DependencyScope::Compile)];
+        module.test_compilation = Some(TestCompilation {
+            ordered_classpath: Some(vec![external(&fixture_jar, DependencyScope::Test)]),
+            ordered_modulepath: Some(vec![external(&fixture_jar, DependencyScope::Test)]),
+            ..TestCompilation::default()
+        });
+        assert!(attach_sources_to_model(&mut model));
+        let source_of = |entry: &SearchPathEntry| match entry {
+            SearchPathEntry::ExternalJar { sources_jar, .. } => sources_jar.clone(),
+            other => panic!("unexpected search entry: {other:?}"),
+        };
+        let module = &model.modules[0];
+        assert_eq!(
+            source_of(&module.ordered_classpath[0]),
+            Some(library_sources.clone())
+        );
+        assert_eq!(source_of(&module.ordered_classpath[1]), None);
+        assert!(matches!(
+            &module.ordered_classpath[2],
+            SearchPathEntry::ModuleOutput { .. }
+        ));
+        assert_eq!(
+            source_of(&module.language_level.boot_classpath[0]),
+            Some(library_sources)
+        );
+        let test = module.test_compilation.as_ref().expect("test compilation");
+        assert_eq!(
+            source_of(&test.ordered_classpath.as_ref().expect("test classpath")[0]),
+            Some(fixture_sources.clone())
+        );
+        assert_eq!(
+            source_of(&test.ordered_modulepath.as_ref().expect("test modulepath")[0]),
+            Some(fixture_sources)
         );
     }
 }

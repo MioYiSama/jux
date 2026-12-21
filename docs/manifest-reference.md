@@ -1,6 +1,6 @@
-# `jux.toml` v1 配置参考（jux 1.1.0）
+# `jux.toml` v1 配置参考（jux 1.2.0）
 
-> 本文档记录 `jux` 1.1.0 中实际解析并生效的 `jux.toml` v1 字段、默认值、校验规则，以及 `/// jux` 单文件脚本头格式。v1 协议自 jux 1.0 起冻结；1.1.0 保持清单字段与版本约束语法兼容，新增内容为兼容的 Lint 规则和行为说明。
+> 本文档记录 `jux` 1.2.0 中实际解析并生效的 `jux.toml` v1 字段、默认值、校验规则，以及 `/// jux` 单文件脚本头格式。v1 协议自 jux 1.0 起冻结；1.1.0 保持清单字段与版本约束语法兼容，新增内容为兼容的 Lint 规则和行为说明。
 > 长期目标态架构蓝图见 [01-cli-and-manifest.md](architecture/01-cli-and-manifest.md)；该蓝图包含尚未实现的配置，实际可用字段以本文档为准。
 > 事实来源：`crates/jux_manifest/src/manifest.rs`、`crates/jux_manifest/src/script.rs`、`crates/jux_fmt/src/options.rs`、`crates/jux_lint/src/config.rs`、`crates/jux_cli/src/lint_cmd.rs`。
 
@@ -9,7 +9,7 @@
 ## 1. 解析与严格校验规则
 
 - `jux.toml` 是纯声明式 TOML；`Manifest::from_toml` / `Manifest::load` 先执行**严格键白名单校验**，再反序列化并校验 `toolchain.jux` / `workspace.toolchain.jux` 版本约束。
-- 除 `[fmt]` 与 `[lint]`（以及 `[workspace.lint]`）的表内容外，各结构表出现未知键都会报错，例如 `compile.relase: unknown manifest key`、`dependencies["a:b"].exlusions: unknown manifest key`。`fmt` 与 `lint` 必须在顶层为表，`[workspace.lint]` 在 Workspace 根清单中必须是表；其内容分别由格式化器与 Lint 解析器处理（`[lint]` / `[workspace.lint]` 也会拒绝未知键，`[fmt]` 当前忽略未识别的键）。拒绝 `[workspace.fmt]` 时会在原错误后追加 `hint: use top-level [fmt] or .editorconfig`，其他未知键不附加该提示。
+- 除 `[fmt]` 与 `[lint]`（以及 `[workspace.lint]`）的表内容外，各结构表出现未知键都会报错，例如 `compile.relase: unknown manifest key`、`dependencies["a:b"].exlusions: unknown manifest key`。`fmt` 与 `lint` 必须在顶层为表，`[workspace.lint]` 在 Workspace 根清单中必须是表；其内容分别由格式化器与 Lint 解析器处理（格式化器和 Lint 解析器都会拒绝未知键）。拒绝 `[workspace.fmt]` 时会在原错误后追加 `hint: use top-level [fmt] or .editorconfig`，其他未知键不附加该提示。
 - 顶层允许的键仅限：`package`、`workspace`、`toolchain`、`compile`、`sources`、`dependencies`、`provided-dependencies`、`runtime-dependencies`、`test-dependencies`、`boms`、`annotation-processors`、`test`、`tasks`、`repositories`、`fmt`、`lint`。
 - 清单被识别为原生项目/Workspace 的条件：存在 `[package]` 表，或存在包含 `members` 键的 `[workspace]` 表。Workspace 根清单可以同时声明 `[package]`，此时根目录本身也是一个模块。
 - 除特别说明外，路径字段均相对于声明它的模块根目录；列表字段一旦显式给出，会整体替换默认列表（不会与默认值追加合并）。
@@ -51,7 +51,7 @@ Workspace 中所有模块 ID（`group:name` 或 `name`）必须唯一，否则�
 - 省略操作符与 `^` 采用 caret 语义：`1.0` 等价于 `>=1.0.0, <2.0.0`；`0.0.3` 等价于 `>=0.0.3, <0.0.4`；`1.2` 等价于 `>=1.2.0, <2.0.0`。
 - `~`：指定 1 段时允许到下一个 major（`~1` 为 `>=1.0.0, <2.0.0`），否则允许到下一个 minor（`~1.0.0` 为 `>=1.0.0, <1.1.0`）。
 - `=`：3 段精确匹配；2 段匹配同一 major.minor（`=1.0` 匹配 `1.0.x`）；1 段匹配同一 major。
-- 当前 `jux` 版本为 `1.1.0`；v1 将 `toolchain.jux` 冻结为**清单解析期版本门禁**：约束不满足或语法非法时返回 `toolchain.jux` / `workspace.toolchain.jux` 诊断；透明代理或自动下载匹配版本的二进制属于 post-1.0 功能。
+- 当前 `jux` 版本为 `1.2.0`；v1 将 `toolchain.jux` 冻结为**清单解析期版本门禁**：约束不满足或语法非法时返回 `toolchain.jux` / `workspace.toolchain.jux` 诊断；透明代理或自动下载匹配版本的二进制属于 post-1.0 功能。
 
 ```toml
 [toolchain]
@@ -318,7 +318,7 @@ env = { CI = "1" }
 
 ## 11. `[fmt]`
 
-`[fmt]` 仅支持顶层表（`Manifest` 与其内容解析器均只读取顶层 `fmt`）。当前解析器只读取下列键，未列出的键会被忽略。
+`[fmt]` 仅支持顶层表（`Manifest` 与其内容解析器均只读取顶层 `fmt`）。仅支持下列键，拼写错误会报错。例如行宽应写为 `line-width`，不能写成 `line_width`。
 
 | 键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |

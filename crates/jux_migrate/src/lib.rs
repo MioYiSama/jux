@@ -71,23 +71,28 @@ pub fn migrate(
     }
     let mut mapping = mapping::Mapping::new(fmt);
     mapping.visit(&modules, "error");
-    merge_section(root.as_table_mut(), "fmt", mapping.fmt)?;
+    merge_section(root.as_table_mut(), "fmt", mapping.fmt, false)?;
     if !mapping.rules.is_empty() {
-        let target = if root.get("lint").is_none()
+        let use_workspace_lint = root.get("lint").is_none()
             && root
                 .get("workspace")
                 .and_then(Item::as_table_like)
-                .is_some_and(|workspace| workspace.contains_key("lint"))
-        {
-            root.get_mut("workspace")
-                .and_then(Item::as_table_like_mut)
-                .ok_or_else(|| MigrationError::Config("workspace must be a table".into()))?
+                .is_some_and(|workspace| workspace.contains_key("lint"));
+        let (target, target_is_inline): (&mut dyn TableLike, bool) = if use_workspace_lint {
+            let workspace = root
+                .get_mut("workspace")
+                .ok_or_else(|| MigrationError::Config("workspace must be a table".into()))?;
+            let is_inline = is_inline_table(workspace);
+            let table = workspace
+                .as_table_like_mut()
+                .ok_or_else(|| MigrationError::Config("workspace must be a table".into()))?;
+            (table, is_inline)
         } else {
-            root.as_table_mut()
+            (root.as_table_mut(), false)
         };
         let mut lint = Map::new();
         lint.insert("rules".into(), Value::Table(mapping.rules));
-        merge_section(target, "lint", lint)?;
+        merge_section(target, "lint", lint, target_is_inline)?;
     }
     let config = root.to_string();
     jux_fmt::FormatOptions::from_jux_toml_str(&config, Path::new("jux.toml"))
@@ -99,37 +104,52 @@ pub fn migrate(
     })
 }
 
+fn is_inline_table(item: &Item) -> bool {
+    matches!(item, Item::Value(toml_edit::Value::InlineTable(_)))
+}
+
 fn merge_section(
     root: &mut dyn TableLike,
     name: &str,
     generated: Map<String, Value>,
+    parent_is_inline: bool,
 ) -> Result<(), MigrationError> {
     if generated.is_empty() {
         return Ok(());
     }
     if !root.contains_key(name) {
-        let item = if name == "rules" {
+        let item = if parent_is_inline {
             Item::Value(toml_edit::Value::InlineTable(InlineTable::new()))
         } else {
-            Item::Table(Table::new())
+            let mut table = Table::new();
+            // Keep an empty container header such as `[lint]` implicit so only
+            // its generated `[lint.rules]` section is rendered.
+            table.set_implicit(true);
+            Item::Table(table)
         };
         root.insert(name, item);
     }
-    let table = root
+    let item = root
         .get_mut(name)
-        .and_then(Item::as_table_like_mut)
         .ok_or_else(|| MigrationError::Config(format!("{name} must be a table")))?;
-    merge_defaults(table, generated, name)
+    let is_inline = is_inline_table(item);
+    let table = item
+        .as_table_like_mut()
+        .ok_or_else(|| MigrationError::Config(format!("{name} must be a table")))?;
+    merge_defaults(table, generated, name, is_inline)
 }
 
 fn merge_defaults(
     existing: &mut dyn TableLike,
     defaults: Map<String, Value>,
     path: &str,
+    existing_is_inline: bool,
 ) -> Result<(), MigrationError> {
     for (key, value) in defaults {
         match (key.as_str(), path, value) {
-            ("rules", "lint", Value::Table(rules)) => merge_section(existing, "rules", rules)?,
+            ("rules", "lint", Value::Table(rules)) => {
+                merge_section(existing, "rules", rules, existing_is_inline)?;
+            }
             (_, _, value) if !existing.contains_key(&key) => {
                 existing.insert(&key, Item::Value(edit_value(value)));
             }

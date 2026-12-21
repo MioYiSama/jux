@@ -5,6 +5,7 @@ use jux_base::Utf8Offset;
 use jux_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::doc::Doc;
+use crate::format::expr::format_binary_expr_aligned;
 use crate::format::{
     FormatContext, has_blank_line_between_after, has_blank_line_between_tokens_after,
 };
@@ -1014,7 +1015,13 @@ pub(super) fn format_var_declarator<'a>(
             }
             SyntaxElement::Node(n) if after_eq => {
                 after_eq = false;
-                let init_doc = ctx.format_node(&n);
+                let init_doc = if n.kind() == SyntaxKind::BinaryExpr {
+                    // The declarator already supplies a continuation indent; align operator
+                    // continuations with it instead of nesting a second continuation level.
+                    format_binary_expr_aligned(ctx, &n)
+                } else {
+                    ctx.format_node(&n)
+                };
                 // Array initializers, lambdas, switch expressions, and text blocks stay snug
                 // after `= ` instead of forcing an awkward break right after `=`.
                 if matches!(
@@ -1457,12 +1464,24 @@ pub(super) fn format_annotation_elem_pair<'a>(
     node: &SyntaxNode,
 ) -> Doc<'a> {
     let mut parts = Vec::new();
+    let mut after_eq = false;
     for elem in node.children_with_tokens() {
         match elem {
             SyntaxElement::Token(t) if t.kind() == SyntaxKind::Eq => {
                 parts.push(ctx.b.space());
                 parts.push(ctx.token(&t));
                 parts.push(ctx.b.space());
+                after_eq = true;
+            }
+            SyntaxElement::Node(n) if after_eq => {
+                after_eq = false;
+                if n.kind() == SyntaxKind::BinaryExpr {
+                    // The annotation argument list already supplies a continuation indent
+                    // for the pair; align operator continuations with it rather than nesting.
+                    parts.push(format_binary_expr_aligned(ctx, &n));
+                } else {
+                    parts.push(ctx.format_node(&n));
+                }
             }
             other => parts.push(ctx.element(&other)),
         }

@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,46 @@ pub struct JuxDirs {
     data: PathBuf,
     config: PathBuf,
     cache: PathBuf,
+}
+
+#[derive(Debug)]
+struct PathIoError {
+    action: String,
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl fmt::Display for PathIoError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} {}: {}",
+            self.action,
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for PathIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Wraps an I/O error with the failing path while retaining the OS error as its source.
+///
+/// The returned error keeps the original [`io::ErrorKind`] and exposes the original
+/// [`io::Error`] through [`std::error::Error::source`].
+pub fn io_error_with_path(action: &str, path: &Path, source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        PathIoError {
+            action: action.to_owned(),
+            path: path.to_path_buf(),
+            source,
+        },
+    )
 }
 
 #[derive(Clone, Copy)]

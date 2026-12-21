@@ -139,11 +139,10 @@ fn clean_keeps_top_level_jars_and_reports_them_sorted() -> io::Result<()> {
         fs::write(&outside, "outside")?;
         symlink(&outside, target.join("link.jar"))?;
     }
-    let canonical_target = fs::canonicalize(&target)?;
     let expected = [
-        format!("kept JAR: {}", canonical_target.join("a.JAR").display()),
-        format!("kept JAR: {}", canonical_target.join("b.Jar").display()),
-        format!("kept JAR: {}", canonical_target.join("c.jar").display()),
+        "kept JAR: target/a.JAR",
+        "kept JAR: target/b.Jar",
+        "kept JAR: target/c.jar",
     ];
     for _ in 0..2 {
         let output = Command::new(JUX).current_dir(root).arg("clean").output()?;
@@ -941,7 +940,11 @@ fn native_lifecycle_init_add_remove_pack_preserves_comments_and_produces_determi
     run(command().args(["lock", "--offline"]));
     assert!(project.join("jux.lock").is_file());
 
-    run(command().args(["pack", "--locked", "--offline"]));
+    let packed = run(command().args(["pack", "--locked", "--offline"]));
+    assert_eq!(
+        String::from_utf8_lossy(&packed.stdout).trim(),
+        "target/demo-0.1.0.jar"
+    );
     let jar = project.join("target/demo-0.1.0.jar");
     assert!(jar.is_file());
     let first = Sha256Digest::hash(&fs::read(&jar)?).to_hex();

@@ -42,7 +42,7 @@ fn install_worker() {
     }
 }
 
-fn read_request_headers(stream: &mut TcpStream) {
+fn read_request_headers(stream: &mut TcpStream) -> String {
     stream
         .set_nonblocking(false)
         .expect("blocking request socket");
@@ -52,13 +52,24 @@ fn read_request_headers(stream: &mut TcpStream) {
     // A single TCP read need not consume all request headers.
     let mut request = BufReader::new(stream);
     let mut line = String::new();
+    let mut headers = String::new();
     loop {
         line.clear();
         assert_ne!(request.read_line(&mut line).expect("read header"), 0);
         if line == "\r\n" {
             break;
         }
+        headers.push_str(&line);
     }
+    headers
+}
+
+fn user_agent(headers: &str) -> Option<&str> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("user-agent")
+            .then_some(value.trim())
+    })
 }
 
 fn assert_worker_succeeded(output: &std::process::Output) {
@@ -294,9 +305,9 @@ fn respond(stream: &mut std::net::TcpStream, status: &str, body: &[u8]) {
 }
 
 #[test]
-fn mirror_404_and_502_fall_back_for_both_vendors() {
+fn mirror_403_404_and_502_fall_back_for_both_vendors() {
     for vendor in ["temurin", "openjdk"] {
-        for status in ["404 Not Found", "502 Bad Gateway"] {
+        for status in ["403 Forbidden", "404 Not Found", "502 Bad Gateway"] {
             let temp = tempfile::tempdir().expect("tempdir");
             let bytes = archive_with_links(&[]);
             let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -333,6 +344,67 @@ fn mirror_404_and_502_fall_back_for_both_vendors() {
             server.join().expect("server");
         }
     }
+}
+
+#[test]
+fn mirror_redirect_preserves_user_agent_without_fallback() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let bytes = archive_with_links(&[]);
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let index = index_url(
+        temp.path(),
+        "temurin",
+        &format!("{base}/upstream.tar.gz"),
+        &digest,
+    );
+    let expected_user_agent = format!("jux/{}", env!("CARGO_PKG_VERSION"));
+    let server = thread::spawn(move || {
+        for expected in ["/mirror.tar.gz", "/redirected.tar.gz"] {
+            let (mut stream, _) = listener.accept().expect("request");
+            let headers = read_request_headers(&mut stream);
+            assert!(
+                headers.starts_with(&format!("GET {expected} ")),
+                "unexpected request: {headers}"
+            );
+            assert_eq!(
+                user_agent(&headers),
+                Some(expected_user_agent.as_str()),
+                "User-Agent for {expected}"
+            );
+            if expected == "/mirror.tar.gz" {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /redirected.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .expect("redirect response");
+            } else {
+                respond(&mut stream, "200 OK", &bytes);
+            }
+        }
+        listener.set_nonblocking(true).expect("nonblocking");
+        listener
+    });
+    assert!(
+        worker(temp.path(), &index, &base, "temurin")
+            .status()
+            .expect("worker")
+            .success()
+    );
+    let listener = server.join().expect("server");
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "must not fall back after a same-origin redirect"
+    );
+    let java = if cfg!(windows) { "java.exe" } else { "java" };
+    assert!(
+        temp.path()
+            .join("home/jdks/temurin-21.987.654/bin")
+            .join(java)
+            .is_file(),
+        "redirected install was not published"
+    );
 }
 
 #[test]

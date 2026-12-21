@@ -86,7 +86,7 @@ export PATH="$(jux jdk setup-proxies):$PATH"
 ## 下载、镜像与安全
 
 - **SHA-256 强制校验**：下载内容边写盘边计算摘要，与索引记录不一致时**直接拒绝安装**，不会回退到其他镜像。安装先写入临时目录，成功后原子 `rename` 发布；并发安装同一 JDK 由跨进程锁协调，只会发布一份完整目录，失败或中断不会留下可被误认成功的半成品。
-- **中国大陆镜像**：对于 GA 的 Temurin 与 OpenJDK，jux 可在检测到中国大陆环境时优先使用 CERNET MirrorZ（`https://mirrors.cernet.edu.cn`）的下载路径。镜像返回 404/5xx 或连接失败时回退上游官方源；校验和不匹配时拒绝安装。
+- **中国大陆镜像**：对于 GA 的 Temurin 与 OpenJDK，jux 可在检测到中国大陆环境时优先使用 CERNET MirrorZ（`https://mirrors.cernet.edu.cn`）的下载路径。镜像返回 403、404、5xx 或连接失败时回退到官方源；校验和不匹配时拒绝安装。
 - **镜像配置**：环境变量 `JUX_JDK_MIRROR` 优先于全局 `config.toml` 中的 `jdk_mirror`：
   - `cernet`：固定使用 CERNET MirrorZ；
   - `upstream` / `off` / `none`：禁用镜像，直接使用上游；

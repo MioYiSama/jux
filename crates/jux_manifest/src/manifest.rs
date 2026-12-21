@@ -228,6 +228,77 @@ fn yes() -> bool {
     true
 }
 
+/// Transport policy violation for a Maven repository URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RepositoryUrlError {
+    /// The URL is malformed.
+    Invalid,
+    /// The URL embeds credentials; credentials must be stored separately.
+    Credentials,
+    /// The URL must use HTTPS, `file://`, or loopback HTTP (`127.0.0.1` or `::1`).
+    InsecureTransport,
+}
+
+impl std::fmt::Display for RepositoryUrlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid repository URL",
+            Self::Credentials => "credentials are not permitted",
+            Self::InsecureTransport => {
+                "must use HTTPS or loopback HTTP (127.0.0.1 or ::1), or file://"
+            }
+        })
+    }
+}
+
+impl std::error::Error for RepositoryUrlError {}
+
+/// Returns whether a repository URL scheme and host satisfy the transport policy.
+///
+/// Allowed transports are `https://`, `file://`, and `http://` on the loopback
+/// addresses `127.0.0.1` and `::1` (with or without brackets). Other plain HTTP
+/// hosts, including `localhost`, are rejected.
+#[must_use]
+pub fn repository_transport_allowed(scheme: &str, host: Option<&str>) -> bool {
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("file") {
+        return true;
+    }
+    scheme.eq_ignore_ascii_case("http")
+        && host.is_some_and(|host| {
+            let host = host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .unwrap_or(host);
+            matches!(host, "127.0.0.1" | "::1")
+        })
+}
+
+/// Validates a Maven repository URL against the transport and credential policy.
+///
+/// Repository credentials must be stored separately from manifests and settings.
+///
+/// # Errors
+/// Returns [`RepositoryUrlError`] when the URL embeds credentials, cannot be
+/// parsed, or uses a transport other than `https://`, `file://`, or loopback
+/// `http://` (`127.0.0.1` or `::1`).
+pub fn validate_repository_url(raw: &str) -> Result<(), RepositoryUrlError> {
+    let authority = raw.split_once("://").map_or("", |(_, rest)| {
+        rest.split(['/', '?', '#']).next().unwrap_or("")
+    });
+    if authority.contains('@') {
+        return Err(RepositoryUrlError::Credentials);
+    }
+    let url = url::Url::parse(raw).map_err(|_| RepositoryUrlError::Invalid)?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(RepositoryUrlError::Credentials);
+    }
+    if !repository_transport_allowed(url.scheme(), url.host_str()) {
+        return Err(RepositoryUrlError::InsecureTransport);
+    }
+    Ok(())
+}
+
 /// Workspace membership and shared declarations.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -330,13 +401,10 @@ fn parse_manifest(text: &str, path: &Path) -> Result<Manifest, ManifestError> {
 pub(crate) fn validate_repositories(text: &str, path: &Path) -> Result<(), ManifestError> {
     let document: toml::Value = toml::from_str(text)
         .map_err(|e: toml::de::Error| ManifestError::new(path, e.to_string()))?;
-    validate_repository_credentials(&document, path)
+    validate_repository_entries(&document, path)
 }
 
-fn validate_repository_credentials(
-    document: &toml::Value,
-    path: &Path,
-) -> Result<(), ManifestError> {
+fn validate_repository_entries(document: &toml::Value, path: &Path) -> Result<(), ManifestError> {
     if let Some(repositories) = document.get("repositories").and_then(toml::Value::as_array) {
         for (index, repo) in repositories.iter().enumerate() {
             for key in ["username", "password", "token"] {
@@ -347,17 +415,24 @@ fn validate_repository_credentials(
                     ));
                 }
             }
-            if let Some(url) = repo.get("url").and_then(toml::Value::as_str) {
-                let authority = url.split_once("://").map_or("", |(_, rest)| {
-                    rest.split(['/', '?', '#']).next().unwrap_or("")
-                });
-                if authority.contains('@') {
-                    return Err(ManifestError::new(
-                        path,
-                        format!("repositories[{index}].url: credentials are not permitted"),
-                    ));
-                }
+            let Some(url) = repo.get("url").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let Err(error) = validate_repository_url(url) else {
+                continue;
+            };
+            if error == RepositoryUrlError::Credentials {
+                return Err(ManifestError::new(
+                    path,
+                    format!("repositories[{index}].url: credentials are not permitted"),
+                ));
             }
+            let location = format!("repositories[{index}].url");
+            let message = repo.get("id").and_then(toml::Value::as_str).map_or_else(
+                || format!("{location}: {error}"),
+                |id| format!("{location}: repository {id:?}: {error}"),
+            );
+            return Err(ManifestError::new(path, message));
         }
     }
     Ok(())
@@ -452,7 +527,7 @@ fn validate_document(document: &toml::Value, path: &Path) -> Result<(), Manifest
     let Some(root) = document.as_table() else {
         return Err(ManifestError::new(path, "manifest must be a TOML table"));
     };
-    validate_repository_credentials(document, path)?;
+    validate_repository_entries(document, path)?;
     reject_unknown_keys(path, "", root, MANIFEST_KEYS)?;
 
     for key in ["fmt", "lint"] {

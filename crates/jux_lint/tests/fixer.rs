@@ -62,7 +62,7 @@ fn duplicate_import_keeps_distinct_kinds() {
     }
     let source = "import p.Tools;\nimport p . Tools;\nclass A {}\n";
     let result = engine.fix(&mut session, FileId::new(1), source, FixPolicy::SafeOnly);
-    assert_eq!(result.source, "import p.Tools;\n\nclass A {}\n");
+    assert_eq!(result.source, "import p.Tools;\nclass A {}\n");
     let second = engine.fix(
         &mut session,
         FileId::new(1),
@@ -83,6 +83,65 @@ fn duplicate_import_keeps_distinct_kinds() {
             .source,
         source
     );
+}
+
+#[test]
+fn duplicate_import_removal_drops_own_line_comment_and_preserves_others() {
+    let engine = LintEngine::new(&LintConfig::default());
+    let mut session = LintSession::new();
+    let cases = [
+        (
+            "import java.util.Map;\nimport java.util.Map; // duplicate import\nclass A {}\n",
+            "import java.util.Map;\nclass A {}\n",
+        ),
+        (
+            "import java.util.Map;\r\nimport java.util.Map; // duplicate import\r\nclass A {}\r\n",
+            "import java.util.Map;\r\nclass A {}\r\n",
+        ),
+        (
+            "import java.util.Map; // duplicate import\nimport java.util.Map;\nclass A {}\n",
+            "import java.util.Map; // duplicate import\nclass A {}\n",
+        ),
+        (
+            "// header\nimport java.util.Map;\n// keep\nimport java.util.Map; // duplicate import\n// tail\nclass A {}\n",
+            "// header\nimport java.util.Map;\n// keep\n// tail\nclass A {}\n",
+        ),
+        (
+            "/* keep */ import java.util.Map;\n/* keep */ import java.util.Map; // duplicate import\nclass A {}\n",
+            "/* keep */ import java.util.Map;\n/* keep */\nclass A {}\n",
+        ),
+        (
+            "import java.util.Map; import java.util.Map; // duplicate import\nclass A {}\n",
+            "import java.util.Map;\nclass A {}\n",
+        ),
+        (
+            "import java.util.Map;\n    import java.util.Map; // duplicate import\nclass A {}\n",
+            "import java.util.Map;\nclass A {}\n",
+        ),
+        (
+            "import java.util.Map;\nimport java.util.Map; // duplicate import",
+            "import java.util.Map;\n",
+        ),
+        (
+            "import java.util.Map;\nimport java.util.Map; // first duplicate\nimport java.util.Map; // second duplicate\nclass A {}\n",
+            "import java.util.Map;\nclass A {}\n",
+        ),
+        (
+            "import java.util.Map;\n\n// keep\nimport java.util.Map; // duplicate import\n\nclass A {}\n",
+            "import java.util.Map;\n\n// keep\n\nclass A {}\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        let result = engine.fix(&mut session, FileId::new(1), source, FixPolicy::SafeOnly);
+        assert_eq!(result.source, expected, "source {source:?}");
+        let second = engine.fix(
+            &mut session,
+            FileId::new(1),
+            &result.source,
+            FixPolicy::SafeOnly,
+        );
+        assert_eq!(second.source, expected, "second fix for {source:?}");
+    }
 }
 
 #[test]

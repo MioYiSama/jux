@@ -1259,6 +1259,119 @@ import-order = ["java", "*", "static"]
 }
 
 #[test]
+fn config_accepts_all_supported_fmt_keys_and_rejects_unknown_keys() {
+    let all_supported = r#"[fmt]
+style = "standard"
+line-width = 90
+indent-width = 3
+continuation-indent-width = 5
+indent-style = "tabs"
+line-ending = "lf"
+import-order = ["java", "*", "static"]
+"#;
+    let opts = FormatOptions::from_jux_toml_str(all_supported, Path::new("jux.toml"))
+        .expect("all documented [fmt] keys must be accepted");
+    assert_eq!(opts.style, StylePreset::Standard);
+    assert_eq!(opts.line_width, 90);
+    assert_eq!(opts.indent_width, 3);
+    assert_eq!(opts.continuation_indent_width, 5);
+    assert_eq!(opts.indent_style, IndentStyle::Tabs);
+    assert_eq!(opts.line_ending, LineEnding::Lf);
+    assert_eq!(
+        opts.import_order,
+        vec![
+            ImportGroup::Prefix("java".to_owned()),
+            ImportGroup::Wildcard,
+            ImportGroup::Static,
+        ]
+    );
+
+    // Unknown keys are rejected instead of silently ignored, and underscore spellings
+    // of supported options suggest the kebab-case key.
+    for (text, key, suggestion) in [
+        ("[fmt]\nline_width = 90\n", "line_width", "line-width"),
+        ("[fmt]\nindent_width = 2\n", "indent_width", "indent-width"),
+    ] {
+        let msg = FormatOptions::from_jux_toml_str(text, Path::new("jux.toml"))
+            .expect_err("unknown [fmt] keys must be rejected")
+            .to_string();
+        assert!(
+            msg.contains(&format!("unknown formatting option `{key}`")),
+            "{text}: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("did you mean `{suggestion}`?")),
+            "{text}: {msg}"
+        );
+    }
+
+    let unknown =
+        FormatOptions::from_jux_toml_str("[fmt]\nindentation = 2\n", Path::new("jux.toml"))
+            .expect_err("unknown [fmt] keys must be rejected")
+            .to_string();
+    assert!(
+        unknown.contains("unknown formatting option `indentation`"),
+        "{unknown}"
+    );
+    assert!(unknown.contains("expected one of"), "{unknown}");
+    assert!(unknown.contains("line-width"), "{unknown}");
+
+    // Unrelated top-level tables in a standalone config are not rejected.
+    let standalone = FormatOptions::from_jux_toml_str(
+        "[other]\nvalue = 42\n[fmt]\nline-width = 101\n",
+        Path::new("jux.toml"),
+    )
+    .expect("unrelated top-level tables must remain opaque");
+    assert_eq!(standalone.line_width, 101);
+}
+
+#[test]
+fn config_rejects_workspace_fmt_with_manifest_hint_in_parser_and_resolve() {
+    let workspace_fmt = "[workspace]\nmembers = [\"app\"]\n[workspace.fmt]\nline-width = 80\n";
+    let workspace_msg = FormatOptions::from_jux_toml_str(workspace_fmt, Path::new("jux.toml"))
+        .expect_err("[workspace.fmt] must be rejected")
+        .to_string();
+    assert_eq!(
+        workspace_msg,
+        "workspace.fmt: unknown manifest key\nhint: use top-level [fmt] or .editorconfig"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let sub = root.join("module/src");
+    fs::create_dir_all(&sub).expect("create module/src");
+    let file = sub.join("App.java");
+    fs::write(&file, "class App {}\n").expect("write App.java");
+
+    fs::write(root.join("jux.toml"), "[fmt]\nline_width = 88\n").expect("write unknown key");
+    let resolve_msg = FormatOptions::resolve_for_path(&file)
+        .expect_err("resolve_for_path must reject unknown [fmt] keys")
+        .to_string();
+    assert!(
+        resolve_msg.contains("did you mean `line-width`?"),
+        "{resolve_msg}"
+    );
+
+    fs::write(root.join("jux.toml"), workspace_fmt).expect("write workspace fmt");
+    let resolve_workspace_msg = FormatOptions::resolve_for_path(&file)
+        .expect_err("resolve_for_path must reject [workspace.fmt]")
+        .to_string();
+    assert_eq!(
+        resolve_workspace_msg,
+        "workspace.fmt: unknown manifest key\nhint: use top-level [fmt] or .editorconfig"
+    );
+
+    // A workspace root manifest still rejects `[workspace.fmt]` when a nested module has
+    // its own nearer `jux.toml`.
+    fs::write(root.join("module/jux.toml"), "[fmt]\nline-width = 77\n")
+        .expect("write module config");
+    let nested_msg = FormatOptions::resolve_for_path(&file)
+        .expect_err("ancestor [workspace.fmt] must be rejected")
+        .to_string();
+    assert_eq!(nested_msg, resolve_workspace_msg);
+}
+
+#[test]
 fn config_resolution_handles_virtual_paths_directories_and_empty_path_error() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path();

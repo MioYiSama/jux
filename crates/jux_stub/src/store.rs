@@ -8,7 +8,8 @@ use std::{
 };
 const HEADER: usize = 128;
 const MAGIC: &[u8; 8] = b"JUXSTUB\0";
-const SCHEMA: &[u8; 8] = b"JUXS0001";
+// Recovery of malformed parameter lists changed the body ordinals.
+const SCHEMA: &[u8; 8] = b"JUXS0002";
 const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Content-addressed, validated persistent declaration cache.

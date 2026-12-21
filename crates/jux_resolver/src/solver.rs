@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use jux_base::ReleaseTarget;
+use jux_base::{ReleaseTarget, Sha256Digest};
 use jux_cache::{CasStore, JuxDirs};
 use jux_manifest::{
     LoadedWorkspace, LockArtifact, LockModule, LockPackage, Lockfile, ResolutionProfile,
@@ -11,6 +11,9 @@ use jux_maven::{
     MavenVersion, Repository, RepositoryClient, VersionConstraint,
 };
 
+use crate::sources::{
+    cached_sources, has_fresh_source_absence, record_source_absence, record_source_association,
+};
 use crate::{ResolveError, ResolvedEntry, ResolvedGraph};
 
 /// A dependency declared by a workspace module.
@@ -569,7 +572,6 @@ fn role_graph(
         } else if !expanded.insert((key.clone(), scope.clone(), exclusions.clone())) {
             continue;
         }
-        let ga = format!("{}:{}", dep.group, dep.artifact);
         let version = selected
             .get(&key)
             .cloned()
@@ -585,6 +587,7 @@ fn role_graph(
             })?;
             let artifact = client.import_system_jar(std::path::Path::new(system_path))?;
             let id = coord.to_string();
+            resolved.insert(key, id.clone());
             let reference = dep
                 .classifier
                 .as_ref()
@@ -633,7 +636,7 @@ fn role_graph(
             pom = poms.resolve(&coord)?;
         }
         let id = coord.to_string();
-        resolved.insert(ga, id.clone());
+        resolved.insert(key, id.clone());
         let extension = if dep.kind.as_deref() == Some("test-jar") {
             dep.classifier.get_or_insert_with(|| "tests".into());
             "jar".into()
@@ -733,7 +736,13 @@ fn role_graph(
             {
                 continue;
             }
-            edges.push((id.clone(), format!("{}:{}", child.group, child.artifact)));
+            let child_key = artifact_key(
+                &child.group,
+                &child.artifact,
+                child.kind.as_deref(),
+                child.classifier.as_deref(),
+            );
+            edges.push((id.clone(), child_key));
             queue.push_back(Pending {
                 dep: Dependency::External(child),
                 exclusions: exclusions.clone(),
@@ -1354,10 +1363,190 @@ fn locked_repository_client<'a>(
         .ok_or_else(|| ResolveError::Invalid("missing repository client".into()))
 }
 
+/// Maximum simultaneous optional sources downloads during locked artifact restoration.
+const MAX_SOURCE_DOWNLOAD_WORKERS: usize = 4;
+
+struct LockedArtifactContext<'a> {
+    cas: &'a CasStore,
+    trusted: Option<&'a RepositoryClient>,
+    clients: &'a mut BTreeMap<(String, Option<String>), RepositoryClient>,
+    cache_dir: &'a std::path::Path,
+    offline: bool,
+}
+
+impl LockedArtifactContext<'_> {
+    fn ensure_binary(
+        &mut self,
+        package: &LockPackage,
+        artifact: &LockArtifact,
+        digest: Sha256Digest,
+        source: &str,
+        repository_id: Option<&String>,
+    ) -> Result<(), ResolveError> {
+        if self.cas.has_verified_jar(digest)? {
+            return Ok(());
+        }
+        if let Some(path) = source.strip_prefix("system:") {
+            let file = std::fs::File::open(path)?;
+            self.cas.put_jar_reader(file, Some(digest))?;
+            return Ok(());
+        }
+        if self.offline {
+            return Err(ResolveError::Invalid(format!(
+                "locked artifact {} is not in the verified cache",
+                package.id
+            )));
+        }
+        ensure_trusted_source(
+            self.trusted,
+            &package.id,
+            repository_id.map(String::as_str),
+            source,
+        )?;
+        let cache_dir = self.cache_dir;
+        let client =
+            locked_repository_client(&mut *self.clients, source, repository_id, cache_dir)?;
+        let coord = ArtifactCoord {
+            group: package.group.clone(),
+            artifact: package.artifact.clone(),
+            version: package.version.clone(),
+        };
+        let spec = ArtifactFileSpec {
+            extension: artifact.ext.clone(),
+            classifier: artifact.classifier.clone(),
+        };
+        let result = if let Some(url) = &artifact.url {
+            let target: ArtifactCoord = artifact
+                .coordinate
+                .as_deref()
+                .ok_or_else(|| {
+                    ResolveError::Invalid(format!("missing Gradle target for {}", package.id))
+                })?
+                .parse()?;
+            let file = jux_maven::GradleFile {
+                name: artifact.logical_filename.clone().ok_or_else(|| {
+                    ResolveError::Invalid(format!("missing Gradle filename for {}", package.id))
+                })?,
+                url: url.clone(),
+                sha256: Some(digest.to_string()),
+                size: Some(artifact.size),
+            };
+            client.gradle_artifact(&target, &file)?
+        } else if let Some(filename) = &artifact.logical_filename {
+            client.artifact_with_locked_filename(&coord, &spec, filename, digest)?
+        } else {
+            client.artifact_with_digest(&coord, &spec, digest)?
+        };
+        if result.sha256 != digest || result.size != artifact.size {
+            return Err(ResolveError::Invalid(format!(
+                "locked checksum or size mismatch for {}",
+                package.id
+            )));
+        }
+        Ok(())
+    }
+}
+
+struct SourceTask {
+    coordinate: ArtifactCoord,
+    source: String,
+    repository_id: Option<String>,
+    binaries: Vec<Sha256Digest>,
+}
+
+fn sources_coordinate(package: &LockPackage, artifact: &LockArtifact) -> Option<ArtifactCoord> {
+    match artifact.coordinate.as_deref() {
+        Some(value) => value.parse().ok(),
+        None => Some(ArtifactCoord {
+            group: package.group.clone(),
+            artifact: package.artifact.clone(),
+            version: package.version.clone(),
+        }),
+    }
+}
+
+fn run_source_task(
+    cas: &CasStore,
+    clients: &mut BTreeMap<(String, Option<String>), RepositoryClient>,
+    cache_dir: &std::path::Path,
+    task: &SourceTask,
+) {
+    let Ok(client) = locked_repository_client(
+        clients,
+        &task.source,
+        task.repository_id.as_ref(),
+        cache_dir,
+    ) else {
+        return;
+    };
+    let spec = ArtifactFileSpec {
+        extension: "jar".into(),
+        classifier: Some("sources".into()),
+    };
+    match client.artifact_if_present(&task.coordinate, &spec) {
+        Ok(Some(artifact)) => {
+            for &binary in &task.binaries {
+                let _ = record_source_association(cas, binary, artifact.sha256);
+            }
+        }
+        Ok(None) => {
+            for &binary in &task.binaries {
+                let _ = record_source_absence(cas, binary);
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn download_sources(
+    cas: &CasStore,
+    clients: &mut BTreeMap<(String, Option<String>), RepositoryClient>,
+    cache_dir: &std::path::Path,
+    source_tasks: BTreeMap<(String, Option<String>, ArtifactCoord), Vec<Sha256Digest>>,
+) {
+    if source_tasks.is_empty() {
+        return;
+    }
+    let tasks: Vec<SourceTask> = source_tasks
+        .into_iter()
+        .map(
+            |((source, repository_id, coordinate), binaries)| SourceTask {
+                coordinate,
+                source,
+                repository_id,
+                binaries,
+            },
+        )
+        .collect();
+    if tasks.len() == 1 {
+        run_source_task(cas, clients, cache_dir, &tasks[0]);
+        return;
+    }
+    let workers = tasks.len().min(MAX_SOURCE_DOWNLOAD_WORKERS);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut clients = BTreeMap::new();
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(task) = tasks.get(index) else {
+                        break;
+                    };
+                    run_source_task(cas, &mut clients, cache_dir, task);
+                }
+            });
+        }
+    });
+}
+
 /// Offline mode never constructs a repository client or performs network requests.
 ///
+/// Best-effort sources downloads are attempted for verified binary artifacts,
+/// including cache hits, and never fail the operation.
+///
 /// # Errors
-/// Returns an error if an artifact is unavailable, corrupt, or differs from the lock.
+/// Returns an error if a binary artifact is unavailable, corrupt, or differs from the lock.
 pub fn ensure_locked_artifacts(
     lock: &Lockfile,
     dirs: &JuxDirs,
@@ -1370,86 +1559,65 @@ pub fn ensure_locked_artifacts(
         .then(|| RepositoryClient::new(repositories.to_vec(), dirs.cache_dir().to_path_buf()))
         .transpose()?;
     let mut clients = BTreeMap::new();
-    for package in &lock.package {
-        for artifact in &package.artifacts {
-            if !artifact_matches_platform(artifact) {
-                continue;
-            }
-            let digest = artifact
-                .sha256
-                .strip_prefix("sha256:")
-                .unwrap_or(&artifact.sha256)
-                .parse()
-                .map_err(|e| ResolveError::Invalid(format!("invalid locked digest: {e}")))?;
-            if cas.has_verified_jar(digest)? {
-                continue;
-            }
-            let source = artifact.source.as_deref().unwrap_or(&package.source);
-            let repository_id = if artifact.source.is_some() {
-                artifact.repository_id.as_ref()
-            } else {
-                artifact
-                    .repository_id
-                    .as_ref()
-                    .or(package.repository_id.as_ref())
-            };
-            if let Some(path) = source.strip_prefix("system:") {
-                let file = std::fs::File::open(path)?;
-                cas.put_jar_reader(file, Some(digest))?;
-                continue;
-            }
-            if offline {
-                return Err(ResolveError::Invalid(format!(
-                    "locked artifact {} is not in the verified cache",
-                    package.id
-                )));
-            }
-            ensure_trusted_source(
-                trusted.as_ref(),
-                &package.id,
-                repository_id.map(String::as_str),
-                source,
-            )?;
-            let client =
-                locked_repository_client(&mut clients, source, repository_id, dirs.cache_dir())?;
-            let coord = ArtifactCoord {
-                group: package.group.clone(),
-                artifact: package.artifact.clone(),
-                version: package.version.clone(),
-            };
-            let spec = ArtifactFileSpec {
-                extension: artifact.ext.clone(),
-                classifier: artifact.classifier.clone(),
-            };
-            let result = if let Some(url) = &artifact.url {
-                let target: ArtifactCoord = artifact
-                    .coordinate
-                    .as_deref()
-                    .ok_or_else(|| {
-                        ResolveError::Invalid(format!("missing Gradle target for {}", package.id))
-                    })?
-                    .parse()?;
-                let file = jux_maven::GradleFile {
-                    name: artifact.logical_filename.clone().ok_or_else(|| {
-                        ResolveError::Invalid(format!("missing Gradle filename for {}", package.id))
-                    })?,
-                    url: url.clone(),
-                    sha256: Some(digest.to_string()),
-                    size: Some(artifact.size),
+    let mut source_tasks: BTreeMap<(String, Option<String>, ArtifactCoord), Vec<Sha256Digest>> =
+        BTreeMap::new();
+    {
+        let mut context = LockedArtifactContext {
+            cas: &cas,
+            trusted: trusted.as_ref(),
+            clients: &mut clients,
+            cache_dir: dirs.cache_dir(),
+            offline,
+        };
+        for package in &lock.package {
+            for artifact in &package.artifacts {
+                if !artifact_matches_platform(artifact) {
+                    continue;
+                }
+                let digest = artifact
+                    .sha256
+                    .strip_prefix("sha256:")
+                    .unwrap_or(&artifact.sha256)
+                    .parse()
+                    .map_err(|e| ResolveError::Invalid(format!("invalid locked digest: {e}")))?;
+                let source = artifact.source.as_deref().unwrap_or(&package.source);
+                let repository_id = if artifact.source.is_some() {
+                    artifact.repository_id.as_ref()
+                } else {
+                    artifact
+                        .repository_id
+                        .as_ref()
+                        .or(package.repository_id.as_ref())
                 };
-                client.gradle_artifact(&target, &file)?
-            } else if let Some(filename) = &artifact.logical_filename {
-                client.artifact_with_locked_filename(&coord, &spec, filename, digest)?
-            } else {
-                client.artifact_with_digest(&coord, &spec, digest)?
-            };
-            if result.sha256 != digest || result.size != artifact.size {
-                return Err(ResolveError::Invalid(format!(
-                    "locked checksum or size mismatch for {}",
-                    package.id
-                )));
+                context.ensure_binary(package, artifact, digest, source, repository_id)?;
+                if offline || source.starts_with("system:") {
+                    continue;
+                }
+                if artifact.ext != "jar" || artifact.classifier.is_some() {
+                    continue;
+                }
+                if cached_sources(&cas, digest).is_some() || has_fresh_source_absence(&cas, digest)
+                {
+                    continue;
+                }
+                let Some(trusted) = trusted.as_ref() else {
+                    continue;
+                };
+                if !trusted.is_trusted_source(repository_id.map(String::as_str), source) {
+                    continue;
+                }
+                let Some(coordinate) = sources_coordinate(package, artifact) else {
+                    continue;
+                };
+                let binaries = source_tasks
+                    .entry((source.to_owned(), repository_id.cloned(), coordinate))
+                    .or_default();
+                if !binaries.contains(&digest) {
+                    binaries.push(digest);
+                }
             }
         }
     }
+    download_sources(&cas, &mut clients, dirs.cache_dir(), source_tasks);
     Ok(())
 }

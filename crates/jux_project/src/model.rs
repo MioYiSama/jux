@@ -171,7 +171,13 @@ impl ProjectModel {
         } else {
             self.workspace_root.join(path)
         };
-        crate::workspace_layout::normalize_path(&joined).map_err(ProjectError::Io)
+        crate::workspace_layout::normalize_path(&joined).map_err(|error| {
+            ProjectError::Io(jux_cache::io_error_with_path(
+                "cannot resolve",
+                &joined,
+                error,
+            ))
+        })
     }
 
     fn validate_module_outputs(
@@ -246,7 +252,10 @@ impl ProjectModel {
     /// # Errors
     /// Returns an error if reading or validation fails.
     pub fn read(path: &Path) -> Result<Self, ProjectError> {
-        Self::from_json_str(&fs::read_to_string(path)?)
+        let text = fs::read_to_string(path).map_err(|error| {
+            ProjectError::Io(jux_cache::io_error_with_path("cannot read", path, error))
+        })?;
+        Self::from_json_str(&text)
     }
 
     /// Checks the schema version and module toolchain references.
@@ -398,14 +407,26 @@ pub(crate) fn validate_module_paths(
     model: &ProjectModel,
     module: &ModuleModel,
 ) -> Result<(), ProjectError> {
-    let root = jux_vfs::normalize_path(&model.workspace_root)?;
+    let root = jux_vfs::normalize_path(&model.workspace_root).map_err(|error| {
+        ProjectError::Io(jux_cache::io_error_with_path(
+            "cannot resolve",
+            &model.workspace_root,
+            error,
+        ))
+    })?;
     let check = |label: &str, path: &Path| -> Result<(), ProjectError> {
         let joined = if path.is_absolute() {
             path.to_path_buf()
         } else {
             root.join(path)
         };
-        let resolved = jux_vfs::normalize_path(&joined)?;
+        let resolved = jux_vfs::normalize_path(&joined).map_err(|error| {
+            ProjectError::Io(jux_cache::io_error_with_path(
+                "cannot resolve",
+                &joined,
+                error,
+            ))
+        })?;
         if !resolved.starts_with(&root) {
             return Err(ProjectError::InvalidModel(format!(
                 "module {:?} {label} {} escapes workspace root {}",
@@ -466,8 +487,22 @@ impl JdkDescriptor {
             home.to_path_buf()
         };
         // Maven and Gradle batch launchers use JAVA_HOME in cmd.exe.
-        let home = dunce::canonicalize(home)?;
-        let release = fs::read_to_string(home.join("release"))?;
+        let resolved = dunce::canonicalize(&home).map_err(|error| {
+            ProjectError::Io(jux_cache::io_error_with_path(
+                "cannot resolve",
+                &home,
+                error,
+            ))
+        })?;
+        let release_path = resolved.join("release");
+        let release = fs::read_to_string(&release_path).map_err(|error| {
+            ProjectError::Io(jux_cache::io_error_with_path(
+                "cannot read",
+                &release_path,
+                error,
+            ))
+        })?;
+        let home = resolved;
         let version = release
             .lines()
             .find_map(|line| line.strip_prefix("JAVA_VERSION="))

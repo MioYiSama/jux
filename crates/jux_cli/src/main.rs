@@ -67,7 +67,7 @@ enum Commands {
     Lock(pkg_cmd::LockArgs),
     /// Fetch and verify the locked artifacts.
     Sync(pkg_cmd::SyncArgs),
-    /// Show the ordered dependency path for each module.
+    /// Show the dependency tree for each module.
     Tree(pkg_cmd::TreeArgs),
     /// Remove managed workspace build outputs.
     Clean,

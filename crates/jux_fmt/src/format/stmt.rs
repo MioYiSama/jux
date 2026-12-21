@@ -6,6 +6,7 @@ use jux_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::doc::Doc;
 use crate::format::FormatContext;
 use crate::format::decl::{ModifierLayout, format_modifiers};
+use crate::format::expr::format_binary_expr_aligned;
 
 /// Formats a `{ stmt* }` block.
 pub(super) fn format_block<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
@@ -508,11 +509,14 @@ pub(super) fn format_switch_rule<'a>(
                     parts.push(ctx.b.space());
                     parts.push(format_block(ctx, &n));
                 } else {
+                    let body = if n.kind() == SyntaxKind::BinaryExpr {
+                        format_binary_expr_aligned(ctx, &n)
+                    } else {
+                        ctx.format_node(&n)
+                    };
                     parts.push(
-                        ctx.b.continuation_indent(
-                            ctx.b
-                                .concat([ctx.b.soft_line_or_space(), ctx.format_node(&n)]),
-                        ),
+                        ctx.b
+                            .continuation_indent(ctx.b.concat([ctx.b.soft_line_or_space(), body])),
                     );
                 }
             }

@@ -179,3 +179,105 @@ fn overload_shapes_ignore_body_edits_but_name_ranges_follow_utf8_offsets() {
         }
     }
 }
+
+#[test]
+fn javadoc_ranges_cover_markdown_runs_and_classic_comments() {
+    let source = concat!(
+        "/// Type docs.\n",
+        "///\n",
+        "/// More type docs.\n",
+        "@Deprecated\n",
+        "class A {\n",
+        "    /**\n",
+        "     * Classic method docs.\n",
+        "     */\n",
+        "    @Deprecated\n",
+        "    void annotated() {}\n",
+        "\n",
+        "    /// Markdown field docs.\n",
+        "    @Deprecated\n",
+        "    int value;\n",
+        "\n",
+        "    /** Normal docs. */\n",
+        "    void plain() {}\n",
+        "}\n",
+    );
+    let parsed = parse(source, ParseMode::Full);
+    assert!(parsed.ok(), "errors: {:?}", parsed.errors());
+    let (_, map, _) = extract(&parsed.syntax(), source);
+    assert_eq!(
+        map.type_spans[0]
+            .javadoc_range
+            .and_then(|range| range.slice(source)),
+        Some("/// Type docs.\n///\n/// More type docs.")
+    );
+    assert_eq!(
+        map.method_spans[0][0]
+            .javadoc_range
+            .and_then(|range| range.slice(source)),
+        Some("/**\n     * Classic method docs.\n     */")
+    );
+    assert_eq!(
+        map.field_spans[0][0]
+            .javadoc_range
+            .and_then(|range| range.slice(source)),
+        Some("/// Markdown field docs.")
+    );
+    assert_eq!(
+        map.method_spans[0][1]
+            .javadoc_range
+            .and_then(|range| range.slice(source)),
+        Some("/** Normal docs. */")
+    );
+}
+
+#[test]
+fn javadoc_ranges_respect_boundaries_and_trivia_kinds() {
+    let source = concat!(
+        "class B {\n",
+        "    /// detached first\n",
+        "\n",
+        "    /// attached second\n",
+        "    void splitLines() {}\n",
+        "\n",
+        "    /// before other comment\n",
+        "    // note\n",
+        "    void commentBetween() {}\n",
+        "\n",
+        "    /// first\n",
+        "    // note\n",
+        "    /// second\n",
+        "    void commentInsideRun() {}\n",
+        "\n",
+        "    /// separated from declaration\n",
+        "\n",
+        "    void blankBefore() {}\n",
+        "\n",
+        "    /**/\n",
+        "    void emptyBlock() {}\n",
+        "\n",
+        "    /**/\n",
+        "    /// after empty block\n",
+        "    void afterBlock() {}\n",
+        "}\n",
+    );
+    let parsed = parse(source, ParseMode::Full);
+    assert!(parsed.ok(), "errors: {:?}", parsed.errors());
+    let (_, map, _) = extract(&parsed.syntax(), source);
+    let spans = &map.method_spans[0];
+    assert_eq!(
+        spans[0].javadoc_range.and_then(|range| range.slice(source)),
+        Some("/// attached second")
+    );
+    assert!(spans[1].javadoc_range.is_none());
+    assert_eq!(
+        spans[2].javadoc_range.and_then(|range| range.slice(source)),
+        Some("/// second")
+    );
+    assert!(spans[3].javadoc_range.is_none());
+    assert!(spans[4].javadoc_range.is_none());
+    assert_eq!(
+        spans[5].javadoc_range.and_then(|range| range.slice(source)),
+        Some("/// after empty block")
+    );
+}

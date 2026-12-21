@@ -151,19 +151,19 @@ pub fn hover(ctx: &Context<'_>, offset: Utf8Offset) -> Option<Hover> {
                 class_name,
                 signature,
             } => {
-                let target =
-                    crate::external_sources::resolve(ctx, &class_name, signature.as_deref());
-                let resolved = target.and_then(|target| {
-                    let text = std::fs::read_to_string(target.path).ok()?;
-                    let parsed = jux_syntax::parse(&text, jux_syntax::ParseMode::Chameleon);
-                    let (shape, map, _) = jux_stub::extract(&parsed.syntax(), &text);
-                    let (signature, doc_range) = declaration(&shape, &map, target.range)?;
-                    let doc = doc_range.and_then(|r| {
-                        text.get(r.start().as_usize()..r.end().as_usize())
-                            .map(javadoc::markdown)
-                    });
-                    Some((signature, doc))
-                });
+                let resolved = crate::external_sources::with_source(
+                    ctx,
+                    &class_name,
+                    signature.as_deref(),
+                    |source, _| {
+                        let (signature, doc_range) =
+                            declaration(&source.shape, &source.map, source.range)?;
+                        let doc = doc_range
+                            .and_then(|r| r.slice(source.text))
+                            .map(javadoc::markdown);
+                        Some((signature, doc))
+                    },
+                );
                 resolved.unwrap_or_else(|| {
                     (
                         signature.map_or(class_name.clone(), |s| format!("{class_name}.{s}")),

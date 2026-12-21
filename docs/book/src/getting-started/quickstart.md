@@ -76,7 +76,7 @@ jux lock --check         # Only check that the lockfile exists and matches the m
 jux sync                 # Populate the CAS cache from the lockfile (re-resolving first if stale)
 jux sync --locked        # Require an existing, fresh lockfile without modifying it
 jux sync --offline       # Do not access the network
-jux tree --scope runtime # View the ordered runtime dependency paths
+jux tree --scope runtime # View the runtime dependency tree
 ```
 
 Commit `jux.lock` to version control. `jux build --locked --offline` uses only the local lockfile and cache.

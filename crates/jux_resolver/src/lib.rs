@@ -3,6 +3,8 @@
 mod graph;
 mod pubgrub_solver;
 mod solver;
+mod sources;
+mod tree;
 
 pub use graph::{
     ResolvedEntry, ResolvedGraph, RestoreSession, restore_locked_module,
@@ -13,6 +15,8 @@ pub use solver::{
     Dependency, ModuleRequest, Resolution, configured_repositories, ensure_locked_artifacts,
     resolve_execution, resolve_module, resolve_workspace, resolve_workspace_offline,
 };
+pub use sources::cached_sources;
+pub use tree::{DependencyTreeNode, TreeScope, locked_dependency_tree};
 
 /// A dependency resolution or locked-artifact failure.
 #[derive(Debug, thiserror::Error)]

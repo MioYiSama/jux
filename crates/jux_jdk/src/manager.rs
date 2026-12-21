@@ -83,10 +83,11 @@ impl JdkManager {
     /// # Errors
     /// Returns an error if the configuration cannot be read or parsed.
     pub fn config(&self) -> Result<GlobalConfig> {
-        match fs::read_to_string(self.dirs.config_file()) {
+        let path = self.dirs.config_file();
+        match fs::read_to_string(&path) {
             Ok(text) => Ok(toml::from_str(&text)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GlobalConfig::default()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(crate::io_error("cannot read", &path, e)),
         }
     }
 
@@ -95,20 +96,30 @@ impl JdkManager {
     /// # Errors
     /// Returns an error if the installation directory cannot be read.
     pub fn list(&self) -> Result<Vec<InstalledJdk>> {
-        let entries = match fs::read_dir(self.dirs.jdks_dir()) {
+        let jdks_dir = self.dirs.jdks_dir();
+        let entries = match fs::read_dir(&jdks_dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(crate::io_error("cannot read", &jdks_dir, e)),
         };
         let mut result = Vec::new();
         for entry in entries {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with('.') || !entry.file_type()?.is_dir()
-            {
+            let entry = entry.map_err(|e| crate::io_error("cannot read", &jdks_dir, e))?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let Ok(data) = fs::read(entry.path().join(".jux-jdk-meta.json")) else {
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|e| crate::io_error("cannot inspect", &path, e))?;
+            if !file_type.is_dir() {
                 continue;
+            }
+            let meta = path.join(".jux-jdk-meta.json");
+            let data = match fs::read(&meta) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(crate::io_error("cannot read", &meta, e)),
             };
             let Ok(jdk) = serde_json::from_slice::<InstalledJdk>(&data) else {
                 continue;
@@ -116,8 +127,12 @@ impl JdkManager {
             if entry.file_name() != std::ffi::OsStr::new(&jdk.id) {
                 continue;
             }
-            if java_path(&jdk.home).is_file() {
-                result.push(jdk);
+            let java = java_path(&jdk.home);
+            match fs::metadata(&java) {
+                Ok(metadata) if metadata.is_file() => result.push(jdk),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(crate::io_error("cannot inspect", &java, e)),
             }
         }
         result.sort_by(|a, b| a.id.cmp(&b.id));
@@ -771,7 +786,7 @@ fn project_toolchain(section: &toml::Value) -> Result<Option<String>> {
 fn project_spec(cwd: &Path) -> Result<Option<String>> {
     for dir in cwd.ancestors() {
         let path = dir.join("jux.toml");
-        match fs::read_to_string(path) {
+        match fs::read_to_string(&path) {
             Ok(text) => {
                 let value: toml::Value = toml::from_str(&text)?;
                 let section = value
@@ -784,10 +799,11 @@ fn project_spec(cwd: &Path) -> Result<Option<String>> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(crate::io_error("cannot read", &path, e)),
         }
         for name in [".java-version", ".sdkmanrc"] {
-            match fs::read_to_string(dir.join(name)) {
+            let path = dir.join(name);
+            match fs::read_to_string(&path) {
                 Ok(text) => {
                     let s = if name == ".sdkmanrc" {
                         text.lines().find_map(|l| l.trim().strip_prefix("java="))
@@ -799,7 +815,7 @@ fn project_spec(cwd: &Path) -> Result<Option<String>> {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(crate::io_error("cannot read", &path, e)),
             }
         }
     }
@@ -809,6 +825,76 @@ fn project_spec(cwd: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::{InstalledJdk, PathBuf};
+
+    #[cfg(unix)]
+    #[test]
+    fn list_and_config_permission_errors_include_path_and_os_source() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        use jux_cache::JuxDirs;
+
+        use super::JdkManager;
+        use crate::JdkError;
+
+        fn assert_permission_error(error: JdkError, path: &Path) {
+            let JdkError::Io(error) = error else {
+                panic!("expected I/O error for {}, got {error:?}", path.display());
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            let message = error.to_string();
+            assert!(
+                message.contains(&path.display().to_string()),
+                "missing failing path in {message:?}"
+            );
+            assert!(
+                message.contains("Permission denied") || message.contains("Access is denied"),
+                "missing OS reason in {message:?}"
+            );
+            let source = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .expect("underlying OS error");
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let temp = tempfile::tempdir().expect("test directory");
+        let dirs = JuxDirs::from_root(temp.path()).expect("isolated layout");
+        let jdks = dirs.jdks_dir();
+        fs::create_dir(&jdks).expect("jdks directory");
+        let id = "temurin-21.0.1";
+        let entry = jdks.join(id);
+        fs::create_dir(&entry).expect("jdk entry");
+        let meta = entry.join(".jux-jdk-meta.json");
+        fs::write(&meta, b"{}").expect("metadata");
+        let config = dirs.config_file();
+        fs::write(&config, "").expect("config");
+
+        let manager = JdkManager { dirs };
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o000)).expect("restrict metadata");
+        let meta_result = manager.list();
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o600)).expect("restore metadata");
+        assert_permission_error(
+            meta_result.expect_err("unreadable metadata must fail"),
+            &meta,
+        );
+
+        fs::set_permissions(&jdks, fs::Permissions::from_mode(0o000)).expect("restrict jdks");
+        let list_result = manager.list();
+        fs::set_permissions(&jdks, fs::Permissions::from_mode(0o755)).expect("restore jdks");
+        assert_permission_error(
+            list_result.expect_err("unreadable jdks directory must fail"),
+            &jdks,
+        );
+
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).expect("restrict config");
+        let config_result = manager.config();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("restore config");
+        assert_permission_error(
+            config_result.expect_err("unreadable config must fail"),
+            &config,
+        );
+    }
 
     #[test]
     fn feature_release_handles_ga_ea_and_legacy_jdk_versions() {

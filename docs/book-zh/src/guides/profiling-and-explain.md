@@ -141,8 +141,8 @@ $ jux explain java.lang.String
 java.lang.String — module app, target Java 21
 Platform: --release 21 (host jimage)     # 宿主 JDK 为 21 时；若是更新的宿主 JDK 则显示 --release 21 (ct.sym)
 Found: java.base (/path/to/jdk/lib/modules)
-  java/lang/String — classfile 65.0, flags 0x0031
-  #equals (Ljava/lang/Object;)Z — flags 0x0001
+  java/lang/String — classfile 65.0, public final (flags 0x0031)
+  #equals (Ljava/lang/Object;)Z — public (flags 0x0001)
   ...
 ```
 
@@ -151,7 +151,7 @@ $ jux explain java.sql.Connection --release 17 --add-modules java.sql
 java.sql.Connection — module app, target Java 17
 Platform: --release 17 (ct.sym)
 Found: java.sql (/path/to/jdk/lib/ct.sym)
-  java/sql/Connection — host JDK ct.sym stub classfile 69.0, flags 0x0601
+  java/sql/Connection — host JDK ct.sym stub classfile 69.0, public abstract (flags 0x0601)
   ...
 ```
 

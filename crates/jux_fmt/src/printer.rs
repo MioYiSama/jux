@@ -338,8 +338,11 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                     flush_line_suffixes(&mut stack, &mut line_suffixes);
                 }
             }
-            Doc::VerbatimEof(raw) => {
+            Doc::VerbatimEof(raw) | Doc::VerbatimEofLine(raw) => {
                 if line_suffixes.is_empty() {
+                    if matches!(cmd.doc, Doc::VerbatimEofLine(_)) {
+                        trim_pending_indent_before_verbatim(&mut out, &mut col);
+                    }
                     out.push_str(raw);
                     return out;
                 }
@@ -356,8 +359,11 @@ pub(crate) fn print(root: Doc<'_>, options: &FormatOptions, line_ending: &str) -
                 }
                 flush_line_suffixes(&mut stack, &mut line_suffixes);
             }
-            Doc::Verbatim(raw) => {
+            Doc::Verbatim(raw) | Doc::VerbatimLine(raw) => {
                 if line_suffixes.is_empty() {
+                    if matches!(cmd.doc, Doc::VerbatimLine(_)) {
+                        trim_pending_indent_before_verbatim(&mut out, &mut col);
+                    }
                     out.push_str(raw);
                     if let Some(last_line) = raw.rsplit(['\n', '\r']).next() {
                         if raw.contains('\n') || raw.contains('\r') {
@@ -604,6 +610,16 @@ fn doc_starts_with_horizontal_space(mut doc: Doc<'_>) -> bool {
     }
 }
 
+/// Removes the formatter's pending indentation when the current output line is
+/// whitespace-only, so a verbatim slice can supply its original indentation.
+fn trim_pending_indent_before_verbatim(out: &mut String, col: &mut usize) {
+    let line_start = out.rfind(['\n', '\r']).map_or(0, |idx| idx + 1);
+    if out[line_start..].bytes().all(|b| b == b' ' || b == b'\t') {
+        out.truncate(line_start);
+        *col = 0;
+    }
+}
+
 fn trim_duplicate_space_before_suffix(
     out: &mut String,
     col: &mut usize,
@@ -654,7 +670,10 @@ fn classify_next_on_stack(outer_stack: &[Cmd<'_>]) -> NextAfterFlush {
                     PrintMode::Flat => NextAfterFlush::SameLineContent,
                 };
             }
-            Doc::Verbatim(s) | Doc::VerbatimEof(s) => {
+            Doc::Verbatim(s)
+            | Doc::VerbatimLine(s)
+            | Doc::VerbatimEof(s)
+            | Doc::VerbatimEofLine(s) => {
                 if s.starts_with(['\n', '\r']) {
                     return NextAfterFlush::LineBreak;
                 }
@@ -856,7 +875,10 @@ fn fits(
                     });
                 }
             }
-            Doc::Verbatim(s) | Doc::VerbatimEof(s) => {
+            Doc::Verbatim(s)
+            | Doc::VerbatimLine(s)
+            | Doc::VerbatimEof(s)
+            | Doc::VerbatimEofLine(s) => {
                 if s.is_empty() {
                     continue;
                 }
@@ -942,7 +964,10 @@ fn fits_sequence(cmds: &[Cmd<'_>], mut remaining: usize) -> bool {
                     });
                 }
             }
-            Doc::Verbatim(s) | Doc::VerbatimEof(s) => {
+            Doc::Verbatim(s)
+            | Doc::VerbatimLine(s)
+            | Doc::VerbatimEof(s)
+            | Doc::VerbatimEofLine(s) => {
                 if s.contains('\n') || s.contains('\r') {
                     return false;
                 }

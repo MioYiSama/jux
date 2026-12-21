@@ -1080,6 +1080,7 @@ impl Checker<'_> {
                             super::Value {
                                 ty,
                                 nullness: Nullness::Unspecified,
+                                definitely_null: false,
                                 explicit_nullable: false,
                                 assigned: true,
                                 resource: false,

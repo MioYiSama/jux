@@ -6,13 +6,17 @@ use std::{
     process::ExitCode,
 };
 
+use crate::file_io::display_path;
 use anyhow::{Context as _, Result};
 use clap::{Args, ValueEnum};
 use jux_base::ReleaseTarget;
-use jux_classfile::cache::PhysicalArchiveCache;
+use jux_classfile::{cache::PhysicalArchiveCache, classfile::AccessTarget};
 use jux_project::{
     discover,
-    explain::{Candidate, ExplainOptions, Explanation, Origin, SearchRole, explain_symbol},
+    explain::{
+        Candidate, ExplainOptions, Explanation, InvisibilityReason, Origin, SearchRole,
+        explain_symbol,
+    },
     model::{DependencyScope, SearchPathEntry, UNOWNED_CLASS_DIRECTORY_MODULE_ID},
     sync,
 };
@@ -103,17 +107,18 @@ pub(crate) fn run(args: &ExplainArgs) -> Result<ExitCode> {
         Color::Never => false,
     };
     let mut output = stdout.lock();
+    let visible = explanation.invisibility.is_none();
     match args.format {
-        Format::Tty => render(&mut output, &explanation, color)?,
+        Format::Tty => render(&mut output, explanation, color, &env::current_dir()?)?,
         Format::Json => {
             serde_json::to_writer_pretty(&mut output, &explanation)?;
             output.write_all(b"\n")?;
         }
     }
-    Ok(if explanation.invisibility.is_some() {
-        ExitCode::from(1)
-    } else {
+    Ok(if visible {
         ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     })
 }
 
@@ -141,7 +146,38 @@ fn path_entry(cwd: &Path, entry: &Path) -> Result<SearchPathEntry> {
     })
 }
 
-fn render(out: &mut impl Write, result: &Explanation<'_>, color: bool) -> io::Result<()> {
+fn origin_path(path: &Path, cwd: &Path) -> PathBuf {
+    // Explicit classpaths may use a symlinked spelling of the cwd (e.g. /var on macOS).
+    if path.is_absolute()
+        && !path.starts_with(cwd)
+        && let Ok(resolved) = dunce::canonicalize(path)
+        && resolved.starts_with(cwd)
+    {
+        return display_path(&resolved, cwd).into();
+    }
+    display_path(path, cwd).into()
+}
+
+fn render(
+    out: &mut impl Write,
+    mut result: Explanation<'_>,
+    color: bool,
+    cwd: &Path,
+) -> io::Result<()> {
+    for candidate in result.winner.iter_mut().chain(&mut result.shadowed) {
+        let path = match &mut candidate.origin {
+            Origin::Platform { archive, .. } | Origin::ExternalJar { archive, .. } => archive,
+            Origin::ModuleOutput { directory, .. } => directory,
+        };
+        *path = origin_path(path, cwd);
+    }
+    if let Some(
+        InvisibilityReason::MrJarVersionAboveRelease { archive, .. }
+        | InvisibilityReason::MrJarManifestDisabled { archive },
+    ) = &mut result.invisibility
+    {
+        *archive = origin_path(archive, cwd);
+    }
     writeln!(
         out,
         "{} — module {}, target Java {}",
@@ -192,7 +228,7 @@ fn render(out: &mut impl Write, result: &Explanation<'_>, color: bool) -> io::Re
         for gap in &result.completeness.gaps {
             write!(out, "  - {}", gap.detail)?;
             if let Some(source) = &gap.source {
-                write!(out, " ({})", source.display())?;
+                write!(out, " ({})", display_path(source, cwd))?;
             }
             writeln!(out)?;
         }
@@ -221,6 +257,15 @@ fn label(out: &mut impl Write, text: &str, ansi: &str, color: bool) -> io::Resul
     }
 }
 
+fn write_flags(out: &mut impl Write, target: AccessTarget, flags: u16) -> io::Result<()> {
+    let modifiers = target.modifiers(flags);
+    if modifiers.is_empty() {
+        write!(out, "flags {flags:#06x}")
+    } else {
+        write!(out, "{modifiers} (flags {flags:#06x})")
+    }
+}
+
 fn write_candidate(out: &mut impl Write, winner: &Candidate) -> io::Result<()> {
     let is_ct_sym_stub = matches!(
         &winner.origin,
@@ -232,20 +277,24 @@ fn write_candidate(out: &mut impl Write, winner: &Candidate) -> io::Result<()> {
     } else {
         "classfile"
     };
-    writeln!(
+    write!(
         out,
-        "  {} — {classfile} {}.{}, flags {:#06x}",
-        winner.name, winner.major, winner.minor, winner.access_flags
+        "  {} — {classfile} {}.{}, ",
+        winner.name, winner.major, winner.minor
     )?;
+    write_flags(out, AccessTarget::Class, winner.access_flags)?;
+    writeln!(out)?;
     if let Some(signature) = &winner.signature {
         writeln!(out, "  Signature: {signature}")?;
     }
     for member in &winner.members {
-        write!(
-            out,
-            "  #{} {} — flags {:#06x}",
-            member.name, member.descriptor, member.access_flags
-        )?;
+        write!(out, "  #{} {} — ", member.name, member.descriptor)?;
+        let target = if member.descriptor.starts_with('(') {
+            AccessTarget::Method
+        } else {
+            AccessTarget::Field
+        };
+        write_flags(out, target, member.access_flags)?;
         if let Some(signature) = &member.signature {
             write!(out, ", signature {signature}")?;
         }

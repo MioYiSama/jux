@@ -75,7 +75,11 @@ fn migrate_checkstyle(args: &MigrateArgs) -> Result<ExitCode> {
             file_io::create_file_safely(path, report.config.as_bytes())
         };
         result.with_context(|| format!("failed to write {}", path.display()))?;
-        writeln!(io::stdout().lock(), "{}", path.display())?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            file_io::display_path(path, &std::env::current_dir()?)
+        )?;
     }
     let mut stderr = io::stderr().lock();
     for module in report.covered_by_fmt {
@@ -93,11 +97,8 @@ fn migrate_maven(args: &MigrateArgs) -> Result<ExitCode> {
         "--editorconfig and --output are only supported for Checkstyle migration"
     );
     let pom = args.path.as_deref().unwrap_or_else(|| Path::new("pom.xml"));
-    let pom_absolute = if pom.is_absolute() {
-        pom.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(pom)
-    };
+    let cwd = std::env::current_dir()?;
+    let pom_absolute = cwd.join(pom);
     let migration_root =
         jux_vfs::normalize_path(pom_absolute.parent().unwrap_or_else(|| Path::new(".")))?;
     let mut plan = jux_migrate::migrate_maven_workspace(pom)?;
@@ -113,7 +114,7 @@ fn migrate_maven(args: &MigrateArgs) -> Result<ExitCode> {
     if args.dry_run {
         for file in &plan.files {
             if plan.files.len() > 1 {
-                writeln!(stdout, "# {}", file.path.display())?;
+                writeln!(stdout, "# {}", file_io::display_path(&file.path, &cwd))?;
             }
             writeln!(stdout, "{}", file.content.trim_end())?;
         }
@@ -146,7 +147,7 @@ fn migrate_maven(args: &MigrateArgs) -> Result<ExitCode> {
                     file_io::create_file_safely(&file.path, file.content.as_bytes())?;
                 }
             }
-            writeln!(stdout, "{}", file.path.display())?;
+            writeln!(stdout, "{}", file_io::display_path(&file.path, &cwd))?;
         }
     }
     let mut stderr = io::stderr().lock();

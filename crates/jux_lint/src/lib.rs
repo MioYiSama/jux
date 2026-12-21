@@ -45,10 +45,13 @@ pub fn check_session_diagnostics(
     if report.parse.ok() {
         if rule_enabled(engine, "style/unused-local") {
             for range in jux_sema::locals::unused_locals(session, file) {
+                let name = range
+                    .slice(source)
+                    .expect("unused local range lies within session source");
                 report.diagnostics.push(Diagnostic::new(
                     "style/unused-local",
                     Severity::Warning,
-                    "unused local variable",
+                    format!("unused local variable {name}"),
                     FileSpan::new(file, range),
                 ));
             }
@@ -56,10 +59,15 @@ pub fn check_session_diagnostics(
         if rule_enabled(engine, "style/unused-method") {
             let project = matches!(scope, UsageScope::Project);
             for range in jux_sema::usage::unused_methods(session, file, project) {
+                let name = range
+                    .slice(source)
+                    .expect("unused method range lies within session source");
                 report.diagnostics.push(Diagnostic::new(
                     "style/unused-method",
                     Severity::Warning,
-                    "no calls found in the current project; reflection may still invoke this method",
+                    format!(
+                        "unused method {name}: no calls found in the current project; reflection may still invoke this method"
+                    ),
                     FileSpan::new(file, range),
                 ));
             }
@@ -342,7 +350,7 @@ mod tests {
             complete: true,
             ..CompilationView::default()
         });
-        let source = "class A { public void run() { int unused = 0; } private void hidden() {} void packageVisible() {} }";
+        let source = "class A { public void run() { int unusedLocal = 0; } private void hidden() {} void packageVisible() {} }";
         let file = host.add_file(
             module,
             PathBuf::from("/workspace/A.java"),
@@ -369,7 +377,12 @@ mod tests {
         assert_eq!(local.len(), 1, "{diagnostics:?}");
         assert_eq!(
             &source[local[0].primary_span.range.to_usize_range()],
-            "unused"
+            "unusedLocal"
+        );
+        assert!(
+            local[0].message.contains("unusedLocal"),
+            "{:?}",
+            local[0].message
         );
         assert_eq!(local[0].fixes.len(), 0);
         let mut methods = strict_diagnostics(&diagnostics, "style/unused-method");
@@ -383,6 +396,13 @@ mod tests {
         assert!(methods.iter().all(|diagnostic| diagnostic.fixes.is_empty()
             && diagnostic.message.contains("current project")
             && diagnostic.message.contains("reflection")));
+        for (diagnostic, name) in methods.iter().zip(names.iter()) {
+            assert!(
+                diagnostic.message.contains(name),
+                "message must name {name}: {:?}",
+                diagnostic.message
+            );
+        }
 
         let file_scope = check_session_diagnostics(&session, file, &strict, UsageScope::File);
         assert_eq!(

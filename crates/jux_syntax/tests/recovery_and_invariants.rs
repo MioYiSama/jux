@@ -192,6 +192,49 @@ public class BrokenRecovery {
 }
 
 #[test]
+fn malformed_parameter_brace_keeps_following_member_in_class() {
+    let src = concat!(
+        "public class BrokenParam {\n",
+        "    void bad( { int y = 2; }\n",
+        "    int b = 2;\n",
+        "}\n",
+    );
+    for mode in [ParseMode::Full, ParseMode::Chameleon] {
+        let parsed = parse(src, mode);
+        assert!(
+            !parsed.ok(),
+            "{mode:?}: malformed source must report errors"
+        );
+        assert_eq!(parsed.syntax().to_full_string(), src, "{mode:?}");
+        let Some(SourceFile::CompilationUnit(cu)) = parsed.tree() else {
+            panic!("expected CompilationUnit in {mode:?}")
+        };
+        let type_decls: Vec<_> = cu.type_decls().collect();
+        assert_eq!(type_decls.len(), 1, "{mode:?}: class body closed early");
+        let TypeDecl::Class(cls) = &type_decls[0] else {
+            panic!("expected ClassDecl in {mode:?}")
+        };
+        let members: Vec<_> = cls.body().expect("class body").members().collect();
+        assert!(
+            members.iter().any(|member| matches!(
+                member,
+                MemberDecl::Method(method)
+                    if method.name().is_some_and(|name| name.text() == "bad")
+            )),
+            "{mode:?}: lost malformed method declaration; got {members:?}"
+        );
+        assert_eq!(
+            members
+                .iter()
+                .filter(|member| matches!(member, MemberDecl::Field(_)))
+                .count(),
+            1,
+            "{mode:?}: following field escaped the class; got {members:?}"
+        );
+    }
+}
+
+#[test]
 fn roslyn_leading_and_trailing_trivia_attachment() {
     let src = concat!(
         "class TriviaDemo {\n",

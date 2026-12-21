@@ -54,6 +54,10 @@ struct Selector {
     filename: Option<String>,
 }
 
+pub(crate) fn parse_package_reference(entry: &str) -> Result<&str, ResolveError> {
+    parse_reference(entry).map(|(reference, _)| reference)
+}
+
 fn parse_reference(entry: &str) -> Result<(&str, Option<Selector>), ResolveError> {
     let invalid = || {
         ResolveError::Invalid(format!(

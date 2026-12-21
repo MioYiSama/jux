@@ -507,12 +507,18 @@ fn checkstyle_migration_preserves_existing_config_and_activates_rules() {
     )
     .expect("XML fixture");
     fs::write(root.join(".editorconfig"), "[*]\nindent_size = 3\n").expect("EditorConfig fixture");
-    let existing = "[fmt]\nline-width = 92\n[toolchain]\njava = '21'\n";
+    let existing =
+        "# existing settings\n[fmt]\nline-width = 92 # preserved\n[toolchain]\njava = '21'\n";
     fs::write(root.join("jux.toml"), existing).expect("existing TOML");
     fs::write(root.join("Sample.java"), JAVA).expect("Java fixture");
     let dry = run(root, &["migrate", "--from", "checkstyle", "--dry-run"]);
     check_status(&dry, 0);
-    assert!(String::from_utf8_lossy(&dry.stderr).contains("UnusedImports"));
+    let stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        stderr.contains("handled by jux fmt: LineLength"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("UnusedImports"), "{stderr}");
     assert_eq!(
         fs::read_to_string(root.join("jux.toml")).expect("dry-run retains config"),
         existing
@@ -521,11 +527,29 @@ fn checkstyle_migration_preserves_existing_config_and_activates_rules() {
     check_status(&written, 0);
     let config = fs::read(root.join("jux.toml")).expect("written config");
     assert_eq!(config, dry.stdout);
-    let toml: toml::Value =
-        toml::from_str(&String::from_utf8(config).expect("UTF-8 config")).expect("valid TOML");
+    let config = String::from_utf8(config).expect("UTF-8 config");
+    for expected in [
+        "# existing settings",
+        "line-width = 92 # preserved",
+        "[lint.rules]",
+        "\"suspicious/lowercase-long-suffix\" = \"error\"",
+        "\"style/unused-import\" = \"error\"",
+    ] {
+        assert!(config.contains(expected), "missing {expected:?}: {config}");
+    }
+    assert!(!config.contains("rules = {"), "{config}");
+    let toml: toml::Value = toml::from_str(&config).expect("valid TOML");
     assert_eq!(toml["fmt"]["line-width"].as_integer(), Some(92));
     assert_eq!(toml["fmt"]["indent-width"].as_integer(), Some(3));
     assert_eq!(toml["toolchain"]["java"].as_str(), Some("21"));
+    assert_eq!(
+        toml["lint"]["rules"]["suspicious/lowercase-long-suffix"].as_str(),
+        Some("error")
+    );
+    assert_eq!(
+        toml["lint"]["rules"]["style/unused-import"].as_str(),
+        Some("error")
+    );
     check_status(&run(root, &["lint", "Sample.java"]), 1);
 }
 

@@ -37,6 +37,17 @@ pub enum ConfigError {
         /// Human-readable reason.
         message: String,
     },
+    /// An unrecognized key appeared in the `[fmt]` table.
+    #[error("unknown formatting option `{key}`: {message}")]
+    UnknownOption {
+        /// Offending option key name.
+        key: String,
+        /// Suggestion or list of accepted keys.
+        message: String,
+    },
+    /// `[workspace.fmt]` is not supported; formatting options belong at the top level.
+    #[error("workspace.fmt: unknown manifest key\nhint: use top-level [fmt] or .editorconfig")]
+    WorkspaceFmtNotSupported,
 }
 
 /// Built-in Java formatting style presets.
@@ -237,12 +248,10 @@ impl FormatOptions {
     /// Parses a `jux.toml` document and applies its `[fmt]` table onto a base preset.
     ///
     /// # Errors
-    /// Returns [`ConfigError`] if the TOML syntax or any `[fmt]` option value is invalid.
+    /// Returns [`ConfigError`] if the TOML syntax, any `[fmt]` option key or value is invalid,
+    /// or `[workspace.fmt]` is present.
     pub fn from_jux_toml_str(toml_str: &str, path: &Path) -> Result<Self, ConfigError> {
-        let parsed: JuxTomlRoot = toml::from_str(toml_str).map_err(|source| ConfigError::Toml {
-            path: path.to_path_buf(),
-            source: Box::new(source),
-        })?;
+        let parsed = parse_jux_toml(toml_str, path)?;
         let mut opts = Self::default();
         if let Some(fmt_cfg) = parsed.fmt {
             fmt_cfg.apply_to(&mut opts)?;
@@ -262,7 +271,8 @@ impl FormatOptions {
     /// # Errors
     /// Returns [`ConfigError`] if a relative `target_path` cannot be resolved to an absolute
     /// path, or if a discovered `jux.toml` or `.editorconfig` cannot be read or contains
-    /// invalid settings.
+    /// invalid settings. Unknown `[fmt]` keys and `[workspace.fmt]` in a discovered or
+    /// ancestor `jux.toml` are also rejected.
     pub fn resolve_for_path(target_path: &Path) -> Result<Self, ConfigError> {
         let resolved_target: Cow<'_, Path> = if target_path.is_absolute() {
             Cow::Borrowed(target_path)
@@ -288,22 +298,19 @@ impl FormatOptions {
         // 1. Discover and apply `jux.toml` preset first so `.editorconfig` can sit underneath
         //    explicit `jux.toml` overrides cleanly.
         let jux_toml_path = find_nearest_file(start_dir, "jux.toml");
-        let parsed_jux_fmt = if let Some(ref cfg_path) = jux_toml_path {
+        let parsed_jux_fmt = if let Some(cfg_path) = &jux_toml_path {
             let content = fs::read_to_string(cfg_path).map_err(|source| ConfigError::Io {
                 path: cfg_path.clone(),
                 source,
             })?;
-            let root: JuxTomlRoot =
-                toml::from_str(&content).map_err(|source| ConfigError::Toml {
-                    path: cfg_path.clone(),
-                    source: Box::new(source),
-                })?;
+            let root = parse_jux_toml(&content, cfg_path)?;
+            validate_ancestor_manifests(cfg_path)?;
             root.fmt
         } else {
             None
         };
 
-        if let Some(ref fmt_cfg) = parsed_jux_fmt
+        if let Some(fmt_cfg) = &parsed_jux_fmt
             && let Some(style) = fmt_cfg.style
         {
             opts = style.to_options();
@@ -329,8 +336,18 @@ struct JuxTomlRoot {
     fmt: Option<JuxTomlFmt>,
 }
 
+const FORMAT_OPTION_KEYS: &[&str] = &[
+    "style",
+    "line-width",
+    "indent-width",
+    "continuation-indent-width",
+    "indent-style",
+    "line-ending",
+    "import-order",
+];
+
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct JuxTomlFmt {
     style: Option<StylePreset>,
     line_width: Option<usize>,
@@ -339,6 +356,87 @@ struct JuxTomlFmt {
     indent_style: Option<IndentStyle>,
     line_ending: Option<LineEnding>,
     import_order: Option<Vec<String>>,
+}
+
+fn parse_jux_toml(toml_str: &str, path: &Path) -> Result<JuxTomlRoot, ConfigError> {
+    let value: toml::Value = toml::from_str(toml_str).map_err(|source| ConfigError::Toml {
+        path: path.to_path_buf(),
+        source: Box::new(source),
+    })?;
+    validate_jux_toml(&value)?;
+    value.try_into().map_err(|source| ConfigError::Toml {
+        path: path.to_path_buf(),
+        source: Box::new(source),
+    })
+}
+
+fn validate_jux_toml(value: &toml::Value) -> Result<(), ConfigError> {
+    if has_workspace_fmt(value) {
+        return Err(ConfigError::WorkspaceFmtNotSupported);
+    }
+
+    let Some(fmt) = value.get("fmt").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for key in fmt.keys() {
+        if FORMAT_OPTION_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let normalized = key.replace('_', "-").to_ascii_lowercase();
+        let message = if let Some(suggestion) = FORMAT_OPTION_KEYS
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == normalized.as_str())
+        {
+            format!("did you mean `{suggestion}`?")
+        } else {
+            let expected = FORMAT_OPTION_KEYS
+                .iter()
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("expected one of {expected}")
+        };
+        return Err(ConfigError::UnknownOption {
+            key: key.clone(),
+            message,
+        });
+    }
+    Ok(())
+}
+
+fn has_workspace_fmt(value: &toml::Value) -> bool {
+    value
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|workspace| workspace.contains_key("fmt"))
+}
+
+fn validate_ancestor_manifests(nearest_manifest: &Path) -> Result<(), ConfigError> {
+    let Some(mut dir) = nearest_manifest.parent().and_then(|parent| parent.parent()) else {
+        return Ok(());
+    };
+    loop {
+        let candidate = dir.join("jux.toml");
+        if candidate.is_file() {
+            let content = fs::read_to_string(&candidate).map_err(|source| ConfigError::Io {
+                path: candidate.clone(),
+                source,
+            })?;
+            let value: toml::Value =
+                toml::from_str(&content).map_err(|source| ConfigError::Toml {
+                    path: candidate.clone(),
+                    source: Box::new(source),
+                })?;
+            if has_workspace_fmt(&value) {
+                return Err(ConfigError::WorkspaceFmtNotSupported);
+            }
+        }
+        let Some(parent) = dir.parent() else {
+            return Ok(());
+        };
+        dir = parent;
+    }
 }
 
 impl JuxTomlFmt {

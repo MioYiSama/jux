@@ -385,8 +385,11 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         let item = &items[idx];
         let item_text = item.text_range();
         let started_in_leading = region.range.start() < item_text.start();
+        let standalone_start = started_in_leading
+            .then(|| self.standalone_line_start(region.range.start()))
+            .flatten();
         let emit_start = if started_in_leading {
-            region.range.start()
+            standalone_start.unwrap_or(region.range.start())
         } else {
             item_text.start()
         };
@@ -408,25 +411,25 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         // Comment-only protected zone completely before `item`'s first token:
         // emit the protected comments without skipping `item`.
         if started_in_leading && region.range.end() <= item_text.start() {
-            let mut parts = Vec::new();
             let first_tok = item.first_token();
-            if let Some(tok) = first_tok.as_ref() {
-                let before = self.format_leading_comments_before(tok, emit_start, true);
-                if !before.is_empty() {
-                    parts.push(before);
-                }
-            }
+            let before = first_tok.as_ref().map_or(Doc::Empty, |tok| {
+                self.format_leading_comments_before(tok, emit_start, true)
+            });
             let emit_end = region.range.end();
             let span = Utf8Range::new(emit_start, emit_end);
             self.comments.mark_range_formatted(span);
             let raw = self.slice(span);
-            parts.push(self.b.verbatim(raw));
+            let protected = if standalone_start.is_some() {
+                self.b.verbatim_line(raw)
+            } else {
+                self.b.verbatim(raw)
+            };
             let sep = first_tok.as_ref().map_or_else(
                 || self.b.hard_line(),
                 |tok| self.separator_after_protected_in_leading_trivia(tok, emit_end, raw),
             );
             return ProtectedEmitResult {
-                doc: self.b.concat(parts),
+                doc: self.b.concat([before, protected]),
                 next_idx: idx,
                 last_covered_idx: None,
                 emitted_end: emit_end,
@@ -475,7 +478,7 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         }
 
         let span = Utf8Range::new(emit_start, emit_end);
-        parts.push(self.emit_copied_protected_span(span));
+        parts.push(self.emit_copied_protected_span(span, standalone_start.is_some()));
 
         if let Some(last_tok) = items[end_idx].last_token() {
             let after = self.format_trailing_comments(&last_tok);
@@ -493,7 +496,7 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         }
     }
 
-    fn emit_copied_protected_span(&mut self, span: Utf8Range) -> Doc<'a> {
+    fn emit_copied_protected_span(&mut self, span: Utf8Range, line_started: bool) -> Doc<'a> {
         let reaches_unclosed_eof = self.comments.unclosed_start().is_some_and(|start| {
             span.start() <= start
                 && start < span.end()
@@ -508,13 +511,37 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         self.comments.mark_range_formatted(span);
         let raw = self.slice(span);
         if reaches_unclosed_eof {
-            Doc::VerbatimEof(raw)
+            if line_started {
+                Doc::VerbatimEofLine(raw)
+            } else {
+                Doc::VerbatimEof(raw)
+            }
         } else {
             let trimmed = raw
                 .strip_suffix("\r\n")
                 .or_else(|| raw.strip_suffix('\n'))
                 .unwrap_or(raw);
-            self.b.verbatim(trimmed)
+            if line_started {
+                self.b.verbatim_line(trimmed)
+            } else {
+                self.b.verbatim(trimmed)
+            }
+        }
+    }
+
+    /// Returns the start of the source line containing `offset` when only horizontal
+    /// whitespace precedes `offset` on that line, so a standalone protected marker can
+    /// keep its original indentation instead of the formatter's indent.
+    fn standalone_line_start(&self, offset: Utf8Offset) -> Option<Utf8Offset> {
+        let prefix = self.src.get(..offset.as_usize())?;
+        let line_prefix = match prefix.rfind(['\n', '\r']) {
+            Some(idx) => &prefix[idx + 1..],
+            None => prefix,
+        };
+        if line_prefix.bytes().all(|b| b == b' ' || b == b'\t') {
+            Utf8Offset::try_from_usize(offset.as_usize() - line_prefix.len()).ok()
+        } else {
+            None
         }
     }
 
@@ -569,9 +596,16 @@ impl<'a, 'src> FormatContext<'a, 'src> {
             .expect("unclosed region exists")
             .range
             .end();
-        let span = Utf8Range::new(start, end);
+        let standalone_start = self.standalone_line_start(start);
+        let emit_start = standalone_start.unwrap_or(start);
+        let span = Utf8Range::new(emit_start, end);
         self.comments.mark_range_formatted(span);
-        Doc::VerbatimEof(self.slice(span))
+        let raw = self.slice(span);
+        if standalone_start.is_some() {
+            Doc::VerbatimEofLine(raw)
+        } else {
+            Doc::VerbatimEof(raw)
+        }
     }
 
     /// Formats all unformatted leading comments on `tok`.
@@ -943,6 +977,39 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         close_kind: SyntaxKind,
         allow_trailing_comma: bool,
     ) -> Doc<'a> {
+        self.format_delimited_list(
+            node,
+            open_kind,
+            close_kind,
+            allow_trailing_comma,
+            CommaListStyle::DetachedClose,
+        )
+    }
+
+    /// Formats `(arg1, arg2, ...)` invocation argument lists.
+    ///
+    /// When the list breaks, the closing `)` stays on the final argument's line unless
+    /// a leading comment on `)` or a trailing line comment on the final argument forces
+    /// it onto its own line. Direct binary arguments align their operator continuations
+    /// with the argument indentation rather than nesting another continuation level.
+    pub(super) fn format_call_arg_list(&mut self, node: &SyntaxNode) -> Doc<'a> {
+        self.format_delimited_list(
+            node,
+            SyntaxKind::LParen,
+            SyntaxKind::RParen,
+            false,
+            CommaListStyle::CallArgs,
+        )
+    }
+
+    fn format_delimited_list(
+        &mut self,
+        node: &SyntaxNode,
+        open_kind: SyntaxKind,
+        close_kind: SyntaxKind,
+        allow_trailing_comma: bool,
+        style: CommaListStyle,
+    ) -> Doc<'a> {
         let children: Vec<SyntaxElement> = node.children_with_tokens().collect();
         let mut open_tok: Option<SyntaxToken> = None;
         let mut close_tok: Option<SyntaxToken> = None;
@@ -968,6 +1035,7 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         }
 
         let open_doc = open_tok.as_ref().map_or(Doc::Empty, |t| self.token(t));
+        let is_call_args = matches!(style, CommaListStyle::CallArgs);
 
         if items.is_empty() {
             if let Some(close) = close_tok {
@@ -993,8 +1061,15 @@ impl<'a, 'src> FormatContext<'a, 'src> {
             if idx > 0 {
                 item_docs.push(self.b.soft_line_or_space());
             }
-            for e in &elems {
-                item_docs.push(self.element(e));
+            if elems.len() == 1
+                && let SyntaxElement::Node(n) = &elems[0]
+                && n.kind() == SyntaxKind::BinaryExpr
+            {
+                item_docs.push(expr::format_binary_expr_aligned(self, n));
+            } else {
+                for e in &elems {
+                    item_docs.push(self.element(e));
+                }
             }
             if let Some(comma) = comma_tok {
                 let is_trailing_comma = idx + 1 == total;
@@ -1009,8 +1084,11 @@ impl<'a, 'src> FormatContext<'a, 'src> {
             }
         }
 
+        let close_has_leading = close_tok
+            .as_ref()
+            .is_some_and(|close| self.comments.has_unformatted_leading_comments(close));
         let close_doc = if let Some(close) = close_tok {
-            if self.comments.has_unformatted_leading_comments(&close) {
+            if close_has_leading {
                 let dangling = self.format_dangling_comments(&close);
                 item_docs.push(self.b.hard_line());
                 item_docs.push(dangling);
@@ -1025,13 +1103,31 @@ impl<'a, 'src> FormatContext<'a, 'src> {
         let inner = self
             .b
             .concat([self.b.soft_line(), self.b.concat(item_docs)]);
-        self.b.group(self.b.concat([
-            open_doc,
-            self.b.continuation_indent(inner),
-            self.b.soft_line(),
-            close_doc,
-        ]))
+        if is_call_args && !close_has_leading {
+            // `)` hugs the final argument. A trailing line comment on that argument
+            // makes the printer insert the line break before `)` at the group indent.
+            self.b.group(
+                self.b
+                    .concat([open_doc, self.b.continuation_indent(inner), close_doc]),
+            )
+        } else {
+            self.b.group(self.b.concat([
+                open_doc,
+                self.b.continuation_indent(inner),
+                self.b.soft_line(),
+                close_doc,
+            ]))
+        }
     }
+}
+
+/// Closing-delimiter layout for delimited comma lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommaListStyle {
+    /// Closing delimiter moves onto its own line when the list breaks.
+    DetachedClose,
+    /// Method/constructor invocation arguments: attach `)` to the final argument.
+    CallArgs,
 }
 
 /// Returns `true` if at least one blank line separates `prev` and `curr` after `after`

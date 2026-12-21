@@ -6,6 +6,7 @@ use jux_cache::{
     CasStore,
     rkyv_cache::{self, CacheNamespace},
 };
+use jux_manifest::{repository_transport_allowed, validate_repository_url};
 use sha1::Digest as _;
 use std::{
     collections::HashSet,
@@ -190,13 +191,8 @@ fn repository_url(repo: &Repository, path: &str) -> Result<reqwest::Url, MavenEr
 }
 
 fn safe_url(url: &reqwest::Url) -> bool {
-    (match url.scheme() {
-        "https" | "file" => true,
-        "http" => url
-            .host_str()
-            .is_some_and(|h| h == "127.0.0.1" || h == "[::1]" || h == "::1"),
-        _ => false,
-    }) && url.username().is_empty()
+    repository_transport_allowed(url.scheme(), url.host_str())
+        && url.username().is_empty()
         && url.password().is_none()
 }
 fn origin_key(url: &reqwest::Url) -> (String, Option<u16>) {
@@ -318,11 +314,9 @@ impl RepositoryClient {
                 repo.id = m.id.clone();
                 repo.url = m.url.clone();
             }
-            let u = reqwest::Url::parse(&repo.url)
-                .map_err(|e| MavenError::Invalid(format!("invalid repository URL: {e}")))?;
-            if !safe_url(&u) {
+            if let Err(error) = validate_repository_url(&repo.url) {
                 return Err(MavenError::Invalid(format!(
-                    "unsafe repository URL: {}",
+                    "repository {:?}: {error}",
                     repo.id
                 )));
             }
@@ -1018,6 +1012,21 @@ impl RepositoryClient {
         c: &ArtifactCoord,
         s: &ArtifactFileSpec,
     ) -> Result<Artifact, MavenError> {
+        self.artifact_if_present(c, s)?
+            .ok_or_else(|| MavenError::Invalid(format!("artifact not found: {c}")))
+    }
+    /// Retrieves and verifies a published artifact, reporting absence as `None`.
+    ///
+    /// Returns `Ok(None)` only when every eligible repository lacks the artifact.
+    /// Missing checksums, checksum mismatches, and I/O or network errors remain errors.
+    ///
+    /// # Errors
+    /// Returns missing checksums, mismatches, or I/O and repository errors.
+    pub fn artifact_if_present(
+        &self,
+        c: &ArtifactCoord,
+        s: &ArtifactFileSpec,
+    ) -> Result<Option<Artifact>, MavenError> {
         let name = self.resolved_filename(c, s)?;
         let mutable = c.version.ends_with("-SNAPSHOT") && name == filename(c, s)?;
         let path = format!("{}/{name}", coordinate_path(c)?);
@@ -1040,14 +1049,14 @@ impl RepositoryClient {
             {
                 let path = store.jar_path(digest);
                 let size = fs::metadata(&path)?.len();
-                return Ok(Artifact {
+                return Ok(Some(Artifact {
                     path,
                     sha256: digest,
                     size,
                     repository: repo.url.clone(),
                     repository_id: repo.id.clone(),
                     logical_filename: name,
-                });
+                }));
             }
             let local = self
                 .settings
@@ -1107,16 +1116,16 @@ impl RepositoryClient {
                 .map_err(|e| MavenError::Invalid(e.to_string()))?;
             rkyv_cache::write(&index, ns, &encoded)?;
             let path = store.jar_path(digest);
-            return Ok(Artifact {
+            return Ok(Some(Artifact {
                 path,
                 sha256: digest,
                 size,
                 repository: repo.url.clone(),
                 repository_id: repo.id.clone(),
                 logical_filename: name,
-            });
+            }));
         }
-        Err(MavenError::Invalid(format!("artifact not found: {c}")))
+        Ok(None)
     }
 }
 

@@ -1,5 +1,7 @@
 //! Local JDK discovery, resolution and verified installation.
 
+use std::{io, path::Path};
+
 mod index;
 mod install;
 mod manager;
@@ -48,3 +50,8 @@ pub enum JdkError {
 
 /// Result of a JDK operation.
 pub type Result<T, E = JdkError> = std::result::Result<T, E>;
+
+/// Attaches the failing path to an I/O error while retaining the OS error as its source.
+pub(crate) fn io_error(action: &'static str, path: &Path, source: io::Error) -> JdkError {
+    JdkError::Io(jux_cache::io_error_with_path(action, path, source))
+}

@@ -49,7 +49,7 @@ jux migrate --from checkstyle config/checkstyle.xml \
 
 子模块未显式声明 `severity` 时继承父模块级别（根默认 `error`）。Checkstyle 模块名去掉末尾的 `Check` 后缀（例如 `EqualsHashCodeCheck` → `EqualsHashCode`）后与 jux 规则的 Checkstyle 别名匹配，写入 `[lint.rules]` 的完整规则 ID。支持阈值的复杂度规则可将 Checkstyle 的 `max` 映射为 `{ level = "...", max = N }`；非复杂度规则带 `max` 等额外属性时会被视为不完整并报告。模块带有无法表达的属性（如 `tokens`、`format`、自定义选项）时，仍会迁移可表达部分，并记录 `not migrated: <模块名>`（`handled by jux fmt` 仍可能同时出现）。未知 severity 或结构不完整的模块也会被报告。
 
-完全无法识别的模块（包括没有 Checkstyle 别名的 `UnusedImports` 等）会报告为 `not migrated`，请人工确认是否需要对应 jux Lint 规则。
+完全无法识别的模块会报告为 `not migrated`，请人工确认是否需要对应 jux Lint 规则。
 
 ## 格式化模块映射
 
@@ -65,7 +65,7 @@ Checkstyle 中偏重排版风格的模块由 `jux fmt` 原生接管：
 | `CustomImportOrder` | 仅尝试从 `customImportOrderRules` 映射 `import-order`，同样报告为未完整迁移 |
 | `Checker`、`TreeWalker` | 容器模块（仅允许 `severity` 属性） |
 
-未列出的 Checkstyle 模块若没有匹配的 jux Lint 规则，会被报告为 `not migrated`；有 Checkstyle 别名匹配的规则（如 `EqualsHashCode`、`EmptyCatchBlock`、`RedundantImport`、`SimplifyBooleanExpression`、`AvoidStarImport` 等）按上面的规则映射到 `[lint.rules]`。`UnusedImports` 等语义规则目前没有 Checkstyle 别名，会报告为未迁移。`severity = ignore` 的格式模块不会写入 `[fmt]`；若它没有 Lint 别名，仍可能出现在 `not migrated` 中供人工确认。
+未列出的 Checkstyle 模块若没有匹配的 jux Lint 规则，会被报告为 `not migrated`；有 Checkstyle 别名匹配的规则（如 `EqualsHashCode`、`EmptyCatchBlock`、`RedundantImport`、`SimplifyBooleanExpression`、`AvoidStarImport` 等）按上面的规则映射到 `[lint.rules]`。`UnusedImports` 映射到 `style/unused-import`，需运行 `jux check` 执行语义检查。`severity = ignore` 的格式模块不会写入 `[fmt]`；若它没有 Lint 别名，仍可能出现在 `not migrated` 中供人工确认。
 
 ## EditorConfig 迁移
 
@@ -116,16 +116,16 @@ line-width = 120
 
 [lint.rules]
 "suspicious/equals-without-hashcode" = "error"
+"style/unused-import" = "warn"
 "complexity/cyclomatic-complexity" = { level = "error", max = 20 }
 ```
 
-（`EqualsHashCode` 按别名表映射到 `suspicious/equals-without-hashcode`；`CyclomaticComplexity` 继承默认 `error` 级别并带 `max = 20`；`UnusedImports` 当前没有 Checkstyle 别名，因此未迁移。）
+（`EqualsHashCode` 按别名表映射到 `suspicious/equals-without-hashcode`；`CyclomaticComplexity` 继承默认 `error` 级别并带 `max = 20`；`UnusedImports` 的 `warning` 映射为 `warn`。）
 
 stderr 类似：
 
 ```text
 handled by jux fmt: LineLength
-not migrated: UnusedImports
 not migrated: JavadocMethod
 ```
 

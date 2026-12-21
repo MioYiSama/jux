@@ -1,5 +1,7 @@
 # CLI 参考
 
+`clean`、`pack`、`explain` 和 `migrate` 的终端输出将工作目录内的路径显示为相对路径，统一使用 `/`。`explain` 同时显示 Java 修饰符和 JVM 十六进制标志；JSON 输出保留原始路径与数值。
+
 `jux` 是单一可执行文件，共有 **21 个顶层子命令**，另带 `jux jdk` 的 8 个子命令。`jux --help` 列出顶层命令，`jux <command> --help` 查看参数详情；所有子命令都支持 `--version`。
 
 ```text
@@ -13,7 +15,7 @@ jux add        向清单添加 Maven 依赖
 jux remove     从清单移除 Maven 依赖
 jux lock       生成或校验 Workspace 锁文件
 jux sync       按锁文件解析依赖并填充缓存
-jux tree       显示各模块的有序依赖路径
+jux tree       显示各模块的依赖树
 jux clean      删除受管的构建输出
 jux pack       编译并打包为 thin JAR
 jux fmt        格式化 Java 源文件（零 JVM、保留注释）
@@ -111,7 +113,7 @@ jux sync [--locked] [--offline]
 jux tree [-p <PACKAGE>] [--scope <compile|runtime|test-compile|test-runtime|processor>]
 ```
 
-显示锁文件中各模块指定作用域的有序搜索路径条目（每行模块 ID，随后每项两空格缩进）。`--scope` 默认 `compile`；`test-runtime` 的别名是 `test`。要求锁文件存在且新鲜。
+按模块显示所选作用域内的依赖树。直接依赖列在模块下，传递依赖缩进显示在引入它的依赖下。`(*)` 表示已展开过的子树或循环引用。无依赖时只显示模块名。`--scope` 默认 `compile`；`test-runtime` 的别名是 `test`。要求锁文件存在且新鲜。
 
 ### `jux clean`
 

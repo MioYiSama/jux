@@ -920,7 +920,18 @@ impl Parser<'_> {
         }
         if self.parse_type().is_none() {
             self.error("expected parameter type");
-            if !self.is_eof() && !matches!(self.current(), SyntaxKind::RParen | SyntaxKind::Comma) {
+            // Leave braces to the enclosing declaration/body parser so a malformed
+            // parameter list such as `void bad( { int y = 2; }` cannot swallow a lone
+            // `{` or `}` and desynchronize the surrounding block/class body.
+            if !self.is_eof()
+                && !matches!(
+                    self.current(),
+                    SyntaxKind::RParen
+                        | SyntaxKind::Comma
+                        | SyntaxKind::LBrace
+                        | SyntaxKind::RBrace
+                )
+            {
                 self.bump();
             }
             m.complete(self, SyntaxKind::Error);

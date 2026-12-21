@@ -9,7 +9,7 @@
   `package`, `workspace`, `toolchain`, `compile`, `sources`, `dependencies`, `provided-dependencies`, `runtime-dependencies`, `test-dependencies`, `boms`, `annotation-processors`, `test`, `tasks`, `repositories`, `fmt`, `lint`.
 
 - Every structured table (`package`, `toolchain`, `compile`, `sources`, `test`, `tasks.*`, `repositories`, `workspace`, and all dependency tables) enforces a strict allowlist; unknown keys fail with `...: unknown manifest key`.
-- `[fmt]` and `[lint]` must be tables at the top level. `[lint]` is parsed by `jux_lint` and strictly rejects unknown keys; `[fmt]` is parsed by `jux_fmt`, where unrecognized keys are currently ignored. The manifest layer treats both as tool-owned configuration and does not recursively validate their contents. Rejecting `[workspace.fmt]` appends `hint: use top-level [fmt] or .editorconfig` to the unknown-key error.
+- `[fmt]` and `[lint]` must be tables at the top level. `[lint]` is parsed by `jux_lint` and strictly rejects unknown keys; The formatter rejects unknown keys in `[fmt]`. The manifest layer treats both as tool-owned configuration and does not recursively validate their contents. Rejecting `[workspace.fmt]` appends `hint: use top-level [fmt] or .editorconfig` to the unknown-key error.
 - Static discovery recognizes a directory as a native project or workspace when a `[package]` table is present, or when a `[workspace]` table contains a `members` key (`has_project_or_workspace_manifest`). A workspace root manifest may also declare `[package]` (making the root directory itself a module).
 - All module IDs within a workspace (`group:name`, or `name` when `group` is omitted) must be unique.
 - `repositories` rejects `username`, `password`, and `token` keys as well as `user:pass@host` userinfo in URLs; error messages never echo credentials.
@@ -281,7 +281,7 @@ env = { CI = "1" }
 
 ## `[fmt]`
 
-Supported only as a top-level table (`[workspace.fmt]` is deferred to post-1.0). The current parser reads the following keys and ignores any unlisted keys:
+Supported only as a top-level table (`[workspace.fmt]` is deferred to post-1.0). Use hyphens in key names, for example `line-width`, not `line_width`. Supported keys:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |

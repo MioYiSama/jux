@@ -86,6 +86,8 @@ fn download(
     let rt = index::runtime()?;
     rt.block_on(async {
         let client = reqwest::Client::builder()
+            // CERNET rejects anonymous archive requests before redirecting to a mirror.
+            .user_agent(concat!("jux/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() > 10 {
                     return attempt.error("too many JDK download redirects");
@@ -109,7 +111,10 @@ fn download(
                 Ok(()) => return Ok(()),
                 Err(JdkError::Http(e))
                     if e.status().is_none_or(|s| {
-                        s == reqwest::StatusCode::NOT_FOUND || s.is_server_error()
+                        matches!(
+                            s,
+                            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
+                        ) || s.is_server_error()
                     }) => {}
                 Err(e) => return Err(e),
             }

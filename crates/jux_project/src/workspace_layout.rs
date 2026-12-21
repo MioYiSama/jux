@@ -314,6 +314,7 @@ pub fn source_archives(model: &ProjectModel) -> HashMap<PathBuf, PathBuf> {
             .chain(&module.ordered_modulepath)
             .chain(&module.ordered_upgrade_modulepath)
             .chain(&module.ordered_processor_path)
+            .chain(&module.language_level.boot_classpath)
             .collect();
         if let Some(test) = &module.test_compilation {
             for list in [

@@ -516,6 +516,7 @@ fn conditional_profile_cli_warning() -> io::Result<()> {
         "# retained comment\n[compile]\nencoding = \"UTF-16\" # retained encoding\n[test]\npure = true\n",
     )?;
     let actual = output(jux(root).args(["migrate", "--from", "maven"]), 0);
+    assert_eq!(String::from_utf8_lossy(&actual.stdout).trim(), "jux.toml");
     let actual_stderr = String::from_utf8_lossy(&actual.stderr);
     assert_eq!(stderr, actual_stderr);
     let manifest = fs::read_to_string(root.join("jux.toml"))?;

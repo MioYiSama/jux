@@ -1,6 +1,6 @@
 //! Export the configured Gradle Java compilation model without running compile tasks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -51,6 +51,8 @@ struct GradleModule {
     classpath: Vec<Entry>,
     #[serde(default)]
     processor: Vec<Entry>,
+    #[serde(default)]
+    source_jars: HashMap<PathBuf, PathBuf>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
@@ -337,6 +339,7 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
             ordered_upgrade_modulepath: Some(test_upgrade),
             ordered_processor_path: Some(test_processor),
         });
+        attach_sources(module, &data.source_jars);
         argument_gaps.extend(gaps.into_iter().map(|gap| (data.id.clone(), gap)));
     }
     model.modules = modules;
@@ -367,6 +370,30 @@ fn entry_path(entry: &SearchPathEntry) -> PathBuf {
     match entry {
         SearchPathEntry::ExternalJar { jar, .. } => jar.clone(),
         SearchPathEntry::ModuleOutput { classes_dir, .. } => classes_dir.clone(),
+    }
+}
+
+fn attach_sources(module: &mut ModuleModel, sources: &HashMap<PathBuf, PathBuf>) {
+    if sources.is_empty() {
+        return;
+    }
+    let resolved: HashMap<PathBuf, PathBuf> = sources
+        .iter()
+        .filter_map(|(binary, source)| {
+            let source = normalized(source);
+            if !source.is_file() {
+                return None;
+            }
+            Some((normalized(binary), source))
+        })
+        .collect();
+    if resolved.is_empty() {
+        return;
+    }
+    for (jar, sources) in sync::external_jars(module) {
+        if let Some(source) = resolved.get(jar) {
+            *sources = Some(source.clone());
+        }
     }
 }
 

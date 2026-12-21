@@ -2,6 +2,7 @@ use crate::{
     BodyAnchor, CompilationUnitKind, DeclSourceMap, DeclSpan, FieldDeclShape, FileDeclShape,
     ImportDeclShape, MethodDeclShape, ParamShape, TypeDeclShape, TypeKind,
 };
+use jux_base::Utf8Range;
 use jux_syntax::{GreenNode, SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 fn text(n: &SyntaxNode) -> String {
@@ -66,14 +67,51 @@ fn modifiers(n: &SyntaxNode) -> (String, Vec<String>) {
         (flags, anns)
     })
 }
+/// Returns the documentation comment immediately preceding `n`, if any.
+fn javadoc_range(n: &SyntaxNode) -> Option<Utf8Range> {
+    let trivia = n.first_token()?.leading_trivia();
+    let mut newlines = 0u8;
+    let mut cursor = trivia.len();
+    let doc = loop {
+        cursor = cursor.checked_sub(1)?;
+        match trivia[cursor].kind() {
+            K::Whitespace => {}
+            K::Newline => {
+                newlines += 1;
+                if newlines > 1 {
+                    return None;
+                }
+            }
+            K::DocComment | K::MarkdownDocComment => break cursor,
+            _ => return None,
+        }
+    };
+    if trivia[doc].kind() == K::DocComment {
+        return Some(trivia[doc].range());
+    }
+    let mut start = trivia[doc].range().start();
+    let end = trivia[doc].range().end();
+    let mut line = doc;
+    loop {
+        let mut cursor = line;
+        while cursor > 0 && trivia[cursor - 1].kind() == K::Whitespace {
+            cursor -= 1;
+        }
+        if cursor == 0 || trivia[cursor - 1].kind() != K::Newline {
+            break;
+        }
+        cursor -= 1;
+        if cursor == 0 || trivia[cursor - 1].kind() != K::MarkdownDocComment {
+            break;
+        }
+        cursor -= 1;
+        line = cursor;
+        start = trivia[line].range().start();
+    }
+    Some(Utf8Range::new(start, end))
+}
 fn span(n: &SyntaxNode, token: Option<SyntaxToken>) -> DeclSpan {
-    let javadoc_range = n.first_token().and_then(|t| {
-        t.leading_trivia()
-            .into_iter()
-            .rev()
-            .find(|v| v.text().starts_with("/**") || v.text().starts_with("///"))
-            .map(|v| v.range())
-    });
+    let javadoc_range = javadoc_range(n);
     DeclSpan {
         name_range: token.map_or(n.text_range(), |t| t.text_range()),
         full_range: n.full_range(),

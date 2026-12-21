@@ -279,10 +279,7 @@ fn source_target_cannot_exceed_host() {
     }
 }
 
-#[test]
-fn explain_reports_mr_layers_shadowing_and_exit_codes() {
-    let work = tempfile::tempdir().expect("temporary workspace");
-    let root = work.path();
+fn multi_release_fixture(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let javac = java_tool("javac");
     let jar = root.join("versions.jar");
     let out = root.join("classes");
@@ -302,7 +299,7 @@ fn explain_reports_mr_layers_shadowing_and_exit_codes() {
         fs::write(
             &source,
             format!(
-                "package probe; public class X {{ public static final int VALUE = {release}; }}"
+                "package probe; public final class X {{ public static final int VALUE = {release}; public static void run() {{}} }}"
             ),
         )
         .expect("Java fixture");
@@ -319,7 +316,32 @@ fn explain_reports_mr_layers_shadowing_and_exit_codes() {
             .expect("add class");
     }
     archive.finish().expect("finish JAR");
+    (jar, out)
+}
+
+#[test]
+fn explain_reports_mr_layers_shadowing_and_exit_codes() {
+    let work = tempfile::tempdir().expect("temporary workspace");
+    let root = work.path();
+    let (jar, out) = multi_release_fixture(root);
     let cp = env::join_paths([&jar, &out]).expect("classpath");
+    let tty = output(
+        Command::new(JUX)
+            .current_dir(root)
+            .args(["explain", "probe.X#run", "--classpath"])
+            .arg(&cp)
+            .args(["--release", "17", "--color", "never"]),
+        0,
+    );
+    let tty = String::from_utf8_lossy(&tty.stdout);
+    assert!(
+        tty.contains("classpath[0] versions.jar") && tty.contains("classpath[1] classes"),
+        "{tty}"
+    );
+    assert!(
+        tty.contains("public final (flags 0x0031)") && tty.contains("public static (flags 0x0009)"),
+        "{tty}"
+    );
     for release in [8, 17] {
         let response = json_output(
             Command::new(JUX)

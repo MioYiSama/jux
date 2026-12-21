@@ -79,6 +79,7 @@ pub struct BodyInferenceResult {
 struct Value {
     ty: String,
     nullness: Nullness,
+    definitely_null: bool,
     explicit_nullable: bool,
     assigned: bool,
     resource: bool,
@@ -92,6 +93,7 @@ impl Value {
     fn join(&mut self, other: &Self) {
         self.assigned &= other.assigned;
         self.nullness = join_null(self.nullness, other.nullness);
+        self.definitely_null &= other.definitely_null;
         self.closed &= other.closed;
         self.escaped &= other.escaped;
         self.present &= other.present;
@@ -154,6 +156,7 @@ pub fn infer_body(db: &dyn SourceDatabase, body: BodyId) -> BodyInferenceResult 
                         param.ty.clone()
                     },
                     nullness,
+                    definitely_null: false,
                     explicit_nullable: annotation_nullable(&param.annotations),
                     assigned: true,
                     resource: false,
@@ -337,10 +340,16 @@ fn expression(node: &SyntaxNode) -> bool {
     )
 }
 fn is_null_literal(node: &SyntaxNode) -> bool {
-    node.kind() == SyntaxKind::LiteralExpr
-        && node
+    match node.kind() {
+        SyntaxKind::ParenExpr | SyntaxKind::CastExpr => node
+            .children()
+            .find(expression)
+            .is_some_and(|inner| is_null_literal(&inner)),
+        SyntaxKind::LiteralExpr => node
             .first_token()
-            .is_some_and(|t| t.kind() == SyntaxKind::NullKw)
+            .is_some_and(|t| t.kind() == SyntaxKind::NullKw),
+        _ => false,
+    }
 }
 fn name(node: &SyntaxNode) -> String {
     // Leading trivia belongs to the first token, never to a type or name.
@@ -704,17 +713,22 @@ impl Checker<'_> {
             let in_resource_spec = node
                 .ancestors()
                 .any(|a| a.kind() == SyntaxKind::ResourceSpec);
+            let nullness = if nullable {
+                Nullness::Nullable
+            } else if nonnull {
+                Nullness::NonNull
+            } else {
+                initial_null
+            };
+            let definitely_null = initializer
+                .as_ref()
+                .is_some_and(|expr| self.definitely_null(expr));
             self.vars.insert(
                 var_name,
                 Value {
                     ty: target,
-                    nullness: if nullable {
-                        Nullness::Nullable
-                    } else if nonnull {
-                        Nullness::NonNull
-                    } else {
-                        initial_null
-                    },
+                    nullness,
+                    definitely_null,
                     explicit_nullable: nullable,
                     assigned: initializer.is_some(),
                     resource: is_resource,
@@ -733,6 +747,7 @@ impl Checker<'_> {
             return;
         };
         self.expr(cond);
+        let known = self.condition_value(cond);
         let initial = self.vars.clone();
         let branches: Vec<_> = children.iter().filter(|n| !expression(n)).collect();
 
@@ -754,12 +769,12 @@ impl Checker<'_> {
 
         let then_terminates = branches.first().is_some_and(|n| terminates(n));
         let else_terminates = branches.get(1).is_some_and(|n| terminates(n));
-        self.vars = if then_terminates && !else_terminates {
-            else_vars
-        } else if else_terminates && !then_terminates {
-            then_vars
-        } else {
-            join_conditional_states(&initial, &then_vars, &else_vars)
+        self.vars = match known {
+            Some(true) => then_vars,
+            Some(false) => else_vars,
+            None if then_terminates && !else_terminates => else_vars,
+            None if else_terminates && !then_terminates => then_vars,
+            None => join_conditional_states(&initial, &then_vars, &else_vars),
         };
     }
 
@@ -865,6 +880,7 @@ impl Checker<'_> {
                 && let Some(value) = self.vars.get_mut(&name(&operand))
             {
                 value.nullness = Nullness::NonNull;
+                value.definitely_null = false;
             }
             if let Some(pattern) = cond.children().find(|n| {
                 matches!(
@@ -916,11 +932,13 @@ impl Checker<'_> {
                 if let Some(var) = variable.filter(|v| v.kind() == SyntaxKind::NameExpr)
                     && let Some(value) = self.vars.get_mut(&name(var))
                 {
-                    value.nullness = if (op.kind() == SyntaxKind::BangEq) == truth {
+                    let nonnull = (op.kind() == SyntaxKind::BangEq) == truth;
+                    value.nullness = if nonnull {
                         Nullness::NonNull
                     } else {
                         Nullness::Nullable
                     };
+                    value.definitely_null = !nonnull;
                 }
             }
         }
@@ -933,6 +951,66 @@ impl Checker<'_> {
                     value.present = truth == (suffix == ".isPresent()");
                 }
             }
+        }
+    }
+
+    fn condition_value(&self, node: &SyntaxNode) -> Option<bool> {
+        match node.kind() {
+            SyntaxKind::ParenExpr => node
+                .children()
+                .find(expression)
+                .and_then(|inner| self.condition_value(&inner)),
+            SyntaxKind::PrefixExpr if node.child_tokens().any(|t| t.kind() == SyntaxKind::Bang) => {
+                node.children()
+                    .find(expression)
+                    .and_then(|inner| self.condition_value(&inner))
+                    .map(|value| !value)
+            }
+            SyntaxKind::BinaryExpr => {
+                let operands: Vec<_> = node.children().filter(expression).collect();
+                let [left, right] = operands.as_slice() else {
+                    return None;
+                };
+                if let Some(operator) = node
+                    .child_tokens()
+                    .find(|t| matches!(t.kind(), SyntaxKind::AmpAmp | SyntaxKind::PipePipe))
+                {
+                    let left = self.condition_value(left);
+                    let right = self.condition_value(right);
+                    return match operator.kind() {
+                        SyntaxKind::AmpAmp => match (left, right) {
+                            (Some(false), _) | (_, Some(false)) => Some(false),
+                            (Some(true), Some(true)) => Some(true),
+                            _ => None,
+                        },
+                        SyntaxKind::PipePipe => match (left, right) {
+                            (Some(true), _) | (_, Some(true)) => Some(true),
+                            (Some(false), Some(false)) => Some(false),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                }
+                let op = node
+                    .child_tokens()
+                    .find(|t| matches!(t.kind(), SyntaxKind::EqEq | SyntaxKind::BangEq))?;
+                let subject = if is_null_literal(right) {
+                    left
+                } else if is_null_literal(left) {
+                    right
+                } else {
+                    return None;
+                };
+                let (ty, nullness) = self
+                    .result
+                    .expr_types
+                    .iter()
+                    .rev()
+                    .find(|(range, _, _)| *range == subject.text_range())
+                    .map(|(_, ty, nullness)| (ty.as_str(), *nullness))?;
+                self.null_comparison_result(op.kind(), subject, ty, nullness)
+            }
+            _ => None,
         }
     }
 
@@ -1295,6 +1373,7 @@ impl Checker<'_> {
             }
             if lhs.kind() == SyntaxKind::NameExpr {
                 let key = name(lhs);
+                let plain = node.child_tokens().any(|t| t.kind() == SyntaxKind::Eq);
                 if !node.child_tokens().any(|t| t.kind() == SyntaxKind::Eq) {
                     self.expr(lhs);
                 } else if !self.vars.contains_key(&key) {
@@ -1305,10 +1384,12 @@ impl Checker<'_> {
                     if node.child_tokens().any(|t| t.kind() == SyntaxKind::Eq) {
                         self.assignment(&actual, n, &target, false, rhs);
                     }
-                    if let Some(var) = self.vars.get_mut(&key) {
-                        var.assigned = true;
-                        var.nullness = n;
-                    }
+                }
+                let definitely_null = plain && self.definitely_null(rhs);
+                if let Some(var) = self.vars.get_mut(&key) {
+                    var.assigned = true;
+                    var.nullness = n;
+                    var.definitely_null = definitely_null;
                 }
             } else {
                 let element = expected.as_deref().unwrap_or_default();
@@ -1582,22 +1663,34 @@ impl Checker<'_> {
         let op = node
             .child_tokens()
             .find(|t| matches!(t.kind(), SyntaxKind::EqEq | SyntaxKind::BangEq));
-        if op.is_some() {
-            if (is_null_literal(right) && ln == Nullness::NonNull)
-                || (is_null_literal(left) && rn == Nullness::NonNull)
-            {
+        if let Some(op) = op {
+            let subject = if is_null_literal(right) {
+                Some((left, lt.as_str(), ln))
+            } else if is_null_literal(left) {
+                Some((right, rt.as_str(), rn))
+            } else {
+                None
+            };
+            let comparison = subject.and_then(|(subject, ty, nullness)| {
+                self.null_comparison_result(op.kind(), subject, ty, nullness)
+            });
+            if let Some(holds) = comparison {
                 self.report(
                     "nullness/redundant-null-check",
-                    "comparison with null is redundant",
+                    if holds {
+                        "comparison with null is always true"
+                    } else {
+                        "comparison with null is always false"
+                    },
                     node,
                     Severity::Warning,
                 );
             } else if is_value_reference(&lt)
                 && is_value_reference(&rt)
-                && left.kind() != SyntaxKind::LiteralExpr
-                && right.kind() != SyntaxKind::LiteralExpr
+                && !is_null_literal(left)
+                && !is_null_literal(right)
             {
-                let not = op.is_some_and(|t| t.kind() == SyntaxKind::BangEq);
+                let not = op.kind() == SyntaxKind::BangEq;
                 let replacement = format!(
                     "{}{}.equals({})",
                     if not { "!" } else { "" },
@@ -1615,6 +1708,64 @@ impl Checker<'_> {
             return ("boolean".into(), Nullness::NonNull);
         }
         self.promoted(node, left, (lt, ln), right, (rt, rn))
+    }
+
+    fn definitely_null(&self, node: &SyntaxNode) -> bool {
+        match node.kind() {
+            SyntaxKind::LiteralExpr => is_null_literal(node),
+            SyntaxKind::ParenExpr => node
+                .children()
+                .find(expression)
+                .is_some_and(|inner| self.definitely_null(&inner)),
+            SyntaxKind::NameExpr => self
+                .vars
+                .get(&name(node))
+                .is_some_and(|value| value.definitely_null),
+            SyntaxKind::CastExpr => node
+                .children()
+                .find(expression)
+                .is_some_and(|inner| self.definitely_null(&inner)),
+            SyntaxKind::AssignExpr => {
+                let mut operands = node.children().filter(expression);
+                operands.next().is_some_and(|lhs| {
+                    lhs.kind() == SyntaxKind::NameExpr
+                        && self
+                            .vars
+                            .get(&name(&lhs))
+                            .is_some_and(|value| value.definitely_null)
+                })
+            }
+            SyntaxKind::TernaryExpr => {
+                let mut operands = node.children().filter(expression);
+                let (Some(_test), Some(yes), Some(no)) =
+                    (operands.next(), operands.next(), operands.next())
+                else {
+                    return false;
+                };
+                self.definitely_null(&yes) && self.definitely_null(&no)
+            }
+            _ => false,
+        }
+    }
+
+    fn null_comparison_result(
+        &self,
+        op: SyntaxKind,
+        subject: &SyntaxNode,
+        ty: &str,
+        nullness: Nullness,
+    ) -> Option<bool> {
+        if !null_comparison_type(ty) {
+            return None;
+        }
+        let is_null = if self.definitely_null(subject) {
+            true
+        } else if nullness == Nullness::NonNull {
+            false
+        } else {
+            return None;
+        };
+        Some((op == SyntaxKind::EqEq) == is_null)
     }
 
     fn call(&mut self, node: &SyntaxNode, target: Option<&str>) -> (String, Nullness) {
@@ -2302,6 +2453,9 @@ fn primitive(ty: &str) -> bool {
         ty,
         "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double"
     )
+}
+fn null_comparison_type(ty: &str) -> bool {
+    !ty.is_empty() && ty != "void" && !primitive(ty)
 }
 fn optional_access_type(method: &str) -> Option<&'static str> {
     match method {

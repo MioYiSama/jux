@@ -195,11 +195,58 @@ fn is_read_use(token: &SyntaxToken) -> bool {
     }
 }
 
+fn type_body_declares_field(body: &SyntaxNode, name: &str) -> bool {
+    let direct = body.children().any(|member| {
+        member.kind() == SyntaxKind::FieldDecl
+            && member
+                .children()
+                .filter(|declarator| declarator.kind() == SyntaxKind::VarDeclarator)
+                .filter_map(|declarator| {
+                    declarator
+                        .child_tokens()
+                        .find(|token| token.kind() == SyntaxKind::Ident)
+                })
+                .any(|token| token.text() == name)
+    });
+    direct
+        || body.parent().is_some_and(|parent| {
+            parent.kind() == SyntaxKind::RecordDecl
+                && parent
+                    .children()
+                    .find(|child| child.kind() == SyntaxKind::RecordHeader)
+                    .is_some_and(|header| {
+                        header.children().any(|component| {
+                            component.kind() == SyntaxKind::RecordComponent
+                                && component
+                                    .child_tokens()
+                                    .filter(|token| token.kind() == SyntaxKind::Ident)
+                                    .last()
+                                    .is_some_and(|token| token.text() == name)
+                        })
+                    })
+        })
+}
+
+/// Returns `true` when a nested type encloses `token` and declares a field
+/// named like `token`, hiding the enclosing local binding.
+fn field_shadows_local(token: &SyntaxToken, local: &Local) -> bool {
+    let name = token.text();
+    token.parent().ancestors().any(|node| {
+        matches!(
+            node.kind(),
+            SyntaxKind::ClassBody | SyntaxKind::EnumBody | SyntaxKind::AnnotationBody
+        ) && local.scope.contains_range(node.text_range())
+            && node.text_range().start() >= local.visible_from
+            && type_body_declares_field(&node, name)
+    })
+}
+
 /// Returns the declaration-name ranges of unread ordinary local variables in `file`.
 ///
 /// Parameters participate in shadowing resolution but are not reported. Plain
 /// assignment targets are not reads; compound assignments, calls on the receiver,
-/// lambda captures, and method references are reads.
+/// lambda captures, and method references are reads. Fields declared by nested
+/// types shadow same-named enclosing locals.
 #[must_use]
 pub fn unused_locals(session: &AnalysisSession<'_>, file: FileId) -> Vec<Utf8Range> {
     let parse = session.parse(file);
@@ -230,7 +277,10 @@ fn unused_locals_in(root: &SyntaxNode) -> Vec<Utf8Range> {
             continue;
         }
         let position = token.text_range().start();
-        if let Some(index) = binding_index(&locals, candidates, position) {
+        if let Some(index) = binding_index(&locals, candidates, position)
+            && !used[index]
+            && !field_shadows_local(&token, &locals[index])
+        {
             used[index] = true;
         }
     }
@@ -326,6 +376,63 @@ class A {
 }
 ";
         assert_eq!(unused_names(source), ["plain", "member"]);
+    }
+
+    #[test]
+    fn unused_locals_ignores_references_shadowed_by_nested_type_fields() {
+        let source = r"
+class A {
+    void f() {
+        int outerLocal = 0;
+        int captured = 0;
+        class Inner {
+            int outerLocal = 1;
+            void show() {
+                System.out.println(outerLocal);
+                System.out.println(captured);
+            }
+        }
+        new Inner().show();
+        int anonymousShadowed = 0;
+        int anonymousCaptured = 0;
+        Runnable anonymous = new Runnable() {
+            int anonymousShadowed = 1;
+            public void run() {
+                System.out.println(anonymousShadowed);
+                System.out.println(anonymousCaptured);
+            }
+        };
+        anonymous.run();
+        int recordLocal = 0;
+        record InnerRecord(int recordLocal) {
+            void show() {
+                System.out.println(recordLocal);
+            }
+        }
+        new InnerRecord(1).show();
+    }
+}
+";
+        assert_eq!(
+            unused_names(source),
+            ["outerLocal", "anonymousShadowed", "recordLocal"]
+        );
+    }
+
+    #[test]
+    fn unused_locals_does_not_count_member_accesses_as_reads() {
+        let source = r"
+class A {
+    void f() {
+        int foo = 0;
+        this.foo();
+        int bar = 0;
+        this.bar.toString();
+    }
+    void foo() {}
+}
+";
+        assert_eq!(unused_names(source), ["foo", "bar"]);
     }
 
     #[test]

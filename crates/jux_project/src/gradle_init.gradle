@@ -1,12 +1,17 @@
 import groovy.json.JsonOutput
 import java.util.jar.JarFile
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.artifacts.result.ResolvedArtifactResult
 import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.jvm.JvmLibrary
+import org.gradle.language.base.artifact.SourcesArtifact
 
 // This task only configures projects and resolves metadata. It never runs compilation tasks.
 gradle.projectsEvaluated {
     def root = gradle.rootProject
+    def sourcesEnabled = !gradle.startParameter.offline
     root.tasks.register('juxExportProjectModel') {
         doLast {
             def allProjects = root.allprojects
@@ -20,8 +25,59 @@ gradle.projectsEvaluated {
                 if (test != null) test.output.classesDirs.files.each { globalOwners[it.absolutePath] = sibling.path }
             }
 
+            def sourceCache = [:]
+            def componentKey = { id -> [id.group, id.module, id.version].join(':') }
+            def resolveSourceArtifacts = { p, ids ->
+                def cache = sourceCache[p.path]
+                if (cache == null) {
+                    cache = [:]
+                    sourceCache[p.path] = cache
+                }
+                def pending = new LinkedHashMap()
+                ids.each { id ->
+                    def key = componentKey(id)
+                    if (!cache.containsKey(key)) pending[key] = id
+                }
+                if (!pending.isEmpty()) {
+                    pending.keySet().each { key -> cache[key] = [] }
+                    try {
+                        def result = p.dependencies.createArtifactResolutionQuery()
+                            .forComponents(pending.values())
+                            .withArtifacts(JvmLibrary, SourcesArtifact)
+                            .execute()
+                        result.resolvedComponents.each { component ->
+                            def id = component.id
+                            if (!(id instanceof ModuleComponentIdentifier)) return
+                            def key = componentKey(id)
+                            if (!cache.containsKey(key)) return
+                            try {
+                                component.getArtifacts(SourcesArtifact).each { artifact ->
+                                    if (artifact instanceof ResolvedArtifactResult) {
+                                        def file = artifact.file
+                                        if (!cache[key].any { it.absolutePath == file.absolutePath }) cache[key] << file
+                                    }
+                                }
+                            } catch (Exception ex) {
+                                // Missing or malformed source metadata is optional.
+                            }
+                        }
+                    } catch (Exception ex) {
+                        // Source archives are optional; failed lookups must not change the exported model.
+                    }
+                }
+                cache
+            }
+            def sourceArtifactFor = { resolved, id, binary ->
+                if (!binary.name.endsWith('.jar')) return null
+                def candidates = resolved[componentKey(id)] ?: []
+                if (candidates.isEmpty()) return null
+                def expected = binary.name.substring(0, binary.name.length() - 4) + '-sources.jar'
+                candidates.find { it.name == expected }
+            }
+
             def collectCompile = { p, compile, sourceSet, errors, extraSrcDirs ->
                 def owners = new HashMap(globalOwners)
+                def moduleArtifacts = [:]
                 def artifacts = null
                 if (sourceSet != null) {
                     def config = p.configurations.findByName(sourceSet.compileClasspathConfigurationName)
@@ -30,7 +86,11 @@ gradle.projectsEvaluated {
                         artifacts.failures.each { errors << it.toString() }
                         artifacts.artifacts.each { artifact ->
                             def id = artifact.id.componentIdentifier
-                            if (id instanceof ProjectComponentIdentifier) owners[artifact.file.absolutePath] = id.projectPath
+                            if (id instanceof ProjectComponentIdentifier) {
+                                owners[artifact.file.absolutePath] = id.projectPath
+                            } else if (id instanceof ModuleComponentIdentifier) {
+                                moduleArtifacts[artifact.file.absolutePath] = id
+                            }
                         }
                     }
                 }
@@ -66,6 +126,21 @@ gradle.projectsEvaluated {
                 try {
                     compile.options.annotationProcessorPath?.files?.each { f -> processors << [path: f.absolutePath, project: owners[f.absolutePath]] }
                 } catch (Exception ex) { errors << "annotation processor path: ${ex}" }
+                if (sourcesEnabled && !processors.isEmpty() && sourceSet != null) {
+                    try {
+                        def processorConfig = p.configurations.findByName(sourceSet.annotationProcessorConfigurationName)
+                        if (processorConfig != null) {
+                            processorConfig.incoming.artifactView { lenient(true) }.artifacts.artifacts.each { artifact ->
+                                def id = artifact.id.componentIdentifier
+                                if (id instanceof ModuleComponentIdentifier) {
+                                    moduleArtifacts[artifact.file.absolutePath] = id
+                                }
+                            }
+                        }
+                    } catch (Exception ex) {
+                        // Annotation processor sources are optional.
+                    }
+                }
                 def args = []
                 try {
                     args.addAll(compile.options.compilerArgs)
@@ -86,10 +161,34 @@ gradle.projectsEvaluated {
                 def targetCompat = null
                 try { targetCompat = compile.targetCompatibility?.toString() }
                 catch (Exception ex) { errors << "target compatibility: ${ex}" }
+                def sourceJars = [:]
+                if (sourcesEnabled) {
+                    try {
+                        def neededPaths = []
+                        entries.each { neededPaths << it.path }
+                        processors.each { neededPaths << it.path }
+                        def neededIds = []
+                        neededPaths.each { path ->
+                            def id = moduleArtifacts[path]
+                            if (id != null) neededIds << id
+                        }
+                        if (!neededIds.isEmpty()) {
+                            def resolved = resolveSourceArtifacts(p, neededIds)
+                            neededPaths.each { path ->
+                                def id = moduleArtifacts[path]
+                                if (id == null) return
+                                def source = sourceArtifactFor(resolved, id, new File(path))
+                                if (source != null) sourceJars[path] = source.absolutePath
+                            }
+                        }
+                    } catch (Exception ex) {
+                        // Source lookup failures must leave the exported classpath unchanged.
+                    }
+                }
                 return [entries: entries, processors: processors, args: args, release: release,
                     generated: generated, resourcesDir: resourcesDir,
                     source: sourceCompat, target: targetCompat,
-                    modular: modular, inferModulePath: infer]
+                    modular: modular, inferModulePath: infer, sourceJars: sourceJars]
             }
 
             def result = []
@@ -113,6 +212,9 @@ gradle.projectsEvaluated {
                 def jdkHome = null
                 try { jdkHome = compile.javaCompiler.get().metadata.installationPath.asFile.absolutePath }
                 catch (Exception ex) { errors << "JavaCompile toolchain: ${ex}" }
+                def sourceJars = new TreeMap()
+                mainData.sourceJars.each { path, source -> sourceJars[path] = source }
+                if (testData != null) testData.sourceJars.each { path, source -> sourceJars[path] = source }
                 result << [id: p.path, name: p.name, root: p.projectDir.absolutePath, jdkHome: jdkHome,
                     sources: mainSourceSet?.allJava?.srcDirs?.collect { it.absolutePath } ?: [],
                     testSources: testSourceSet?.allJava?.srcDirs?.collect { it.absolutePath } ?: [],
@@ -128,7 +230,7 @@ gradle.projectsEvaluated {
                     testGenerated: testData?.generated, testResourcesDir: testData?.resourcesDir,
                     testModular: testData?.modular ?: false,
                     testInferModulePath: testData?.inferModulePath ?: false,
-                    testErrors: testErrors]
+                    testErrors: testErrors, sourceJars: sourceJars]
             }
             new File(root.property('juxExportOut').toString()).text = JsonOutput.toJson(result)
         }

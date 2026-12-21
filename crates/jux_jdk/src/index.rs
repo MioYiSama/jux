@@ -270,7 +270,9 @@ pub(crate) fn load(dirs: &JuxDirs, configured: Option<&str>) -> Result<Vec<JdkRe
             let path = url
                 .to_file_path()
                 .map_err(|()| JdkError::Invalid("invalid file index URL".into()))?;
-            parse(&fs::read(path)?, os, arch)?
+            let bytes =
+                fs::read(&path).map_err(|error| crate::io_error("cannot read", &path, error))?;
+            parse(&bytes, os, arch)?
         }
         "http" | "https" => remote(dirs, url, os, arch)?,
         _ => unreachable!("validated index scheme"),
@@ -322,11 +324,12 @@ fn read_cached_shard(path: &Path, os: &str, arch: &str) -> Result<Option<CachedS
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(crate::io_error("cannot read", path, err)),
     };
     let mut body = Vec::new();
     file.take((MAX_CACHE_BYTES + 1) as u64)
-        .read_to_end(&mut body)?;
+        .read_to_end(&mut body)
+        .map_err(|err| crate::io_error("cannot read", path, err))?;
     if body.len() > MAX_CACHE_BYTES {
         return Ok(None);
     }

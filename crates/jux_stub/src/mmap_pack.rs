@@ -10,6 +10,7 @@ use std::{
 
 const HEADER: usize = 128;
 const RECORD: usize = 48;
+const SCHEMA: &[u8; 8] = b"JUXP0003";
 const MAGIC: &[u8; 8] = b"JUXPACK\0";
 
 /// Digest of a module's ordered source contents, suitable as a pack key.
@@ -69,7 +70,7 @@ impl StubPack {
         if &h[..8] != MAGIC
             || h[8..10] != 1u16.to_le_bytes()
             || h[10] != if cfg!(target_endian = "little") { 1 } else { 2 }
-            || &h[11..19] != b"JUXP0002"
+            || &h[11..19] != SCHEMA
             || &h[19..51] != Digest::hash(channel.cache_namespace().as_bytes()).as_bytes()
             || &h[51..83] != key.as_bytes()
             || &h[83..115] != Digest::hash(&self.mmap[HEADER..]).as_bytes()
@@ -152,7 +153,7 @@ pub(crate) fn save(
     data[..8].copy_from_slice(MAGIC);
     data[8..10].copy_from_slice(&1u16.to_le_bytes());
     data[10] = if cfg!(target_endian = "little") { 1 } else { 2 };
-    data[11..19].copy_from_slice(b"JUXP0002");
+    data[11..19].copy_from_slice(SCHEMA);
     data[19..51].copy_from_slice(Digest::hash(channel.cache_namespace().as_bytes()).as_bytes());
     data[51..83].copy_from_slice(key.as_bytes());
     data[83..115].copy_from_slice(payload_hash.as_bytes());

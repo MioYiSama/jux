@@ -86,7 +86,7 @@ Because proxy dispatch occurs before `clap` parsing and trace initialization, pr
 ## Downloads, Mirrors, and Security
 
 - **Mandatory SHA-256 verification**: Downloads are hashed while being written to disk. If the digest does not match the index record, installation is **immediately rejected** with no fallback to another mirror. Installation writes to a temporary directory first and publishes via an atomic `rename` on success; concurrent installs of the same JDK are coordinated by a cross-process lock so only one complete directory is published, and failures or interruptions never leave a partial directory that could be mistaken for a successful install.
-- **Mainland China mirror**: For GA Temurin and OpenJDK builds, jux can prefer CERNET MirrorZ (`https://mirrors.cernet.edu.cn`) download paths when it detects a mainland China environment. If the mirror returns 404/5xx or fails to connect, jux falls back to the official upstream source; if the checksum mismatches, installation is rejected.
+- **Mainland China mirror**: For GA Temurin and OpenJDK builds, jux can prefer CERNET MirrorZ (`https://mirrors.cernet.edu.cn`) download paths when it detects a mainland China environment. If the mirror returns 403, 404, or a 5xx status, or fails to connect, jux falls back to the official upstream source; if the checksum mismatches, installation is rejected.
 - **Mirror configuration**: The `JUX_JDK_MIRROR` environment variable takes precedence over `jdk_mirror` in the global `config.toml`:
   - `cernet`: Always use CERNET MirrorZ;
   - `upstream` / `off` / `none`: Disable mirroring and use upstream directly;

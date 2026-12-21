@@ -317,6 +317,7 @@ pub(super) fn bind_pattern(checker: &mut Checker<'_>, pattern: &SyntaxNode, infe
                 Value {
                     ty,
                     nullness: Nullness::NonNull,
+                    definitely_null: false,
                     explicit_nullable: false,
                     assigned: true,
                     resource: false,
@@ -946,11 +947,13 @@ impl Checker<'_> {
                         && (pattern.is_some() || text == "null")
                         && let Some(value) = self.vars.get_mut(&name(&selector))
                     {
-                        value.nullness = if text == "null" {
-                            Nullness::Nullable
+                        if text == "null" {
+                            value.nullness = Nullness::Nullable;
+                            value.definitely_null = true;
                         } else {
-                            Nullness::NonNull
-                        };
+                            value.nullness = Nullness::NonNull;
+                            value.definitely_null = false;
+                        }
                     }
                 }
                 let default_only = (label
@@ -967,6 +970,7 @@ impl Checker<'_> {
                     && let Some(value) = self.vars.get_mut(&name(&selector))
                 {
                     value.nullness = Nullness::NonNull;
+                    value.definitely_null = false;
                 }
                 if let Some(guard) = guard
                     && let Some(expr) = guard.children().find(expression)

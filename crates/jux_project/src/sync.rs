@@ -64,6 +64,42 @@ pub(crate) fn clear_static_resolution_gaps(model: &mut ProjectModel) {
     }
 }
 
+pub(crate) fn external_jars(
+    module: &mut crate::model::ModuleModel,
+) -> impl Iterator<Item = (&Path, &mut Option<std::path::PathBuf>)> {
+    let main = [
+        &mut module.ordered_classpath,
+        &mut module.ordered_modulepath,
+        &mut module.ordered_upgrade_modulepath,
+        &mut module.ordered_processor_path,
+        &mut module.language_level.boot_classpath,
+    ];
+    let test = module
+        .test_compilation
+        .iter_mut()
+        .flat_map(|test| {
+            [
+                test.ordered_classpath.as_mut(),
+                test.ordered_modulepath.as_mut(),
+                test.ordered_upgrade_modulepath.as_mut(),
+                test.ordered_processor_path.as_mut(),
+                test.language_level
+                    .as_mut()
+                    .map(|level| &mut level.boot_classpath),
+            ]
+        })
+        .flatten();
+    main.into_iter()
+        .chain(test)
+        .flatten()
+        .filter_map(|entry| match entry {
+            crate::model::SearchPathEntry::ExternalJar {
+                jar, sources_jar, ..
+            } => Some((jar.as_path(), sources_jar)),
+            crate::model::SearchPathEntry::ModuleOutput { .. } => None,
+        })
+}
+
 pub(crate) fn search_entry(
     path: &Path,
     root: &Path,

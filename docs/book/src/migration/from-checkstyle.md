@@ -49,7 +49,7 @@ Every Checkstyle `severity` maps to a jux Lint level:
 
 Child modules without an explicit `severity` inherit their parent's level (root default is `error`). The trailing `Check` suffix is stripped from the Checkstyle module name (for example, `EqualsHashCodeCheck` -> `EqualsHashCode`) and matched against jux rule Checkstyle aliases, writing the full rule ID under `[lint.rules]`. Complexity rules that support thresholds map Checkstyle's `max` to `{ level = "...", max = N }`; non-complexity rules carrying extra attributes such as `max` are treated as incomplete and reported. When a module carries unrepresentable attributes (such as `tokens`, `format`, or custom options), the expressible part is still migrated and `not migrated: <module name>` is logged (`handled by jux fmt` may still appear alongside it). Unknown severities or structurally incomplete modules are also reported.
 
-Completely unrecognized modules (including `UnusedImports`, which has no Checkstyle alias) are reported as `not migrated`; review manually whether a corresponding jux Lint rule is needed.
+Completely unrecognized modules are reported as `not migrated`; review manually whether a corresponding jux Lint rule is needed.
 
 ## Formatting Module Mapping
 
@@ -65,7 +65,7 @@ Style- and layout-oriented Checkstyle modules are natively handled by `jux fmt`:
 | `CustomImportOrder` | Only attempts to map `import-order` from `customImportOrderRules`; likewise reported as incompletely migrated |
 | `Checker`, `TreeWalker` | Container modules (only `severity` attribute is allowed) |
 
-Unlisted Checkstyle modules without a matching jux Lint rule are reported as `not migrated`; rules with matching Checkstyle aliases (such as `EqualsHashCode`, `EmptyCatchBlock`, `RedundantImport`, `SimplifyBooleanExpression`, `AvoidStarImport`, etc.) are mapped to `[lint.rules]` according to the rules above. Semantic rules such as `UnusedImports` currently have no Checkstyle alias and are reported as unmigrated. Formatting modules with `severity = ignore` are not written to `[fmt]`; if they have no Lint alias, they may still appear under `not migrated` for manual confirmation.
+Unlisted Checkstyle modules without a matching jux Lint rule are reported as `not migrated`; rules with matching Checkstyle aliases (such as `EqualsHashCode`, `EmptyCatchBlock`, `RedundantImport`, `SimplifyBooleanExpression`, `AvoidStarImport`, etc.) are mapped to `[lint.rules]` according to the rules above. `UnusedImports` maps to `style/unused-import`; run `jux check` for this semantic rule. Formatting modules with `severity = ignore` are not written to `[fmt]`; if they have no Lint alias, they may still appear under `not migrated` for manual confirmation.
 
 ## EditorConfig Migration
 
@@ -116,16 +116,16 @@ line-width = 120
 
 [lint.rules]
 "suspicious/equals-without-hashcode" = "error"
+"style/unused-import" = "warn"
 "complexity/cyclomatic-complexity" = { level = "error", max = 20 }
 ```
 
-(`EqualsHashCode` maps via the alias table to `suspicious/equals-without-hashcode`; `CyclomaticComplexity` inherits the default `error` level with `max = 20`; `UnusedImports` currently has no Checkstyle alias, so it is not migrated.)
+(`EqualsHashCode` maps via the alias table to `suspicious/equals-without-hashcode`; `CyclomaticComplexity` inherits the default `error` level with `max = 20`; `UnusedImports` maps `warning` to `warn`.)
 
 Stderr looks like:
 
 ```text
 handled by jux fmt: LineLength
-not migrated: UnusedImports
 not migrated: JavadocMethod
 ```
 

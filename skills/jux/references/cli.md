@@ -1,4 +1,4 @@
-# jux CLI Reference (v1.1.0)
+# jux CLI Reference (v1.2.0)
 
 `jux` has **21 top-level subcommands** and **8 `jux jdk` subcommands**. All subcommands support `-h`/`--help` and `-V`/`--version`.
 
@@ -82,7 +82,7 @@ jux sync [--locked] [--offline]
 ```text
 jux tree [-p <PACKAGE>] [--scope <compile|runtime|test-compile|test-runtime|processor>]
 ```
-- Displays ordered search-path entries from `jux.lock` (requires existing, fresh lockfile). Default scope: `compile` (`test` is documented as an alias for `test-runtime`).
+- Displays the module dependency tree for the chosen scope from `jux.lock` (requires existing, fresh lockfile). Default scope: `compile` (`test` is documented as an alias for `test-runtime`).
 
 ### `jux clean`
 ```text

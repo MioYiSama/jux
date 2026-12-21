@@ -137,6 +137,41 @@ fn worker_count(threads: usize) -> usize {
     }
 }
 
+fn path_exists(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(anyhow::Error::new(error).context(format!("cannot inspect {}", path.display())))
+        }
+    }
+}
+
+fn path_is_file(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(anyhow::Error::new(error).context(format!("cannot inspect {}", path.display())))
+        }
+    }
+}
+
+fn walk_error(error: ignore::Error) -> anyhow::Error {
+    use ignore::Error as WalkError;
+    match error {
+        WalkError::Partial(mut errors) if errors.len() == 1 => walk_error(errors.remove(0)),
+        WalkError::WithPath { path, err } => {
+            walk_error(*err).context(format!("cannot read {}", path.display()))
+        }
+        WalkError::WithLineNumber { err, .. } | WalkError::WithDepth { err, .. } => {
+            walk_error(*err)
+        }
+        WalkError::Io(error) => anyhow::Error::new(error),
+        other => anyhow::Error::msg(other.to_string()),
+    }
+}
+
 fn walk_java_sources(roots: &[PathBuf], threads: usize, out: &mut Vec<PathBuf>) -> Result<()> {
     let Some((first, rest)) = roots.split_first() else {
         return Ok(());
@@ -150,7 +185,7 @@ fn walk_java_sources(roots: &[PathBuf], threads: usize, out: &mut Vec<PathBuf>) 
         .add_custom_ignore_filename(".juxignore");
     walker.threads(worker_count(threads));
     let found = Mutex::new(Vec::<PathBuf>::new());
-    let errors = Mutex::new(Vec::<String>::new());
+    let errors = Mutex::new(Vec::<(String, anyhow::Error)>::new());
     walker.build_parallel().run(|| {
         let found = &found;
         let errors = &errors;
@@ -166,18 +201,22 @@ fn walk_java_sources(roots: &[PathBuf], threads: usize, out: &mut Vec<PathBuf>) 
                         .push(entry.path().to_owned());
                 }
                 Ok(_) => {}
-                Err(error) => errors
-                    .lock()
-                    .expect("check walk error lock poisoned")
-                    .push(error.to_string()),
+                Err(error) => {
+                    let error = walk_error(error);
+                    let sort_key = format!("{error:#}");
+                    errors
+                        .lock()
+                        .expect("check walk error lock poisoned")
+                        .push((sort_key, error));
+                }
             }
             WalkState::Continue
         })
     });
     let mut errors = errors.into_inner().expect("check walk error lock poisoned");
-    errors.sort();
-    if let Some(error) = errors.into_iter().next() {
-        bail!(error);
+    errors.sort_by_cached_key(|(sort_key, _)| sort_key.clone());
+    if let Some((_, error)) = errors.into_iter().next() {
+        return Err(error);
     }
     out.extend(found.into_inner().expect("check walk lock poisoned"));
     Ok(())
@@ -201,7 +240,8 @@ fn analyze(snapshot: &jux_sema::AnalysisSnapshot, file: &InputFile) -> CheckedFi
 }
 
 fn normalize_path(path: &Path) -> Result<(PathBuf, PathBuf)> {
-    let absolute = std::path::absolute(path)?;
+    let absolute =
+        std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
     let mut ancestor = absolute.as_path();
     let mut missing = Vec::new();
     loop {
@@ -222,7 +262,10 @@ fn normalize_path(path: &Path) -> Result<(PathBuf, PathBuf)> {
                     .parent()
                     .context("missing path has no existing ancestor")?;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(anyhow::Error::new(error)
+                    .context(format!("cannot inspect {}", ancestor.display())));
+            }
         }
     }
 }
@@ -268,17 +311,19 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
     } else {
         None
     };
-    let script_path =
-        args.lint
-            .stdin_filename
-            .as_ref()
-            .or_else(|| match args.lint.paths.as_slice() {
-                [path] if path.is_file() => Some(path),
-                _ => None,
-            });
+    let script_path = if let Some(path) = &args.lint.stdin_filename {
+        Some(path.as_path())
+    } else {
+        match args.lint.paths.as_slice() {
+            [path] if path_is_file(path)? => Some(path.as_path()),
+            _ => None,
+        }
+    };
     let disk_source = script_path
         .filter(|_| stdin_source.is_none())
-        .map(fs::read_to_string)
+        .map(|path| {
+            fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
+        })
         .transpose()?;
     let script_source = stdin_source.as_deref().or(disk_source.as_deref());
     let script = match script_source.zip(script_path) {
@@ -304,7 +349,7 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
         .or(args.lint.stdin_filename.as_ref())
         .map_or(Path::new("."), PathBuf::as_path);
     let (_, discovery_ancestor) = normalize_path(discovery)?;
-    let discovery = if discovery.exists() {
+    let discovery = if path_exists(discovery)? {
         discovery
     } else {
         &discovery_ancestor
@@ -387,8 +432,11 @@ fn create_host(
                 .build_cache_dir()
                 .join("check-scripts")
                 .join(jux_base::Digest::hash(source.as_bytes()).to_hex());
-            fs::create_dir_all(&root)?;
-            let _guard = jux_cache::FileLockGuard::acquire(root.with_extension("lock"))?;
+            fs::create_dir_all(&root)
+                .with_context(|| format!("cannot create {}", root.display()))?;
+            let lock = root.with_extension("lock");
+            let _guard = jux_cache::FileLockGuard::acquire(&lock)
+                .with_context(|| format!("cannot lock {}", lock.display()))?;
             Some(crate::run_cmd::script_dependencies(
                 &root,
                 &dirs,
@@ -529,16 +577,15 @@ fn collect_source_roots(args: &CheckArgs, model: &ProjectModel) -> Result<Source
     if matching.is_empty() {
         bail!("no matching project module");
     }
-    let context = model
-        .modules
-        .iter()
-        .flat_map(|m| {
-            m.source_roots
-                .iter()
-                .map(|r| model.workspace_root.join(&r.path))
-        })
-        .filter(|p| p.exists())
-        .collect();
+    let mut context = Vec::new();
+    for module in &model.modules {
+        for root in &module.source_roots {
+            let path = model.workspace_root.join(&root.path);
+            if path_exists(&path)? {
+                context.push(path);
+            }
+        }
+    }
     if args.lint.stdin_filename.is_some() {
         return Ok(SourceRoots {
             context,
@@ -549,15 +596,15 @@ fn collect_source_roots(args: &CheckArgs, model: &ProjectModel) -> Result<Source
         });
     }
     if args.lint.paths.is_empty() {
-        let selected_dirs = matching
-            .iter()
-            .flat_map(|m| {
-                m.source_roots
-                    .iter()
-                    .map(|r| model.workspace_root.join(&r.path))
-            })
-            .filter(|p| p.exists())
-            .collect();
+        let mut selected_dirs = Vec::new();
+        for module in &matching {
+            for root in &module.source_roots {
+                let path = model.workspace_root.join(&root.path);
+                if path_exists(&path)? {
+                    selected_dirs.push(path);
+                }
+            }
+        }
         return Ok(SourceRoots {
             context,
             selected_dirs,

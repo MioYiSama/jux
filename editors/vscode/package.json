@@ -1,13 +1,93 @@
 {
-  "name": "jux", "displayName": "jux Java", "description": "Java language support powered by jux", "version": "1.0.0", "publisher": "MioYiSama", "engines": { "vscode": "^1.85.0" },
-  "categories": ["Programming Languages"], "main": "./out/extension.js",
-  "capabilities": { "untrustedWorkspaces": { "supported": false, "description": "Starting a workspace language server requires a trusted workspace." } },
-  "activationEvents": ["onLanguage:java", "workspaceContains:jux.toml", "workspaceContains:jux-project.json", "workspaceContains:pom.xml", "workspaceContains:build.gradle", "workspaceContains:build.gradle.kts"],
-  "contributes": {
-    "commands": [{"command":"jux.restartServer","title":"jux: Restart Server"},{"command":"jux.syncProject","title":"jux: Sync Project"},{"command":"jux.showOutput","title":"jux: Show Output"}],
-    "configuration": {"title":"jux", "properties":{"jux.server.path":{"type":"string","default":"","description":"Path to the jux executable."}}}
+  "name": "jux",
+  "displayName": "Jux (The unified Java toolchain)",
+  "description": "Fast Java language support powered by jux — diagnostics, completions, hover, navigation, formatting, quick fixes, and snapshot-verified rename.",
+  "version": "1.2.0",
+  "publisher": "MioYiSama",
+  "license": "Apache-2.0",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#09090B",
+    "theme": "dark"
   },
-  "scripts": {"compile":"tsc -p ./", "check":"tsc --noEmit -p ./"},
-  "dependencies": {"vscode-languageclient":"^9.0.0"},
-  "devDependencies": {"@types/node":"^20.0.0","@types/vscode":"^1.85.0","typescript":"^5.0.0"}
+  "homepage": "https://jux.mioyi.net/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MioYiSama/jux.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/MioYiSama/jux/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "java",
+    "lsp",
+    "language-server",
+    "jux",
+    "maven",
+    "gradle",
+    "linter",
+    "formatter"
+  ],
+  "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Starting a workspace language server requires a trusted workspace."
+    }
+  },
+  "activationEvents": [
+    "onLanguage:java",
+    "workspaceContains:jux.toml",
+    "workspaceContains:jux-project.json",
+    "workspaceContains:pom.xml",
+    "workspaceContains:build.gradle",
+    "workspaceContains:build.gradle.kts"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "jux.restartServer",
+        "title": "jux: Restart Server"
+      },
+      {
+        "command": "jux.syncProject",
+        "title": "jux: Sync Project"
+      },
+      {
+        "command": "jux.showOutput",
+        "title": "jux: Show Output"
+      }
+    ],
+    "configuration": {
+      "title": "jux",
+      "properties": {
+        "jux.server.path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the jux executable. When empty, searches .jux/bin in workspace folders, PATH, ~/.local/bin, and ~/.jux/bin."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "check": "tsc --noEmit -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.0.0"
+  }
 }

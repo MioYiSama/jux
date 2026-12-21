@@ -87,6 +87,9 @@ macro_rules! rule {
 }
 macro_rules! semantic_rule {
     ($code:literal, $category:ident, $level:ident, $preset:expr, $summary:literal) => {
+        semantic_rule!($code, $category, $level, $preset, $summary, [])
+    };
+    ($code:literal, $category:ident, $level:ident, $preset:expr, $summary:literal, [$($check:literal),*]) => {
         RuleMeta {
             tier: RuleTier::Semantic,
             code: $code,
@@ -94,7 +97,7 @@ macro_rules! semantic_rule {
             default_level: RuleLevel::$level,
             min_preset: $preset,
             summary: $summary,
-            checkstyle_aliases: &[],
+            checkstyle_aliases: &[$($check),*],
             javac_lint_aliases: &[],
         }
     };
@@ -106,7 +109,8 @@ static RULES: &[RuleMeta] = &[
         Style,
         Warn,
         Some(Recommended),
-        "Unused import"
+        "Unused import",
+        ["UnusedImports"]
     ),
     semantic_rule!(
         "style/unused-local",

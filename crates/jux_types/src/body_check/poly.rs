@@ -183,6 +183,7 @@ impl Checker<'_> {
                 Value {
                     ty: super::members::read_type(ty).to_string(),
                     nullness: Nullness::Unspecified,
+                    definitely_null: false,
                     assigned: true,
                     explicit_nullable: false,
                     resource: false,

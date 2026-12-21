@@ -1,6 +1,7 @@
 use super::{child, fix, has_comment, is_type, method_name, text, tokens};
 use crate::context::{ImportKind, LintContext};
-use jux_diagnostics::Applicability;
+use jux_base::{Utf8Offset, Utf8Range};
+use jux_diagnostics::{Applicability, CodeFix};
 use jux_syntax::{SyntaxKind as K, SyntaxNode};
 
 pub(super) fn check(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
@@ -193,21 +194,147 @@ fn type_declaration(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     }
 }
 
-fn boolean_operand(expr: &SyntaxNode, source: &str, negate: bool) -> String {
-    let raw = text(expr, source);
-    if matches!(
-        expr.kind(),
-        K::NameExpr | K::FieldAccessExpr | K::CallExpr | K::ParenExpr
-    ) {
-        if negate {
-            format!("!{raw}")
-        } else {
-            raw.to_owned()
+const PREFIX_PRECEDENCE: u8 = 25;
+const POSTFIX_PRECEDENCE: u8 = 27;
+
+fn boolean_operand(expr: &SyntaxNode, source: &str, negate: bool) -> (String, u8) {
+    let mut inner = expr.clone();
+    while inner.kind() == K::ParenExpr {
+        let mut children = inner.children();
+        let Some(child) = children.next() else {
+            break;
+        };
+        if children.next().is_some() {
+            break;
         }
-    } else if negate {
-        format!("!({raw})")
+        inner = child;
+    }
+    let raw = text(&inner, source);
+    if negate {
+        let wrapped = expression_precedence(&inner) < PREFIX_PRECEDENCE;
+        let value = if wrapped {
+            format!("!({raw})")
+        } else {
+            format!("!{raw}")
+        };
+        (value, PREFIX_PRECEDENCE)
     } else {
-        format!("({raw})")
+        (raw.to_owned(), expression_precedence(&inner))
+    }
+}
+
+fn binary_precedence(node: &SyntaxNode) -> u8 {
+    node.child_tokens()
+        .find_map(|token| match token.kind() {
+            K::PipePipe => Some(5),
+            K::AmpAmp => Some(7),
+            K::Pipe => Some(9),
+            K::Caret => Some(11),
+            K::Amp => Some(13),
+            K::EqEq | K::BangEq => Some(15),
+            K::Lt | K::Gt | K::LtEq | K::GtEq => Some(17),
+            K::Shl | K::Shr | K::Ushr => Some(19),
+            K::Plus | K::Minus => Some(21),
+            K::Star | K::Slash | K::Percent => Some(23),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn expression_precedence(node: &SyntaxNode) -> u8 {
+    match node.kind() {
+        K::AssignExpr => 2,
+        K::LambdaExpr => 3,
+        K::TernaryExpr => 4,
+        K::BinaryExpr => binary_precedence(node),
+        K::InstanceofExpr => 17,
+        K::PrefixExpr | K::CastExpr => PREFIX_PRECEDENCE,
+        K::PostfixExpr
+        | K::FieldAccessExpr
+        | K::CallExpr
+        | K::ArrayAccessExpr
+        | K::MethodRefExpr
+        | K::TemplateExpr => POSTFIX_PRECEDENCE,
+        K::NameExpr
+        | K::LiteralExpr
+        | K::ThisExpr
+        | K::SuperExpr
+        | K::ClassLiteralExpr
+        | K::NewExpr
+        | K::NewArrayExpr
+        | K::ArrayInit
+        | K::SwitchExpr
+        | K::ParenExpr => 30,
+        _ => 0,
+    }
+}
+
+fn needs_outer_parens(node: &SyntaxNode, precedence: u8) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        K::ParenExpr
+        | K::ReturnStmt
+        | K::ThrowStmt
+        | K::YieldStmt
+        | K::AssertStmt
+        | K::ExprStmt
+        | K::VarDeclarator
+        | K::IfStmt
+        | K::WhileStmt
+        | K::DoWhileStmt
+        | K::ForStmt
+        | K::ForInit
+        | K::ForUpdate
+        | K::EnhancedForStmt
+        | K::SwitchStmt
+        | K::SwitchExpr
+        | K::SynchronizedStmt
+        | K::Resource
+        | K::LambdaExpr
+        | K::ArgList
+        | K::ArrayInit
+        | K::ArrayDim
+        | K::AnnotationElemPair
+        | K::AnnotationArrayInit
+        | K::AnnotationArgList
+        | K::DefaultValue
+        | K::SwitchRule => false,
+        K::BinaryExpr => {
+            let parent_precedence = binary_precedence(&parent);
+            let is_right = parent.children().nth(1).is_some_and(|child| child == *node);
+            if is_right {
+                precedence <= parent_precedence
+            } else {
+                precedence < parent_precedence
+            }
+        }
+        K::InstanceofExpr => precedence < 17,
+        K::PrefixExpr | K::CastExpr => precedence < PREFIX_PRECEDENCE,
+        K::PostfixExpr
+        | K::FieldAccessExpr
+        | K::CallExpr
+        | K::MethodRefExpr
+        | K::TemplateExpr
+        | K::ClassLiteralExpr
+        | K::NewExpr => precedence < POSTFIX_PRECEDENCE,
+        K::ArrayAccessExpr => {
+            let is_index = parent.children().nth(1).is_some_and(|child| child == *node);
+            !is_index && precedence < POSTFIX_PRECEDENCE
+        }
+        K::TernaryExpr => match parent.children().position(|child| child == *node) {
+            Some(0) => precedence <= 4,
+            Some(1) => false,
+            Some(2) => precedence < 3,
+            _ => true,
+        },
+        K::AssignExpr => {
+            let is_rhs = parent.children().nth(1).is_some_and(|child| child == *node);
+            !is_rhs
+        }
+        K::CaseLabelElem | K::Guard => precedence < 4,
+        _ => true,
     }
 }
 
@@ -224,9 +351,11 @@ fn boolean_return(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
             let b = text(&n, ctx.source);
             if matches!((a, b), ("true", "false") | ("false", "true")) {
                 let replacement = if a == "true" {
-                    format!("return {};", text(condition, ctx.source))
+                    let (value, _) = boolean_operand(condition, ctx.source, false);
+                    format!("return {value};")
                 } else {
-                    format!("return {};", boolean_operand(condition, ctx.source, true))
+                    let (value, _) = boolean_operand(condition, ctx.source, true);
+                    format!("return {value};")
                 };
                 let suggestion = if has_comment(node) {
                     None
@@ -275,6 +404,75 @@ fn console_output(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     }
 }
 
+fn removal_range(node: &SyntaxNode, source: &str) -> Utf8Range {
+    let text = node.text_range();
+    let start = text.start().as_usize();
+    let end = text.end().as_usize();
+    let Some(prefix) = source.get(..start) else {
+        return text;
+    };
+    let line_start = prefix.rfind(['\n', '\r']).map_or(0, |index| index + 1);
+    let bytes = source.as_bytes();
+    let mut remove_start = start;
+    while remove_start > line_start && matches!(bytes.get(remove_start - 1), Some(b' ' | b'\t')) {
+        remove_start -= 1;
+    }
+    let full_line = source
+        .get(line_start..remove_start)
+        .is_some_and(|prefix| prefix.trim().is_empty());
+    let full_end = node.full_range().end().as_usize();
+    let trailing = node
+        .last_token()
+        .map(|token| token.trailing_trivia())
+        .unwrap_or_default();
+    let newline = trailing
+        .iter()
+        .find(|piece| piece.kind() == K::Newline)
+        .map(|piece| piece.range().start().as_usize());
+    let comment = trailing
+        .iter()
+        .find(|piece| piece.kind().is_comment())
+        .map(|piece| piece.range().start().as_usize());
+    let remove_end = if full_line {
+        if newline.is_some() || full_end >= source.len() {
+            full_end
+        } else if let Some(comment) = comment {
+            comment
+        } else {
+            full_end
+        }
+    } else if let Some(newline) = newline {
+        newline
+    } else if full_end >= source.len() {
+        full_end
+    } else {
+        end
+    };
+    let delete_start = if full_line { line_start } else { remove_start };
+    match (
+        Utf8Offset::try_from_usize(delete_start),
+        Utf8Offset::try_from_usize(remove_end),
+    ) {
+        (Ok(start), Ok(end)) if start < end => Utf8Range::new(start, end),
+        _ => text,
+    }
+}
+
+fn removal_fix(
+    ctx: &LintContext<'_>,
+    node: &SyntaxNode,
+    title: &str,
+    applicability: Applicability,
+) -> CodeFix {
+    fix(
+        ctx,
+        removal_range(node, ctx.source),
+        "",
+        title,
+        applicability,
+    )
+}
+
 fn import(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     let Some(parent) = node.parent() else { return };
     let Some(name_node) = child(node, K::QualifiedName) else {
@@ -321,17 +519,8 @@ fn import(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
     let duplicate =
         ctx.is_enabled("style/duplicate-import") && !ctx.seen_imports.insert((kind, name.clone()));
     if duplicate {
-        let suggestion = if has_comment(node) {
-            None
-        } else {
-            Some(fix(
-                ctx,
-                node.text_range(),
-                "",
-                "Remove duplicate import",
-                Applicability::Safe,
-            ))
-        };
+        let suggestion = (!has_comment(node))
+            .then(|| removal_fix(ctx, node, "Remove duplicate import", Applicability::Safe));
         ctx.emit(
             "style/duplicate-import",
             node.text_range(),
@@ -350,10 +539,9 @@ fn import_type(parent: &SyntaxNode, node: &SyntaxNode, name: &str, ctx: &mut Lin
         && rest != "*"
     {
         let suggestion = (!has_comment(node)).then(|| {
-            fix(
+            removal_fix(
                 ctx,
-                node.text_range(),
-                "",
+                node,
                 "Remove import (may change name resolution)",
                 Applicability::Unsafe,
             )
@@ -375,10 +563,9 @@ fn import_type(parent: &SyntaxNode, node: &SyntaxNode, name: &str, ctx: &mut Lin
             .is_some_and(|(p, tail)| p == package && tail != "*")
         {
             let suggestion = (!has_comment(node)).then(|| {
-                fix(
+                removal_fix(
                     ctx,
-                    node.text_range(),
-                    "",
+                    node,
                     "Remove import (may change name resolution)",
                     Applicability::Unsafe,
                 )
@@ -562,10 +749,16 @@ fn boolean(node: &SyntaxNode, ctx: &mut LintContext<'_>) {
             .any(|trivia| trivia.kind().is_comment())
     });
     let suggestion = (!commented).then(|| {
+        let (value, precedence) = boolean_operand(expr, ctx.source, negate);
+        let replacement = if needs_outer_parens(node, precedence) {
+            format!("({value})")
+        } else {
+            value
+        };
         fix(
             ctx,
             node.text_range(),
-            boolean_operand(expr, ctx.source, negate),
+            replacement,
             "Simplify boolean comparison (may affect boxed values)",
             Applicability::Unsafe,
         )

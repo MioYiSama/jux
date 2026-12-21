@@ -1,5 +1,7 @@
 # CLI Reference
 
+The `clean`, `pack`, `explain`, and `migrate` commands display paths under the working directory as relative paths with `/` separators. `explain` shows Java modifiers alongside hexadecimal JVM flags. JSON retains the original paths and numeric flags.
+
 `jux` is a single executable with **21 top-level subcommands**, plus 8 subcommands under `jux jdk`. Run `jux --help` to list top-level commands and `jux <command> --help` for argument details. All subcommands support `--version`.
 
 ```text
@@ -13,7 +15,7 @@ jux add        Add a Maven dependency to the manifest
 jux remove     Remove a Maven dependency from the manifest
 jux lock       Generate or verify the Workspace lockfile
 jux sync       Resolve dependencies from the lockfile and populate the cache
-jux tree       Display ordered dependency paths for each module
+jux tree       Display the dependency tree for each module
 jux clean      Remove managed build outputs
 jux pack       Compile and package as a thin JAR
 jux fmt        Format Java source files (zero JVM, preserves comments)
@@ -111,7 +113,7 @@ Ensures that artifacts locked in `jux.lock` are downloaded, verified via SHA-256
 jux tree [-p <PACKAGE>] [--scope <compile|runtime|test-compile|test-runtime|processor>]
 ```
 
-Displays the ordered search-path entries from the lockfile for each module and the selected scope (module ID per line, followed by each entry indented by two spaces). `--scope` defaults to `compile`; `test` is an alias for `test-runtime`. Requires the lockfile to exist and be fresh.
+Shows a dependency tree per module for the selected scope. Direct dependencies appear under the module, with transitive dependencies nested below them. `(*)` marks a repeated subtree or cycle. A module with no dependencies appears on its own. `--scope` defaults to `compile`; `test` is an alias for `test-runtime`. Requires the lockfile to exist and be fresh.
 
 ### `jux clean`
 

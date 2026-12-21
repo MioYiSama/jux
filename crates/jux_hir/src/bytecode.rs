@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use jux_classfile::attributes::{Annotation, Attributes, ConstantValue, ElementValue};
-use jux_classfile::classfile::{BytecodeClassDef, ClassFlavor, Member, decode_class};
+use jux_classfile::classfile::{AccessTarget, BytecodeClassDef, ClassFlavor, Member, decode_class};
 use jux_classfile::dir::ClassDirReader;
 use jux_classfile::platform::{
     InvisibilityReason, PlatformCatalog, PlatformLookup, is_jdk_or_sun_package,
@@ -498,10 +498,8 @@ fn convert_class(class: &BytecodeClassDef<'_>) -> TypeDeclShape {
         .unwrap_or_else(|| class.name.rsplit('/').next().unwrap_or(&class.name));
     let mut shape = TypeDeclShape {
         name: simple_name.to_owned(),
-        modifiers: modifiers(
-            member.map_or(class.access_flags, |entry| entry.access_flags),
-            false,
-        ),
+        modifiers: AccessTarget::Class
+            .modifiers(member.map_or(class.access_flags, |entry| entry.access_flags)),
         annotations: annotations(&class.attributes),
         type_annotations: type_annotations(&class.attributes),
         kind: match class.flavor {
@@ -581,7 +579,7 @@ fn convert_field(field: &Member<'_>) -> FieldDeclShape {
     FieldDeclShape {
         name: field.name.to_string(),
         ty: field_type(&field.descriptor, &field.attributes),
-        modifiers: modifiers(field.access_flags, false),
+        modifiers: AccessTarget::Field.modifiers(field.access_flags),
         annotations: annotations(&field.attributes),
         constant: field.attributes.constant_value.as_ref().map(constant),
         type_annotations: type_annotations(&field.attributes),
@@ -663,7 +661,7 @@ fn convert_method(method: &Member<'_>, owner: &str) -> MethodDeclShape {
         },
         return_type: if constructor { String::new() } else { result },
         params,
-        modifiers: modifiers(method.access_flags, true),
+        modifiers: AccessTarget::Method.modifiers(method.access_flags),
         annotations: annotations(&method.attributes),
         type_params,
         throws,
@@ -762,38 +760,6 @@ fn annotation(value: &Annotation<'_>) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("@{name}({elements})")
-}
-fn modifiers(flags: u16, method: bool) -> String {
-    let mut words = Vec::new();
-    for (bit, word) in [
-        (0x0001, "public"),
-        (0x0002, "private"),
-        (0x0004, "protected"),
-        (0x0008, "static"),
-        (0x0010, "final"),
-        (0x0400, "abstract"),
-        (0x0800, "strictfp"),
-    ] {
-        if flags & bit != 0 {
-            words.push(word);
-        }
-    }
-    if method && flags & 0x0020 != 0 {
-        words.push("synchronized");
-    }
-    if method && flags & 0x0040 != 0 {
-        words.push("bridge");
-    }
-    if method && flags & 0x0100 != 0 {
-        words.push("native");
-    }
-    if !method && flags & 0x0040 != 0 {
-        words.push("volatile");
-    }
-    if !method && flags & 0x0080 != 0 {
-        words.push("transient");
-    }
-    words.join(" ")
 }
 fn field_type(descriptor: &str, attributes: &Attributes<'_>) -> String {
     if let Some(signature) = &attributes.signature

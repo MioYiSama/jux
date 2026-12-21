@@ -245,6 +245,59 @@ fn exported_slots_keep_physical_identity() {
 }
 
 #[test]
+fn gradle_sync_attaches_only_published_sources() {
+    let _gradle = GRADLE_GATE.lock().expect("Gradle gate lock poisoned");
+    let temp = tempfile::tempdir().expect("temporary project");
+    let root = temp.path();
+    put(root, "settings.gradle", "rootProject.name = 'gate'\n");
+    put(
+        root,
+        "build.gradle",
+        "plugins { id 'java' }\nrepositories { maven { url = uri('repo') } }\n\
+         dependencies { implementation 'gate:lib:1'; testImplementation 'gate:other:1' }\n",
+    );
+    put(root, "src/main/java/App.java", "class App {}\n");
+    put(root, "src/test/java/AppTest.java", "class AppTest {}\n");
+    for name in ["lib", "other"] {
+        let base = format!("repo/gate/{name}/1/{name}-1");
+        put(
+            root,
+            &format!("{base}.pom"),
+            &format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>gate</groupId><artifactId>{name}</artifactId><version>1</version></project>"
+            ),
+        );
+        let jar = fs::File::create(root.join(format!("{base}.jar"))).expect("binary jar");
+        zip::ZipWriter::new(jar).finish().expect("finish jar");
+    }
+    let source = root.join("repo/gate/lib/1/lib-1-sources.jar");
+    let mut jar = zip::ZipWriter::new(fs::File::create(&source).expect("source jar"));
+    jar.start_file("gate/Lib.java", zip::write::SimpleFileOptions::default())
+        .expect("source entry");
+    std::io::Write::write_all(&mut jar, b"package gate; public class Lib {}")
+        .expect("write source");
+    jar.finish().expect("finish source jar");
+    let model = sync(root, None).expect("real Gradle export succeeds");
+    let module = &model.modules[0];
+    let archives = jux_project::workspace_layout::source_archives(&model);
+    let test = module.test_compilation.as_ref().expect("test compilation");
+    let entries = test.ordered_classpath.as_ref().expect("test classpath");
+    let paths = jux_project::workspace_layout::paths(entries);
+    let binary = |name: &str| {
+        paths
+            .iter()
+            .find(|p| p.ends_with(name))
+            .expect("dependency")
+    };
+    assert_eq!(
+        fs::read(&archives[binary("lib-1.jar")]).expect("attached sources"),
+        fs::read(source).expect("published sources")
+    );
+    assert!(!archives.contains_key(binary("other-1.jar")));
+    assert!(!paths.iter().any(|p| p.ends_with("lib-1-sources.jar")));
+}
+
+#[test]
 fn gradle_sync_keeps_interleaved_project_and_file_dependencies() {
     let _gradle = GRADLE_GATE.lock().expect("Gradle gate lock poisoned");
     let temp = tempfile::tempdir().expect("temporary project");

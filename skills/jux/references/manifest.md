@@ -136,7 +136,7 @@ Never put `username`, `password`, `token`, or `user:pass@` in `url`. Maven Centr
 
 ## `[fmt]` (top-level only)
 
-Unlisted keys in `[fmt]` are currently ignored (unlike other tables).
+Use only the keys below. The formatter rejects unknown keys such as `line_width`; use `line-width`.
 
 | Key | Type | Default |
 | :--- | :--- | :--- |

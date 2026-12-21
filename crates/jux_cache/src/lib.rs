@@ -17,5 +17,5 @@ pub use cas::CasStore;
 pub use link::materialize_executable_link;
 pub use lock::{FileLockGuard, with_single_flight};
 pub use modulepath::materialize_modulepath_jar;
-pub use paths::JuxDirs;
+pub use paths::{JuxDirs, io_error_with_path};
 pub use staging::StagingDir;

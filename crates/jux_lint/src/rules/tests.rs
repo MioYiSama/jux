@@ -790,15 +790,39 @@ fn boolean_literal_comparisons_simplify_without_rewriting_user_parentheses() {
         ),
         (
             "class A { boolean f(boolean a, boolean b) { return (a && b) == true; } }",
-            "class A { boolean f(boolean a, boolean b) { return (a && b); } }",
+            "class A { boolean f(boolean a, boolean b) { return a && b; } }",
         ),
         (
             "class A { boolean f(boolean flag) { return !flag == true; } }",
-            "class A { boolean f(boolean flag) { return (!flag); } }",
+            "class A { boolean f(boolean flag) { return !flag; } }",
         ),
         (
             "class A { boolean f(boolean flag) { return (flag) == false; } }",
-            "class A { boolean f(boolean flag) { return !(flag); } }",
+            "class A { boolean f(boolean flag) { return !flag; } }",
+        ),
+        (
+            "class A { boolean b = (arr.length == 2) == true; }",
+            "class A { boolean b = arr.length == 2; }",
+        ),
+        (
+            "class A { boolean b = (arr.length == 2) == false; }",
+            "class A { boolean b = !(arr.length == 2); }",
+        ),
+        (
+            "class A { boolean f(boolean a, boolean c) { return (a || c) == true && c; } }",
+            "class A { boolean f(boolean a, boolean c) { return (a || c) && c; } }",
+        ),
+        (
+            "class A { boolean f(boolean a, boolean c) { return c && (a || c) == true; } }",
+            "class A { boolean f(boolean a, boolean c) { return c && (a || c); } }",
+        ),
+        (
+            "class A { boolean f(boolean a, int x, int y) { return a && (x == y) == true; } }",
+            "class A { boolean f(boolean a, int x, int y) { return a && x == y; } }",
+        ),
+        (
+            "class A {\n    boolean b = (arr.length == 2) == true; // keep\n}\n",
+            "class A {\n    boolean b = arr.length == 2; // keep\n}\n",
         ),
         (
             "class A { boolean f(boolean flag) { if (flag == true) {} return flag; } }",
@@ -845,6 +869,7 @@ fn boolean_literal_comparisons_simplify_without_rewriting_user_parentheses() {
 
     for comments in [
         "class A { boolean f(boolean flag) { return flag /* keep */ == true; } }",
+        "class A { boolean b = (arr.length /* keep */ == 2) == true; }",
         "class A { boolean f(boolean flag) { if (flag /* keep */) return true; else return false; } }",
     ] {
         let result = fix(comments, FixPolicy::IncludeUnsafe);
@@ -888,7 +913,7 @@ fn boolean_return_simplifies_with_direct_returns_and_shared_negation() {
         ),
         (
             "class A { boolean f(boolean flag) { if ((flag)) return false; else return true; } }",
-            "class A { boolean f(boolean flag) { return !(flag); } }",
+            "class A { boolean f(boolean flag) { return !flag; } }",
         ),
     ];
     for (source, expected) in cases {

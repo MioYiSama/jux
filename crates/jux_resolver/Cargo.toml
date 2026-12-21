@@ -11,10 +11,8 @@ jux_cache.workspace = true
 jux_manifest.workspace = true
 jux_maven.workspace = true
 pubgrub.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

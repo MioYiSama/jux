@@ -7,8 +7,9 @@ mod workspace;
 
 pub use lockfile::{LockArtifact, LockModule, LockPackage, Lockfile};
 pub use manifest::{
-    Compile, Dependency, Manifest, Package, Repository, ResolutionProfile, Sources, Task, Test,
-    Toolchain, Workspace, has_project_or_workspace_manifest,
+    Compile, Dependency, Manifest, Package, Repository, RepositoryUrlError, ResolutionProfile,
+    Sources, Task, Test, Toolchain, Workspace, has_project_or_workspace_manifest,
+    repository_transport_allowed, validate_repository_url,
 };
 pub use script::ScriptHeader;
 pub use workspace::{LoadedWorkspace, WorkspaceModule};

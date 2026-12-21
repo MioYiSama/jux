@@ -61,11 +61,17 @@ pub(crate) fn discover_build(path: &Path, jdk: Option<&str>) -> Result<ProjectMo
     from_build_files(start, jdk)
 }
 
+fn read_text(path: &Path) -> Result<String, ProjectError> {
+    fs::read_to_string(path).map_err(|error| {
+        ProjectError::Io(jux_cache::io_error_with_path("cannot read", path, error))
+    })
+}
+
 fn from_build_files(start: &Path, jdk: Option<&str>) -> Result<ProjectModel, ProjectError> {
     for root in start.ancestors() {
         let manifest = root.join("jux.toml");
         if manifest.is_file() {
-            let text = fs::read_to_string(&manifest)?;
+            let text = read_text(&manifest)?;
             if jux_manifest::has_project_or_workspace_manifest(&text).map_err(|error| {
                 ProjectError::InvalidModel(format!("{}: {error}", manifest.display()))
             })? {
@@ -346,7 +352,7 @@ fn maven_reactor_root(root: &Path) -> Result<PathBuf, ProjectError> {
         if !pom.is_file() {
             continue;
         }
-        let xml = parse_xml(&fs::read_to_string(pom)?)?;
+        let xml = parse_xml(&read_text(&pom)?)?;
         let matches = xml
             .child("project")
             .and_then(|p| p.child("modules"))
@@ -379,7 +385,7 @@ fn discover_maven(
     }
     visited.push(root.clone());
     let pom = root.join("pom.xml");
-    let text = fs::read_to_string(&pom)?;
+    let text = read_text(&pom)?;
     let xml = parse_xml(&text)?;
     let project = xml
         .child("project")
@@ -649,7 +655,7 @@ fn discover_gradle(model: &mut ProjectModel, root: &Path) -> Result<(), ProjectE
     .find(|p| p.is_file());
     let mut modules = vec![(":".to_owned(), root.to_path_buf())];
     if let Some(settings) = settings {
-        let text = fs::read_to_string(&settings)?;
+        let text = read_text(&settings)?;
         if text.contains("projectDir")
             || text.contains("includeBuild")
             || text
@@ -667,7 +673,7 @@ fn discover_gradle(model: &mut ProjectModel, root: &Path) -> Result<(), ProjectE
             .into_iter()
             .find(|p| p.is_file())
         {
-            let text = fs::read_to_string(&file)?;
+            let text = read_text(&file)?;
             if text.contains("dependencies") {
                 model.completeness.add_gap(ModelGap {
                     kind: ModelGapKind::ExternalDependencies,

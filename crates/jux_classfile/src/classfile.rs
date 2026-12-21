@@ -31,6 +31,52 @@ pub enum ClassfileError {
     #[error(transparent)]
     Archive(#[from] crate::zip_index::ArchiveError),
 }
+/// Declaration whose flags are interpreted under JVMS §4.1, §4.5 or §4.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessTarget {
+    /// A class or an `InnerClasses` entry.
+    Class,
+    /// A field declaration.
+    Field,
+    /// A method or constructor declaration.
+    Method,
+}
+
+impl AccessTarget {
+    /// Renders declaration modifiers, excluding VM-only class flags such as `ACC_SUPER`.
+    pub fn modifiers(self, flags: u16) -> String {
+        let mut result = String::new();
+        let mut add = |bit, word: &str| {
+            if flags & bit != 0 {
+                if !result.is_empty() {
+                    result.push(' ');
+                }
+                result.push_str(word);
+            }
+        };
+        add(0x0001, "public");
+        add(0x0002, "private");
+        add(0x0004, "protected");
+        add(0x0008, "static");
+        add(0x0010, "final");
+        add(0x0400, "abstract");
+        match self {
+            Self::Class => (),
+            Self::Field => {
+                add(0x0040, "volatile");
+                add(0x0080, "transient");
+            }
+            Self::Method => {
+                add(0x0800, "strictfp");
+                add(0x0020, "synchronized");
+                add(0x0040, "bridge");
+                add(0x0100, "native");
+            }
+        }
+        result
+    }
+}
+
 /// Classification of a decoded class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClassFlavor {

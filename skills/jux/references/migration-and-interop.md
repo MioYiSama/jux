@@ -55,7 +55,8 @@ jux migrate --from checkstyle config/checkstyle.xml \
 - Strips trailing `Check` suffix and matches Checkstyle aliases; threshold attributes (`max`) map on complexity rules.
 - Reports to stderr (does *not* fail exit code 0):
   - `handled by jux fmt: <module>` (layout rules like `LineLength`, `WhitespaceAround`, `LeftCurly`, `RightCurly`, `NewlineAtEndOfFile`, etc.)
-  - `not migrated: <module>` (unrecognized rules, extra unrepresentable attributes, or semantic rules without aliases such as `UnusedImports`).
+  - `not migrated: <module>` (unrecognized rules, extra unrepresentable attributes, or semantic rules without aliases).
+- `UnusedImports` maps to `style/unused-import`. Run `jux check` to include semantic rules.
 - EditorConfig mapping (precedence: existing `jux.toml` > Checkstyle > `.editorconfig`): `indent_style`, `indent_size`/`tab_width`, `max_line_length`, `end_of_line`.
 - If CI still expects Checkstyle XML or SARIF, emit them with `jux lint --format checkstyle` / `--format sarif`.
 

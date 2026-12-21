@@ -508,6 +508,29 @@ preview = true
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn jdk_list_reports_unreadable_store_with_path_and_reason() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let jdks = fixture.home.join("jdks");
+    fs::create_dir_all(&jdks).expect("create JDK store");
+    fs::set_permissions(&jdks, fs::Permissions::from_mode(0o000)).expect("restrict JDK store");
+    let output = fixture.jdk(&["list"]);
+    fs::set_permissions(&jdks, fs::Permissions::from_mode(0o755)).expect("restore JDK store");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&jdks.display().to_string()),
+        "missing JDK store path in {stderr:?}"
+    );
+    assert!(
+        stderr.contains("Permission denied"),
+        "missing OS reason in {stderr:?}"
+    );
+}
+
 #[test]
 fn proxy_resolves_roaming_or_xdg_config_from_separate_data_directory() {
     let fixture = Fixture::new();

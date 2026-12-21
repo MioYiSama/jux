@@ -1188,6 +1188,187 @@ class App {
 }
 
 #[test]
+fn fmt_rejects_workspace_fmt_with_same_hint_as_manifest_validation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let java = root.join("App.java");
+    let messy = "class App{int x=1;}\n";
+    fs::write(&java, messy).expect("write App.java");
+    fs::write(
+        root.join("jux.toml"),
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.fmt]\nline-width = 80\n",
+    )
+    .expect("write workspace fmt config");
+
+    let run = |args: &[&str]| {
+        Command::new(JUX_BIN)
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("run jux fmt")
+    };
+
+    for args in [
+        vec!["fmt", "--check"],
+        vec!["fmt", "--check", "App.java"],
+        vec!["fmt", "--diff"],
+    ] {
+        let out = run(args.as_slice());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "workspace.fmt must be rejected for {args:?}; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("workspace.fmt: unknown manifest key"),
+            "missing unknown-key diagnostic for {args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("hint: use top-level [fmt] or .editorconfig"),
+            "missing workspace.fmt hint for {args:?}: {stderr}"
+        );
+    }
+
+    // Explicit `--config` files go through the same validation.
+    let explicit = root.join("format.toml");
+    fs::write(&explicit, "[workspace.fmt]\nline-width = 80\n").expect("write explicit config");
+    let out = Command::new(JUX_BIN)
+        .args(["fmt", "--check", "--config"])
+        .arg(&explicit)
+        .arg(&java)
+        .current_dir(root)
+        .output()
+        .expect("run jux fmt --config");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "explicit workspace.fmt config must exit 2; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("workspace.fmt: unknown manifest key"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("hint: use top-level [fmt] or .editorconfig"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&java).expect("read App.java"), messy);
+}
+
+#[test]
+fn fmt_check_validates_config_when_directory_has_no_java_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    fs::write(root.join("jux.toml"), "[workspace.fmt]\nline-width = 80\n").expect("write config");
+
+    let out = Command::new(JUX_BIN)
+        .args(["fmt", "--check"])
+        .current_dir(root)
+        .output()
+        .expect("run jux fmt --check");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "invalid config must fail even without Java files; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("workspace.fmt: unknown manifest key"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("hint: use top-level [fmt] or .editorconfig"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn fmt_rejects_unknown_fmt_keys_with_kebab_case_suggestion() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let java = root.join("App.java");
+    fs::write(&java, "class App{int x=1;}\n").expect("write App.java");
+    fs::write(root.join("jux.toml"), "[fmt]\nline_width = 88\n").expect("write unknown fmt config");
+
+    let out = Command::new(JUX_BIN)
+        .args(["fmt", "--check", "App.java"])
+        .current_dir(root)
+        .output()
+        .expect("run jux fmt --check");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unknown fmt key must exit 2; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unknown formatting option `line_width`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("did you mean `line-width`?"), "{stderr}");
+
+    let explicit = root.join("format.toml");
+    fs::write(&explicit, "[fmt]\nindent_width = 2\n").expect("write explicit config");
+    let out = Command::new(JUX_BIN)
+        .args(["fmt", "--check", "--config"])
+        .arg(&explicit)
+        .arg(&java)
+        .current_dir(root)
+        .output()
+        .expect("run jux fmt --config");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("did you mean `indent-width`?"), "{stderr}");
+}
+
+#[test]
+fn fmt_accepts_all_documented_fmt_options() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let java = root.join("App.java");
+    let messy = "class App{int x=1;}\n";
+    fs::write(&java, messy).expect("write App.java");
+    fs::write(
+        root.join("jux.toml"),
+        "[other]\nvalue = 42\n\n[fmt]\nstyle = \"standard\"\nline-width = 88\nindent-width = 3\ncontinuation-indent-width = 5\nindent-style = \"tabs\"\nline-ending = \"lf\"\nimport-order = [\"java\", \"*\", \"static\"]\n",
+    )
+    .expect("write supported fmt config");
+
+    let out = Command::new(JUX_BIN)
+        .args(["fmt", "--check", "App.java"])
+        .current_dir(root)
+        .output()
+        .expect("run jux fmt --check");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "supported fmt options must not be rejected; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("error:"),
+        "supported config must not report config errors: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&java).expect("read App.java"),
+        messy,
+        "check mode must remain read-only even with a valid config"
+    );
+}
+
+#[test]
 fn cli_trace_chrome_emits_valid_perfetto_json() {
     let tmp = TempDir::new().expect("tempdir");
     let file = tmp.path().join("Hello.java");
@@ -1337,16 +1518,21 @@ fn fmt_paths_are_cwd_relative_and_keep_outside_prefixes() {
         "Would reformat: ../src/Scratch.java"
     );
     let normalized_abs = abs.replace('\\', "/");
+    let header_abs = normalized_abs.trim_start_matches('/');
     let absolute_diff = run_in(&work, &["fmt".to_owned(), "--diff".to_owned(), abs.clone()]);
     assert_eq!(absolute_diff.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&absolute_diff.stdout);
     assert!(
-        stdout.contains(&format!("--- a/{normalized_abs}")),
-        "outside-cwd diff must keep the full prefix: {stdout}"
+        stdout.contains(&format!("--- a/{header_abs}")),
+        "outside-cwd diff must keep the normalized prefix without a doubled slash: {stdout}"
     );
     assert!(
-        stdout.contains(&format!("+++ b/{normalized_abs}")),
-        "outside-cwd diff must keep the full prefix: {stdout}"
+        stdout.contains(&format!("+++ b/{header_abs}")),
+        "outside-cwd diff must keep the normalized prefix without a doubled slash: {stdout}"
+    );
+    assert!(
+        !stdout.contains("--- a//") && !stdout.contains("+++ b//"),
+        "outside-cwd diff headers must not contain doubled slashes: {stdout}"
     );
     let relative_diff = run_in(
         &work,

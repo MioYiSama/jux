@@ -25,7 +25,14 @@ pub(super) fn format_assign_expr<'a>(
             }
             SyntaxElement::Node(n) if after_op => {
                 after_op = false;
-                let rhs = ctx.format_node(&n);
+                let rhs = if n.kind() == SyntaxKind::BinaryExpr {
+                    // The assignment already contributes a continuation indent; keep
+                    // chained binary continuations aligned with that indent instead of
+                    // nesting a second continuation level.
+                    format_binary_expr_aligned(ctx, &n)
+                } else {
+                    ctx.format_node(&n)
+                };
                 if matches!(
                     n.kind(),
                     SyntaxKind::LambdaExpr | SyntaxKind::SwitchExpr | SyntaxKind::ArrayInit
@@ -93,6 +100,9 @@ pub(super) fn format_ternary_expr<'a>(
             other if !seen_question => {
                 cond_doc = ctx.b.concat([cond_doc, ctx.element(&other)]);
             }
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::BinaryExpr => {
+                rest_parts.push(format_binary_expr_aligned(ctx, &n));
+            }
             other => {
                 rest_parts.push(ctx.element(&other));
             }
@@ -110,13 +120,39 @@ pub(super) fn format_binary_expr<'a>(
     ctx: &mut FormatContext<'a, '_>,
     node: &SyntaxNode,
 ) -> Doc<'a> {
+    let (head_doc, tail_doc) = flatten_binary_parts(ctx, node);
+    ctx.b.group(
+        ctx.b
+            .concat([head_doc, ctx.b.continuation_indent(tail_doc)]),
+    )
+}
+
+/// Formats a binary expression whose enclosing container already supplies a
+/// continuation indent (assignment RHS, call argument, ternary branch, lambda body,
+/// parenthesized expression, or switch rule). Its operator continuations align with
+/// the first operand's line instead of adding a second continuation indent level.
+pub(super) fn format_binary_expr_aligned<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> Doc<'a> {
+    // Callers invoke this directly rather than through `format_node`, so honor
+    // `@formatter:off` protection exactly like the general node dispatcher.
+    let text_range = node.text_range();
+    if !text_range.is_empty() && ctx.is_entirely_protected(text_range) {
+        return ctx.format_verbatim_node(node);
+    }
+    let (head_doc, tail_doc) = flatten_binary_parts(ctx, node);
+    ctx.b.group(ctx.b.concat([head_doc, tail_doc]))
+}
+
+fn flatten_binary_parts<'a>(
+    ctx: &mut FormatContext<'a, '_>,
+    node: &SyntaxNode,
+) -> (Doc<'a>, Doc<'a>) {
     let mut head_doc = ctx.b.empty();
     let mut tail_parts: Vec<Doc<'a>> = Vec::new();
     flatten_binary(ctx, node, &mut head_doc, &mut tail_parts, true);
-    ctx.b.group(ctx.b.concat([
-        head_doc,
-        ctx.b.continuation_indent(ctx.b.concat(tail_parts)),
-    ]))
+    (head_doc, ctx.b.concat(tail_parts))
 }
 
 fn flatten_binary<'a>(
@@ -170,18 +206,28 @@ fn flatten_binary<'a>(
 }
 
 fn same_binary_group(node: &SyntaxNode, op: SyntaxKind) -> bool {
+    let group = binary_group_id(op);
     let Some(inner_op) = node.child_tokens().next().map(|t| t.kind()) else {
         return false;
     };
-    binary_group_id(inner_op) == binary_group_id(op)
+    group != 0 && binary_group_id(inner_op) == group
 }
 
+/// Maps binary operators to their Java precedence level (higher binds tighter) so
+/// only operators in the same precedence group are flattened into one flat chain.
+/// Distinct precedence levels stay nested and keep their grouping visible.
 const fn binary_group_id(kind: SyntaxKind) -> u8 {
     match kind {
-        SyntaxKind::PipePipe => 1,
-        SyntaxKind::AmpAmp => 2,
-        SyntaxKind::Plus | SyntaxKind::Minus => 3,
-        SyntaxKind::Star | SyntaxKind::Slash | SyntaxKind::Percent => 4,
+        SyntaxKind::Star | SyntaxKind::Slash | SyntaxKind::Percent => 1,
+        SyntaxKind::Plus | SyntaxKind::Minus => 2,
+        SyntaxKind::Shl | SyntaxKind::Shr | SyntaxKind::Ushr => 3,
+        SyntaxKind::Lt | SyntaxKind::LtEq | SyntaxKind::Gt | SyntaxKind::GtEq => 4,
+        SyntaxKind::EqEq | SyntaxKind::BangEq => 5,
+        SyntaxKind::Amp => 6,
+        SyntaxKind::Caret => 7,
+        SyntaxKind::Pipe => 8,
+        SyntaxKind::AmpAmp => 9,
+        SyntaxKind::PipePipe => 10,
         _ => 0,
     }
 }
@@ -291,27 +337,38 @@ pub(super) fn format_cast_expr<'a>(ctx: &mut FormatContext<'a, '_>, node: &Synta
 
 /// Formats `(expr)`.
 pub(super) fn format_paren_expr<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
-    let mut open = ctx.b.empty();
-    let mut close = ctx.b.empty();
-    let mut inner = Vec::new();
+    let mut open_tok: Option<SyntaxToken> = None;
+    let mut close_tok: Option<SyntaxToken> = None;
+    let mut inner_elems = Vec::new();
 
     for elem in node.children_with_tokens() {
         match elem {
-            SyntaxElement::Token(t) if t.kind() == SyntaxKind::LParen && open.is_empty() => {
-                open = ctx.token(&t);
+            SyntaxElement::Token(t) if t.kind() == SyntaxKind::LParen && open_tok.is_none() => {
+                open_tok = Some(t);
             }
             SyntaxElement::Token(t) if t.kind() == SyntaxKind::RParen => {
-                close = ctx.token(&t);
+                close_tok = Some(t);
             }
-            other => inner.push(ctx.element(&other)),
+            other => inner_elems.push(other),
         }
     }
+
+    let open = open_tok.as_ref().map_or(Doc::Empty, |t| ctx.token(t));
+    let inner_doc = if inner_elems.len() == 1
+        && let SyntaxElement::Node(n) = &inner_elems[0]
+        && n.kind() == SyntaxKind::BinaryExpr
+    {
+        format_binary_expr_aligned(ctx, n)
+    } else {
+        ctx.b.concat(inner_elems.iter().map(|e| ctx.element(e)))
+    };
+    let close = close_tok.as_ref().map_or(Doc::Empty, |t| ctx.token(t));
 
     ctx.b.group(
         ctx.b.concat([
             open,
             ctx.b
-                .continuation_indent(ctx.b.concat([ctx.b.soft_line(), ctx.b.concat(inner)])),
+                .continuation_indent(ctx.b.concat([ctx.b.soft_line(), inner_doc])),
             ctx.b.soft_line(),
             close,
         ]),
@@ -587,7 +644,7 @@ fn format_call_expr_direct<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNod
 
 /// Formats `(arg1, arg2, ...)` invocation argument list.
 pub(super) fn format_arg_list<'a>(ctx: &mut FormatContext<'a, '_>, node: &SyntaxNode) -> Doc<'a> {
-    ctx.format_delimited_comma_list(node, SyntaxKind::LParen, SyntaxKind::RParen, false)
+    ctx.format_call_arg_list(node)
 }
 
 /// Formats `arr[index]`.
@@ -839,11 +896,14 @@ pub(super) fn format_lambda_expr<'a>(
                     parts.push(ctx.b.space());
                     parts.push(ctx.format_node(&n));
                 } else {
+                    let body = if n.kind() == SyntaxKind::BinaryExpr {
+                        format_binary_expr_aligned(ctx, &n)
+                    } else {
+                        ctx.format_node(&n)
+                    };
                     parts.push(
-                        ctx.b.continuation_indent(
-                            ctx.b
-                                .concat([ctx.b.soft_line_or_space(), ctx.format_node(&n)]),
-                        ),
+                        ctx.b
+                            .continuation_indent(ctx.b.concat([ctx.b.soft_line_or_space(), body])),
                     );
                 }
             }

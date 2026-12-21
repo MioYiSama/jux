@@ -9,7 +9,7 @@
   `package`、`workspace`、`toolchain`、`compile`、`sources`、`dependencies`、`provided-dependencies`、`runtime-dependencies`、`test-dependencies`、`boms`、`annotation-processors`、`test`、`tasks`、`repositories`、`fmt`、`lint`。
 
 - 各结构表（`package`、`toolchain`、`compile`、`sources`、`test`、`tasks.*`、`repositories`、`workspace` 及所有依赖表）执行严格白名单校验；未知键报错 `...: unknown manifest key`。
-- `[fmt]` 与 `[lint]` 在顶层必须是表。`[lint]` 的内容由 `jux_lint` 解析并严格拒绝未知键；`[fmt]` 的内容由 `jux_fmt` 解析，未识别的键当前被忽略。清单层将二者视为工具自有配置（不递归校验其内容）。拒绝 `[workspace.fmt]` 时会在未知键错误后追加 `hint: use top-level [fmt] or .editorconfig`。
+- `[fmt]` 与 `[lint]` 在顶层必须是表。`[lint]` 的内容由 `jux_lint` 解析并严格拒绝未知键；`[fmt]` 由格式化工具校验，遇到未知键会报错。清单层将二者视为工具自有配置（不递归校验其内容）。拒绝 `[workspace.fmt]` 时会在未知键错误后追加 `hint: use top-level [fmt] or .editorconfig`。
 - 项目被静态发现识别为原生项目或 Workspace 的条件：存在 `[package]` 表，或存在包含 `members` 键的 `[workspace]` 表（`has_project_or_workspace_manifest`）；Workspace 根清单可以同时声明 `[package]`（根目录自身也是模块）。
 - Workspace 内所有模块 ID（`group:name`，省略 `group` 时为 `name`）必须唯一。
 - `repositories` 中拒绝 `username`、`password`、`token` 键及 URL 中的 `user:pass@host` userinfo；错误消息不会回显凭证。
@@ -281,7 +281,7 @@ env = { CI = "1" }
 
 ## `[fmt]`
 
-只支持顶层表（`[workspace.fmt]` 推迟到 post-1.0）。当前解析器读取以下键，未列出的键被忽略：
+只支持顶层表（`[workspace.fmt]` 推迟到 post-1.0）。键名使用短横线，例如 `line-width`，不能写成 `line_width`。支持以下键：
 
 | 键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |

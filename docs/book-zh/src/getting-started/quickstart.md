@@ -76,7 +76,7 @@ jux lock --check         # 只检查锁文件是否存在且与清单一致
 jux sync                 # 按锁文件填充 CAS 缓存（锁过期时先重新求解）
 jux sync --locked        # 要求使用现有且新鲜的锁文件，不修改它
 jux sync --offline       # 不访问网络
-jux tree --scope runtime # 查看有序的运行时依赖路径
+jux tree --scope runtime # 查看运行时依赖树
 ```
 
 把 `jux.lock` 提交到版本控制。`jux build --locked --offline` 会只使用本地锁文件与缓存。

@@ -50,6 +50,68 @@ fn preserves_comments_and_workspace_lint_while_mapping_custom_order() {
             .iter()
             .any(|name| name == "CustomImportOrder")
     );
+    assert!(
+        report.config.contains("[workspace.lint.rules]"),
+        "{}",
+        report.config
+    );
+    assert!(!report.config.contains("rules = {"), "{}", report.config);
+}
+
+#[test]
+fn writes_multiline_lint_rules_table_and_preserves_existing_comments() {
+    let xml = r#"<module name="Checker"><module name="TreeWalker"><module name="UnusedImports"/></module></module>"#;
+    let existing = "# keep heading\n[lint] # keep lint header\npreset = \"strict\" # keep preset\n\n[other]\nvalue = 42 # keep value\n";
+    let report = migrate(xml, None, Some(existing)).expect("valid configuration");
+    for expected in [
+        "# keep heading",
+        "[lint] # keep lint header",
+        "preset = \"strict\" # keep preset",
+        "[other]",
+        "value = 42 # keep value",
+    ] {
+        assert!(
+            report.config.contains(expected),
+            "missing {expected:?}: {}",
+            report.config
+        );
+    }
+    let header = report
+        .config
+        .lines()
+        .position(|line| line == "[lint.rules]")
+        .expect("multi-line rules table header");
+    let rule = report
+        .config
+        .lines()
+        .position(|line| line == "\"style/unused-import\" = \"error\"")
+        .expect("rule on its own line");
+    assert!(header < rule, "{}", report.config);
+    assert!(!report.config.contains("rules = {"), "{}", report.config);
+    let parsed: Value = toml::from_str(&report.config).expect("valid TOML");
+    assert_eq!(parsed["lint"]["preset"].as_str(), Some("strict"));
+    assert_eq!(
+        parsed["lint"]["rules"]["style/unused-import"].as_str(),
+        Some("error")
+    );
+    assert_eq!(parsed["other"]["value"].as_integer(), Some(42));
+}
+
+#[test]
+fn extends_inline_lint_without_creating_a_standard_table() {
+    let xml = r#"<module name="Checker"><module name="TreeWalker"><module name="UnusedImports"/></module></module>"#;
+    let existing = "[workspace]\nlint = { preset = \"strict\" } # retained\n";
+    let report = migrate(xml, None, Some(existing)).expect("valid inline lint table");
+    assert!(report.config.contains("# retained"));
+    let parsed: Value = toml::from_str(&report.config).expect("valid TOML");
+    assert_eq!(
+        parsed["workspace"]["lint"]["preset"].as_str(),
+        Some("strict")
+    );
+    assert_eq!(
+        parsed["workspace"]["lint"]["rules"]["style/unused-import"].as_str(),
+        Some("error")
+    );
 }
 
 #[test]

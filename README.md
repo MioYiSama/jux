@@ -215,7 +215,7 @@ Run `jux jdk setup-proxies` once to also get the handy `juxx` shortcut — plus 
 ### Manage dependencies and repeatable builds
 
 ```sh
-jux tree --scope runtime         # See your runtime dependency order
+jux tree --scope runtime         # See your runtime dependency tree
 jux lock --check                 # Verify jux.lock is up to date (great for CI)
 jux sync --locked                # Download everything pinned in jux.lock
 jux build --locked --offline     # Build strictly from local files

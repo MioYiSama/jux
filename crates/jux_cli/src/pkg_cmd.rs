@@ -300,24 +300,50 @@ pub(crate) fn tree(args: &TreeArgs) -> Result<ExitCode> {
         .as_deref()
         .map(|id| select_module(&workspace, id))
         .transpose()?;
+    let scope = match args.scope {
+        Scope::Compile => jux_resolver::TreeScope::Compile,
+        Scope::Runtime => jux_resolver::TreeScope::Runtime,
+        Scope::TestCompile => jux_resolver::TreeScope::TestCompile,
+        Scope::TestRuntime => jux_resolver::TreeScope::TestRuntime,
+        Scope::Processor => jux_resolver::TreeScope::Processor,
+    };
     let mut out = io::stdout().lock();
     for module in lock.target_modules(std::env::consts::OS, std::env::consts::ARCH) {
         if package.is_some_and(|package| package.id != module.id) {
             continue;
         }
-        writeln!(out, "{}", module.id)?;
-        let entries = match args.scope {
-            Scope::Compile => &module.compile,
-            Scope::Runtime => &module.runtime,
-            Scope::TestCompile => &module.test_compile,
-            Scope::TestRuntime => &module.test_runtime,
-            Scope::Processor => &module.processor,
-        };
-        for entry in entries {
-            writeln!(out, "  {entry}")?;
-        }
+        let tree = jux_resolver::locked_dependency_tree(&workspace, &lock, &module.id, scope)
+            .with_context(|| format!("cannot build dependency tree for {}", module.id))?;
+        write_tree(&mut out, &tree)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn write_tree(out: &mut impl Write, tree: &jux_resolver::DependencyTreeNode) -> io::Result<()> {
+    let label = &tree.label;
+    writeln!(out, "{label}")?;
+    write_tree_children(out, &tree.children, "")
+}
+
+fn write_tree_children(
+    out: &mut impl Write,
+    children: &[jux_resolver::DependencyTreeNode],
+    prefix: &str,
+) -> io::Result<()> {
+    for (index, child) in children.iter().enumerate() {
+        let last = index + 1 == children.len();
+        let connector = if last { "└── " } else { "├── " };
+        let marker = if child.shared { " (*)" } else { "" };
+        let label = &child.label;
+        writeln!(out, "{prefix}{connector}{label}{marker}")?;
+        let child_prefix = if last {
+            format!("{prefix}    ")
+        } else {
+            format!("{prefix}│   ")
+        };
+        write_tree_children(out, &child.children, &child_prefix)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -905,7 +931,11 @@ pub(crate) fn pack(args: &PackArgs) -> Result<ExitCode> {
         .persist(&jar_path)
         .map_err(|error| error.error)
         .with_context(|| format!("failed to replace {}", jar_path.display()))?;
-    writeln!(io::stdout().lock(), "{}", jar_path.display())?;
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        file_io::display_path(&jar_path, &cwd)
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1151,9 +1181,10 @@ pub(crate) fn clean() -> Result<ExitCode> {
         }
     }
     if !kept_jars.is_empty() {
+        let cwd = env::current_dir()?;
         let mut stderr = io::stderr().lock();
         for path in kept_jars {
-            writeln!(stderr, "kept JAR: {}", path.display())?;
+            writeln!(stderr, "kept JAR: {}", file_io::display_path(&path, &cwd))?;
         }
     }
     Ok(ExitCode::SUCCESS)

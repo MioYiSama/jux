@@ -19,8 +19,14 @@ fn merges_sources_and_round_trips_formatter_settings() {
   </module>
 </module>"#;
     let editor = "root = true\n[*.java]\nindent_style = tab\nindent_size = 3\nend_of_line = crlf\nmax_line_length = 90\n[*.xml]\nindent_size = 7\n";
-    let existing = "[fmt]\nline-width = 88\n[lint.rules]\n\"suspicious/empty-catch-block\" = \"allow\"\n[other]\nvalue = 42\n";
+    let existing = "[fmt]\nline-width = 88\n# existing rule settings\n[lint.rules]\n\"suspicious/empty-catch-block\" = \"allow\" # keep allow\n[other]\nvalue = 42\n";
     let report = migrate(xml, Some(editor), Some(existing)).expect("valid input");
+    assert!(report.config.contains("# existing rule settings"));
+    assert!(
+        report
+            .config
+            .contains("\"suspicious/empty-catch-block\" = \"allow\" # keep allow")
+    );
     let opts = FormatOptions::from_jux_toml_str(&report.config, Path::new("jux.toml"))
         .expect("formatter can read result");
     assert_eq!(opts.line_width, 88);
@@ -33,8 +39,12 @@ fn merges_sources_and_round_trips_formatter_settings() {
         config["lint"]["rules"]["suspicious/empty-catch-block"].as_str(),
         Some("allow")
     );
+    assert_eq!(
+        config["lint"]["rules"]["style/unused-import"].as_str(),
+        Some("error")
+    );
     assert!(
-        report
+        !report
             .unmapped_modules
             .iter()
             .any(|name| name == "UnusedImports")
@@ -45,6 +55,40 @@ fn merges_sources_and_round_trips_formatter_settings() {
             .iter()
             .any(|name| name == "WhitespaceAround")
     );
+}
+
+#[test]
+fn maps_unused_imports_alias_and_severity() {
+    let cases = [
+        ("UnusedImports", "error", "error"),
+        ("UnusedImportsCheck", "warning", "warn"),
+        ("UnusedImports", "info", "info"),
+        ("UnusedImports", "ignore", "allow"),
+    ];
+    for (module, severity, level) in cases {
+        let xml = format!(
+            r#"<module name="Checker"><module name="TreeWalker"><module name="{module}"><property name="severity" value="{severity}"/></module></module></module>"#
+        );
+        let report = migrate(&xml, None, None).expect("valid Checkstyle XML");
+        assert!(
+            report.unmapped_modules.is_empty(),
+            "{module} severity {severity}: {:?}",
+            report.unmapped_modules
+        );
+        assert!(
+            report.covered_by_fmt.is_empty(),
+            "{module}: {:?}",
+            report.covered_by_fmt
+        );
+        assert!(report.config.contains("[lint.rules]"), "{}", report.config);
+        assert!(!report.config.contains("rules = {"), "{}", report.config);
+        let config: Value = toml::from_str(&report.config).expect("valid TOML");
+        assert_eq!(
+            config["lint"]["rules"]["style/unused-import"].as_str(),
+            Some(level),
+            "{module} severity {severity}"
+        );
+    }
 }
 
 #[test]

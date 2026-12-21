@@ -27,6 +27,14 @@ TCP connections have **no authentication** and should only be used in trusted en
 
 The server automatically detects `jux.toml`, Maven, and Gradle projects, and prefers reading a `jux-project.json` file in the workspace when present. By default, it only performs static discovery and does not execute build scripts. When you trust a project, you can run the build tool to sync the model via the client command `jux.syncProject` or the startup flag `--auto-sync` — syncing executes project build scripts and carries arbitrary code execution risk.
 
+### Reading Dependency Sources
+
+Go to Definition on a third-party class or method opens read-only Java source when available. For native projects, run `jux sync` to fetch `-sources.jar` files for existing dependencies, then reload the project. For Maven and Gradle projects, `jux.syncProject` or `--auto-sync` requests sources during synchronization. Static discovery and navigation never download sources.
+
+If sources are unpublished, the download fails, or the declaration cannot be matched, jux shows a declaration generated from bytecode. Compilation does not require source archives.
+
+Hover over a project or dependency symbol to read its Javadoc as Markdown below the signature. Parameters, return values, and exceptions appear in separate sections, and code examples retain indentation. Multiline `///` Markdown documentation comments are also supported.
+
 ### Staged Readiness and Reloading
 
 - Opening a file immediately provides syntax diagnostics and document outline;

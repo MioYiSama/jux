@@ -168,6 +168,14 @@ pub(crate) fn run(args: &FmtArgs) -> Result<ExitCode> {
 
     let ValidatedTargets { direct_files, dirs } = validate_targets(targets, mode)?;
 
+    // Validate directory-scoped configuration up front so invalid `jux.toml` settings
+    // are rejected even when a target directory contains no Java files.
+    if explicit_config.is_none() {
+        for dir in &dirs {
+            FormatOptions::resolve_for_path(dir)?;
+        }
+    }
+
     let total_checked = AtomicUsize::new(0);
     let changes: Mutex<Vec<FileChange>> = Mutex::new(Vec::new());
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -529,11 +537,16 @@ fn resolve_file_options(
 
 fn build_unified_diff(path: &Path, original: &str, formatted: &str, cwd: &Path) -> String {
     let display = display_path(path, cwd);
+    let header_path = diff_header_path(&display);
     TextDiff::from_lines(original, formatted)
         .unified_diff()
         .context_radius(3)
-        .header(&format!("a/{display}"), &format!("b/{display}"))
+        .header(&format!("a/{header_path}"), &format!("b/{header_path}"))
         .to_string()
+}
+
+fn diff_header_path(display: &str) -> &str {
+    display.trim_start_matches('/')
 }
 
 #[cfg(test)]
@@ -587,6 +600,51 @@ mod tests {
         assert!(!is_java_file(Path::new("build.gradle")));
         assert!(!is_java_file(Path::new("README")));
         assert!(!is_java_file(Path::new(".java")));
+    }
+
+    #[test]
+    fn diff_header_path_strips_root_separators_but_keeps_drives_and_parents() {
+        assert_eq!(diff_header_path("/tmp/Ec.java"), "tmp/Ec.java");
+        assert_eq!(
+            diff_header_path("//server/share/Ec.java"),
+            "server/share/Ec.java"
+        );
+        assert_eq!(diff_header_path("C:/tmp/Ec.java"), "C:/tmp/Ec.java");
+        assert_eq!(diff_header_path("../src/Ec.java"), "../src/Ec.java");
+        assert_eq!(diff_header_path("src/Ec.java"), "src/Ec.java");
+    }
+
+    #[test]
+    fn unified_diff_headers_normalize_rooted_and_curdir_paths() {
+        let cwd = Path::new("/work/project");
+        let outside = build_unified_diff(
+            Path::new("/tmp/Ec.java"),
+            "class Ec{int x=1;}\n",
+            "class Ec {\n  int x = 1;\n}\n",
+            cwd,
+        );
+        assert!(outside.contains("--- a/tmp/Ec.java\n"), "{outside}");
+        assert!(outside.contains("+++ b/tmp/Ec.java\n"), "{outside}");
+        assert!(!outside.contains("a//"), "{outside}");
+        assert!(!outside.contains("b//"), "{outside}");
+
+        let relative = build_unified_diff(
+            Path::new("./src/Ec.java"),
+            "class Ec{int x=1;}\n",
+            "class Ec {\n  int x = 1;\n}\n",
+            cwd,
+        );
+        assert!(relative.contains("--- a/src/Ec.java\n"), "{relative}");
+        assert!(relative.contains("+++ b/src/Ec.java\n"), "{relative}");
+
+        let parent = build_unified_diff(
+            Path::new("../Ec.java"),
+            "class Ec{int x=1;}\n",
+            "class Ec {\n  int x = 1;\n}\n",
+            cwd,
+        );
+        assert!(parent.contains("--- a/../Ec.java\n"), "{parent}");
+        assert!(parent.contains("+++ b/../Ec.java\n"), "{parent}");
     }
 
     #[test]

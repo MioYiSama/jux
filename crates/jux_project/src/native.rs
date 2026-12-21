@@ -1,7 +1,9 @@
 //! Native manifest adapter for the project compilation view.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use jux_base::Sha256Digest;
 use jux_cache::{CasStore, JuxDirs};
 use jux_manifest::{LoadedWorkspace, Lockfile};
 use jux_resolver::{ResolvedEntry, ResolvedGraph};
@@ -23,7 +25,9 @@ pub(crate) fn discover(path: &Path, jdk: Option<&str>) -> Result<ProjectModel, P
 }
 
 fn normalize(path: &Path) -> Result<PathBuf, ProjectError> {
-    crate::workspace_layout::normalize_path(path).map_err(ProjectError::Io)
+    crate::workspace_layout::normalize_path(path).map_err(|error| {
+        ProjectError::Io(jux_cache::io_error_with_path("cannot resolve", path, error))
+    })
 }
 
 #[expect(
@@ -150,7 +154,7 @@ fn restore_workspace_dependencies(
             .all(|module| module.dependencies().next().is_none())
     {
         for index in 0..model.modules.len() {
-            apply_graph(model, index, ResolvedGraph::default())?;
+            apply_graph(model, index, ResolvedGraph::default(), &mut |_| None)?;
         }
         return Ok(());
     }
@@ -158,11 +162,19 @@ fn restore_workspace_dependencies(
         Ok(lock) if lock.manifest_hash == format!("sha256:{}", workspace.manifest_hash()) => {
             let cas = CasStore::new(JuxDirs::discover()?.cas_dir());
             let mut session = jux_resolver::RestoreSession::new(&lock, &cas);
+            // Main, test and other modules often share the same archives.
+            let mut sources = HashMap::new();
+            let mut lookup = |digest| {
+                sources
+                    .entry(digest)
+                    .or_insert_with(|| jux_resolver::cached_sources(&cas, digest))
+                    .clone()
+            };
             for index in 0..model.modules.len() {
                 let id = model.modules[index].id.clone();
                 match session.restore(&id) {
                     Ok(graph) => {
-                        if let Err(error) = apply_graph(model, index, graph) {
+                        if let Err(error) = apply_graph(model, index, graph, &mut lookup) {
                             dependency_gap(
                                 model,
                                 Some(id),
@@ -200,16 +212,17 @@ fn apply_graph(
     model: &mut ProjectModel,
     index: usize,
     graph: ResolvedGraph,
+    sources: &mut impl FnMut(Sha256Digest) -> Option<PathBuf>,
 ) -> Result<(), ProjectError> {
     let id = model.modules[index].id.clone();
-    let classpath = convert_entries(model, graph.compile, false)?;
+    let classpath = convert_entries(model, graph.compile, false, sources)?;
     let mut test_classpath = vec![SearchPathEntry::ModuleOutput {
         module_id: id,
         classes_dir: model.modules[index].output_dirs.main.clone(),
         scope: DependencyScope::Compile,
     }];
-    test_classpath.extend(convert_entries(model, graph.test_compile, true)?);
-    let processors = convert_entries(model, graph.processor, false)?;
+    test_classpath.extend(convert_entries(model, graph.test_compile, true, sources)?);
+    let processors = convert_entries(model, graph.processor, false, sources)?;
     let module = &mut model.modules[index];
     if let Some(test) = &mut module.test_compilation {
         test.ordered_classpath = Some(test_classpath);
@@ -247,6 +260,7 @@ fn convert_entries(
     model: &ProjectModel,
     entries: Vec<ResolvedEntry>,
     retain_test_role: bool,
+    sources: &mut impl FnMut(Sha256Digest) -> Option<PathBuf>,
 ) -> Result<Vec<SearchPathEntry>, ProjectError> {
     entries
         .into_iter()
@@ -286,7 +300,7 @@ fn convert_entries(
                 jar: path,
                 logical_filename,
                 sha256: Some(digest),
-                sources_jar: None,
+                sources_jar: sources(digest),
                 scope: DependencyScope::Compile,
                 coordinates: None,
             }),

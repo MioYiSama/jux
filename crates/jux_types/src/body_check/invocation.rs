@@ -177,6 +177,7 @@ impl<'db> Checker<'db> {
                 && let Some(var) = self.vars.get_mut(&name(arg))
             {
                 var.nullness = Nullness::NonNull;
+                var.definitely_null = false;
             }
             return (site.actual[0].to_string(), Nullness::NonNull);
         }
