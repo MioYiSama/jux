@@ -522,6 +522,64 @@ fn check_duplicate_roots_are_deduplicated_across_threads() {
 }
 
 #[test]
+fn check_stdin_skips_disk_file_even_when_invalid_utf8() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    fs::write(root.join("jux.toml"), "[package]\nname = 'fixture'\n").expect("manifest");
+    let dir = root.join("src/main/java");
+    fs::create_dir_all(&dir).expect("create source dir");
+    fs::write(dir.join("A.java"), "class A {}\n").expect("write context source");
+    fs::write(dir.join("B.java"), [0xff, 0xfe]).expect("write invalid utf8 source");
+    let run = |threads: &str| {
+        let mut child = Command::new(JUX)
+            .current_dir(root)
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--preset",
+                "minimal",
+                "--select",
+                "suspicious/lowercase-long-suffix",
+                "--threads",
+                threads,
+                "--stdin-filename",
+                "src/main/java/B.java",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start check");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"class B {}\n")
+            .expect("write stdin");
+        child.wait_with_output().expect("wait for check")
+    };
+    let one = run("1");
+    let four = run("4");
+    assert_eq!(
+        one.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&one.stderr)
+    );
+    assert_eq!(
+        four.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&four.stderr)
+    );
+    assert_eq!(one.stdout, four.stdout, "output must not depend on threads");
+    let report: Value = serde_json::from_slice(&one.stdout).expect("JSON output");
+    assert_eq!(report["summary"]["checked_files"], 1);
+    assert_eq!(report["summary"]["total"], 0);
+}
+
+#[test]
 fn readme_manifest_checks_local_source() {
     let readme = include_str!("../../../README.md").replace("\r\n", "\n");
     let section = readme

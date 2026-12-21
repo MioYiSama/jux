@@ -645,7 +645,7 @@ fn register_files(
     stdin_source: Option<&str>,
 ) -> Result<Files> {
     let source = collect_source_roots(args, model)?;
-    let files = collect_sources(args, &source)?;
+    let mut files = collect_sources(args, &source)?;
     let selected_file_set: HashSet<PathBuf> = source
         .selected_files
         .iter()
@@ -676,6 +676,9 @@ fn register_files(
             Ok((identity, owner))
         })
         .transpose()?;
+    if let Some((identity, _)) = &stdin_identity {
+        files.retain(|(_, absolute)| absolute != identity);
+    }
     let read_results = read_sources(&files, args.lint.threads);
     let mut inputs = Vec::new();
     let mut other_files = Vec::new();
@@ -684,12 +687,6 @@ fn register_files(
         let text = result.with_context(|| format!("cannot read {}", path.display()))?;
         u32::try_from(text.len()).context("Java source is larger than 4 GiB")?;
         let text: Arc<str> = Arc::from(text);
-        if stdin_identity
-            .as_ref()
-            .is_some_and(|(identity, _)| identity == absolute)
-        {
-            continue;
-        }
         let is_selected = is_selected(absolute);
         let selector = if is_selected {
             args.module.as_deref()
