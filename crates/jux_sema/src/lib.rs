@@ -7,11 +7,10 @@ mod host;
 mod navigation;
 
 use jux_base::{FileId, Utf8Offset, Utf8Range};
-use jux_db::{RootDatabase, SourceFile, file_source_map};
+use jux_db::{RootDatabase, file_source_map};
 use jux_diagnostics::{CodeFix, Diagnostic, FileSpan, FileTextEdit};
 use jux_hir::{BodyId, ImportFact};
 use jux_syntax::Parse;
-use rustc_hash::FxHashMap;
 
 pub use cursor::{BinaryClassLocation, BodyCursorContext, SymbolResolution};
 pub use host::{AnalysisHost, AnalysisSnapshot};
@@ -22,7 +21,7 @@ pub use navigation::{NavigationTarget, ResolvedMethod, ResolvedSymbol, TypeDispl
 /// An independent query stack tied to an immutable snapshot.
 pub struct AnalysisSession<'db> {
     db: RootDatabase,
-    sources: &'db FxHashMap<FileId, SourceFile>,
+    sources: &'db host::SourceRegistry,
 }
 
 /// Results shared between the compiler checks, lint rules and fix engine.

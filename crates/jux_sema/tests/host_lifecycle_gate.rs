@@ -53,3 +53,44 @@ fn set_disk_or_overlay_unknown_id_is_safe() {
         .expect("unknown id is a safe no-op");
     assert!(!host.snapshot().session().files().any(|id| id == unknown));
 }
+
+#[test]
+fn snapshot_observes_only_its_revision_across_add_and_update() {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let a = host.add_file(module, "A.java".into(), Arc::from("class A {}"));
+    {
+        let old = host.snapshot();
+        assert_eq!(old.session().files().collect::<Vec<_>>(), [a]);
+        assert_eq!(old.session().text(a), "class A {}");
+    }
+
+    let b = host.add_file(module, "B.java".into(), Arc::from("class B {}"));
+    host.update_file(a, Arc::from("class A { int x; }"));
+
+    let fresh = host.snapshot();
+    let mut fresh_files: Vec<_> = fresh.session().files().collect();
+    fresh_files.sort();
+    assert_eq!(fresh_files, [a, b]);
+    assert_eq!(fresh.session().text(a), "class A { int x; }");
+    assert_eq!(fresh.session().text(b), "class B {}");
+}
+
+#[test]
+fn snapshot_observed_before_removal_retains_the_removed_file() {
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let a = host.add_file(module, "A.java".into(), Arc::from("class A {}"));
+    let b = host.add_file(module, "B.java".into(), Arc::from("class B {}"));
+    {
+        let old = host.snapshot();
+        let mut old_files: Vec<_> = old.session().files().collect();
+        old_files.sort();
+        assert_eq!(old_files, [a, b]);
+        assert_eq!(old.session().text(b), "class B {}");
+    }
+
+    host.remove_file(b);
+
+    assert_eq!(host.snapshot().session().files().collect::<Vec<_>>(), [a]);
+}

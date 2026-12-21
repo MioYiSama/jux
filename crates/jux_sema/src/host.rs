@@ -11,18 +11,97 @@ use rustc_hash::FxHashMap;
 use salsa::Setter as _;
 use std::{
     io,
+    ops::Index,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 use crate::AnalysisSession;
 
+/// File-id partition size for copy-on-write source snapshotting.
+#[cfg(not(test))]
+const SOURCE_CHUNK_SIZE: usize = 1024;
+/// Reduced chunk size keeps the unit test below cheap; production uses 1024.
+#[cfg(test)]
+const SOURCE_CHUNK_SIZE: usize = 64;
+
+/// Chunked copy-on-write file map shared between the writer and snapshots.
+///
+/// Moving to a new revision clones only the outer chunk pointer vector, and a
+/// write inside one chunk copies only that chunk's map when a snapshot holds it.
+#[derive(Clone, Default)]
+pub(crate) struct SourceRegistry {
+    chunks: Vec<Arc<FxHashMap<FileId, SourceFile>>>,
+}
+
+impl SourceRegistry {
+    fn chunk_index(id: FileId) -> usize {
+        id.as_u32() as usize / SOURCE_CHUNK_SIZE
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "registry lookups mirror FxHashMap's borrowed-key API"
+    )]
+    pub(crate) fn get(&self, id: &FileId) -> Option<&SourceFile> {
+        self.chunks
+            .get(Self::chunk_index(*id))
+            .and_then(|chunk| chunk.get(id))
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "registry lookups mirror FxHashMap's borrowed-key API"
+    )]
+    pub(crate) fn contains_key(&self, id: &FileId) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &FileId> + '_ {
+        self.chunks.iter().flat_map(|chunk| chunk.keys())
+    }
+
+    fn chunk_mut(&mut self, id: FileId) -> &mut FxHashMap<FileId, SourceFile> {
+        let index = Self::chunk_index(id);
+        if self.chunks.len() <= index {
+            self.chunks
+                .resize_with(index + 1, || Arc::new(FxHashMap::default()));
+        }
+        Arc::make_mut(&mut self.chunks[index])
+    }
+
+    pub(crate) fn insert(&mut self, id: FileId, file: SourceFile) -> Option<SourceFile> {
+        self.chunk_mut(id).insert(id, file)
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "registry lookups mirror FxHashMap's borrowed-key API"
+    )]
+    pub(crate) fn remove(&mut self, id: &FileId) -> Option<SourceFile> {
+        let index = Self::chunk_index(*id);
+        // Removing an absent chunk must not allocate one.
+        self.chunks
+            .get_mut(index)
+            .and_then(|chunk| Arc::make_mut(chunk).remove(id))
+    }
+}
+
+impl Index<&FileId> for SourceRegistry {
+    type Output = SourceFile;
+
+    fn index(&self, id: &FileId) -> &Self::Output {
+        self.get(id)
+            .unwrap_or_else(|| panic!("source file {id} is not in this snapshot"))
+    }
+}
+
 /// A single writer. A batch of new sources becomes visible atomically at the
 /// next snapshot, avoiding a copy of a module's source list per inserted file.
 pub struct AnalysisHost {
     state: Mutex<State>,
     vfs: Vfs,
-    sources: Arc<FxHashMap<FileId, SourceFile>>,
+    sources: Arc<SourceRegistry>,
     configs: FxHashMap<PathBuf, String>,
 }
 
@@ -246,7 +325,7 @@ impl AnalysisHost {
 #[derive(Clone)]
 pub struct AnalysisSnapshot {
     storage: DatabaseSnapshot,
-    sources: Arc<FxHashMap<FileId, SourceFile>>,
+    sources: Arc<SourceRegistry>,
 }
 
 impl AnalysisSnapshot {
@@ -282,3 +361,118 @@ const _: () = {
     assert_send_sync::<AnalysisHost>();
     assert_send_sync::<AnalysisSnapshot>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jux_db::CompilationView;
+
+    #[test]
+    fn live_snapshot_shares_unmodified_source_chunks() {
+        let mut host = AnalysisHost::default();
+        let module = host.add_module(CompilationView::default());
+        let mut chunk_ids: [Vec<FileId>; 3] = Default::default();
+        for index in 0..3 * SOURCE_CHUNK_SIZE {
+            let text: Arc<str> = Arc::from(format!("class C{index} {{}}"));
+            let id = host.add_file(module, format!("File{index}.java").into(), text);
+            chunk_ids[SourceRegistry::chunk_index(id)].push(id);
+        }
+
+        let snapshot = host.snapshot();
+        let original_files: Vec<_> = snapshot.session().files().collect();
+
+        let writer = Arc::make_mut(&mut host.sources);
+        let first = chunk_ids[1][0];
+        let second = chunk_ids[2][0];
+        let first_text = format!("class C{} {{}}", first.as_u32());
+        let second_text = format!("class C{} {{}}", second.as_u32());
+
+        let first_file = writer.remove(&first).expect("entry in chunk 1");
+        assert!(
+            writer.get(&first).is_none(),
+            "removed chunk 1 key must be absent from the writer"
+        );
+        assert!(
+            snapshot.session().files().any(|id| id == first),
+            "live snapshot must retain the removed chunk 1 key"
+        );
+        assert_eq!(
+            snapshot.session().text(first),
+            first_text,
+            "live snapshot must retain the removed chunk 1 text"
+        );
+
+        let moved = writer.remove(&second).expect("entry in chunk 2");
+        assert!(
+            writer.get(&second).is_none(),
+            "removed chunk 2 key must be absent from the writer"
+        );
+        assert!(
+            snapshot.session().files().any(|id| id == second),
+            "live snapshot must retain the removed chunk 2 key"
+        );
+        assert_eq!(
+            snapshot.session().text(second),
+            second_text,
+            "live snapshot must retain the removed chunk 2 text"
+        );
+        assert!(
+            writer.insert(second, moved).is_none(),
+            "reinserted chunk 2 entry replaces nothing"
+        );
+
+        let added = FileId::new(
+            u32::try_from(3 * SOURCE_CHUNK_SIZE).expect("fresh chunk boundary fits FileId"),
+        );
+        assert!(
+            writer.insert(added, first_file).is_none(),
+            "fresh chunk 3 key must be empty"
+        );
+        assert!(
+            writer.get(&first).is_none(),
+            "chunk 1 key must stay absent from the writer"
+        );
+        assert!(
+            writer.get(&added).is_some(),
+            "writer must observe the newly inserted key"
+        );
+        assert!(
+            !snapshot.session().files().any(|id| id == added),
+            "live snapshot must not observe the newly inserted key"
+        );
+        assert_eq!(
+            snapshot.session().files().collect::<Vec<_>>(),
+            original_files,
+            "live snapshot must keep its original file set"
+        );
+        assert_eq!(
+            snapshot.session().text(first),
+            first_text,
+            "live snapshot must keep the original chunk 1 text"
+        );
+        assert_eq!(
+            snapshot.session().text(second),
+            second_text,
+            "live snapshot must keep the original chunk 2 text"
+        );
+
+        assert!(
+            Arc::ptr_eq(&writer.chunks[0], &snapshot.sources.chunks[0]),
+            "editing other chunks must not clone chunk 0"
+        );
+        assert!(
+            !Arc::ptr_eq(&writer.chunks[1], &snapshot.sources.chunks[1]),
+            "editing chunk 1 must copy only that chunk"
+        );
+        assert!(
+            !Arc::ptr_eq(&writer.chunks[2], &snapshot.sources.chunks[2]),
+            "editing chunk 2 must copy only that chunk"
+        );
+        assert_eq!(writer.chunks.len(), 4, "writer gains only chunk 3");
+        assert_eq!(
+            snapshot.sources.chunks.len(),
+            3,
+            "live snapshot must not gain a chunk"
+        );
+    }
+}
