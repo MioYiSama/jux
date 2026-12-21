@@ -18,7 +18,7 @@ fn action(req: &crate::RequestContext<'_>, action: code_actions::Action) -> crat
         let range = if file == req.ide.file {
             req.span(edit.range)
         } else {
-            req.encoding.span(req.ide.session.text(file), edit.range)
+            req.encoding.span(req.ide.session.text(file), edit.range)?
         };
         files
             .entry(path)

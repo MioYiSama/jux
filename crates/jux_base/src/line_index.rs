@@ -57,6 +57,18 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
+    /// Validates that a source text length fits in `u32` bytes without
+    /// allocating or reading the text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TextTooLargeError`] if `len > u32::MAX as usize`.
+    pub fn check_len(len: usize) -> Result<(), TextTooLargeError> {
+        u32::try_from(len)
+            .map(|_| ())
+            .map_err(|_| TextTooLargeError { len })
+    }
+
     /// Builds a `LineIndex` for `text`.
     ///
     /// # Panics

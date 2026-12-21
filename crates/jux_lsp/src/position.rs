@@ -62,8 +62,10 @@ impl Encoding {
     pub(crate) fn indexed_span(self, lines: &LineIndex, range: Utf8Range) -> Value {
         json!({"start":self.position(lines,range.start()),"end":self.position(lines,range.end())})
     }
-    pub(crate) fn span(self, text: &str, range: Utf8Range) -> Value {
-        self.indexed_span(&LineIndex::new(text), range)
+    pub(crate) fn span(self, text: &str, range: Utf8Range) -> Result<Value> {
+        let lines = LineIndex::try_new(text)
+            .map_err(|_| crate::failed("source text exceeds maximum indexed size"))?;
+        Ok(self.indexed_span(&lines, range))
     }
     pub(crate) fn patch(self, original: &str, changes: &Value) -> Result<String> {
         let changes = changes
@@ -76,14 +78,28 @@ impl Encoding {
                 .as_str()
                 .ok_or_else(|| invalid("missing change text"))?;
             if change["range"].is_null() {
+                LineIndex::check_len(replacement.len())
+                    .map_err(|_| invalid("source text exceeds maximum indexed size"))?;
                 text.clear();
                 text.push_str(replacement);
             } else {
                 if i == 0 {
+                    LineIndex::check_len(original.len())
+                        .map_err(|_| invalid("source text exceeds maximum indexed size"))?;
                     text.push_str(original);
                 }
-                let span = self.range(&LineIndex::new(&text), &change["range"])?;
-                text.replace_range(span.to_usize_range(), replacement);
+                let lines = LineIndex::try_new(&text)
+                    .map_err(|_| invalid("source text exceeds maximum indexed size"))?;
+                let span = self.range(&lines, &change["range"])?;
+                let range = span.to_usize_range();
+                let new_len = text
+                    .len()
+                    .checked_sub(range.len())
+                    .and_then(|len| len.checked_add(replacement.len()));
+                if new_len.is_none_or(|len| LineIndex::check_len(len).is_err()) {
+                    return Err(invalid("source text exceeds maximum indexed size"));
+                }
+                text.replace_range(range, replacement);
             }
         }
         Ok(text)
@@ -108,5 +124,12 @@ mod tests {
                 "中ac\r\nend"
             );
         }
+    }
+
+    #[test]
+    fn oversized_length_is_rejected_without_allocating() {
+        let max = usize::try_from(u32::MAX).expect("u32 fits usize");
+        assert!(LineIndex::check_len(max).is_ok());
+        assert!(LineIndex::check_len(max + 1).is_err());
     }
 }

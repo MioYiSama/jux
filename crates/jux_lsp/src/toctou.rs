@@ -51,7 +51,8 @@ pub(crate) fn handle(req: &RequestContext<'_>) -> crate::Result<Value> {
                     let digest = file.expected_sha256.to_hex();
                     digests.insert(file_uri.clone(), Value::String(digest));
                 }
-                let lines = jux_base::LineIndex::new(req.ide.session.text(file.file_id));
+                let lines = jux_base::LineIndex::try_new(req.ide.session.text(file.file_id))
+                    .map_err(|_| failed("source text exceeds maximum indexed size"))?;
                 let edits: Vec<Value> = file.edits.iter().map(|edit| {
                     let mut value = json!({"range": req.encoding.indexed_span(&lines, edit.range), "newText": edit.text});
                     if version.is_none() { value["annotationId"] = json!("unopened-disk-file"); }
