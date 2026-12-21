@@ -199,15 +199,27 @@ pub fn parse(src: &str, mode: ParseMode) -> Parse {
     parse_with_cache(src, mode, &mut cache)
 }
 
+/// Reports lexical diagnostics directly to `sink` with their exact source ranges.
+fn emit_lexical_errors(sink: &mut dyn TreeSink, errors: Vec<SyntaxError>) {
+    for error in errors {
+        sink.error_range(
+            error.message,
+            error.range.start().as_u32(),
+            error.range.end().as_u32(),
+        );
+    }
+}
+
 /// Parses Java 8–25 source text reusing a caller-provided bounded [`NodeCache`].
 pub fn parse_with_cache(src: &str, mode: ParseMode, cache: &mut NodeCache) -> Parse {
     let _span = jux_base::trace::span_with_arg("parse", "parse", || format!("bytes={}", src.len()));
     let (raw_tokens, non_trivia, lexical_errors) = prepare_tokens(src);
     let mut parser = Parser::new(src, &raw_tokens, &non_trivia, mode);
     parser.parse_source_file();
-    let events = with_lexical_error_events(parser.finish(), lexical_errors);
+    let events = parser.finish();
 
     let mut sink = RedGreenSink::new(src, &raw_tokens, cache);
+    emit_lexical_errors(&mut sink, lexical_errors);
     process_events(events, &mut sink);
     let (green, errors) = sink.finish();
     Parse { green, errors }
@@ -216,30 +228,16 @@ pub fn parse_with_cache(src: &str, mode: ParseMode, cache: &mut NodeCache) -> Pa
 /// Parses Java 8–25 source text and streams parser [`Event`]s directly into a custom [`TreeSink`].
 ///
 /// Lexical diagnostics (unterminated literals/comments, malformed escapes, unexpected
-/// characters) are emitted as [`Event::ErrorRange`] events before parser events, so sinks
-/// overriding [`TreeSink::error_range`] observe the same ranges as [`parse_with_cache`].
+/// characters) are reported once via [`TreeSink::error_range`] before parser events, so
+/// sinks overriding `error_range` observe the same ranges as [`parse_with_cache`].
 pub fn parse_into_sink(src: &str, mode: ParseMode, sink: &mut dyn TreeSink) {
     let _span = jux_base::trace::span("parse", "parse_into_sink");
     let (raw_tokens, non_trivia, lexical_errors) = prepare_tokens(src);
     let mut parser = Parser::new(src, &raw_tokens, &non_trivia, mode);
     parser.parse_source_file();
-    let events = with_lexical_error_events(parser.finish(), lexical_errors);
+    let events = parser.finish();
+    emit_lexical_errors(sink, lexical_errors);
     process_events(events, sink);
-}
-
-/// Prepends exact-range lexical diagnostics to the parser event stream.
-fn with_lexical_error_events(events: Vec<Event>, lexical_errors: Vec<SyntaxError>) -> Vec<Event> {
-    if lexical_errors.is_empty() {
-        return events;
-    }
-    let mut all = Vec::with_capacity(lexical_errors.len() + events.len());
-    all.extend(lexical_errors.into_iter().map(|error| Event::ErrorRange {
-        message: error.message,
-        start: error.range.start().as_u32(),
-        end: error.range.end().as_u32(),
-    }));
-    all.extend(events);
-    all
 }
 
 /// Inflates a Chameleon [`SyntaxKind::LazyBlock`] node into a fully parsed
@@ -264,9 +262,10 @@ pub fn parse_block_text_with_cache(block_text: &str, cache: &mut NodeCache) -> P
     let (raw_tokens, non_trivia, lexical_errors) = prepare_tokens(block_text);
     let mut parser = Parser::new(block_text, &raw_tokens, &non_trivia, ParseMode::Full);
     parser.parse_standalone_block();
-    let events = with_lexical_error_events(parser.finish(), lexical_errors);
+    let events = parser.finish();
 
     let mut sink = RedGreenSink::new(block_text, &raw_tokens, cache);
+    emit_lexical_errors(&mut sink, lexical_errors);
     process_events(events, &mut sink);
     let (green, errors) = sink.finish();
     // Strip trailing empty EOF token if it carries no trivia so spliced block nodes stay clean.

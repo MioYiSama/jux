@@ -50,15 +50,6 @@ pub enum Event {
         /// Byte offset in the source text.
         offset: u32,
     },
-    /// Records an error covering an explicit byte range in the parsed source.
-    ErrorRange {
-        /// Human-readable error message.
-        message: String,
-        /// Inclusive byte offset where the error starts.
-        start: u32,
-        /// Exclusive byte offset where the error ends.
-        end: u32,
-    },
     /// Placeholder event ignored during replay (used when resolving `forward_parent`
     /// chains or abandoning speculative markers).
     Tombstone,
@@ -139,11 +130,6 @@ pub fn process_events(mut events: Vec<Event>, sink: &mut dyn TreeSink) {
             Event::FinishNode => sink.finish_node(),
             Event::Error { message } => sink.error(message),
             Event::ErrorAt { message, offset } => sink.error_at(message, offset),
-            Event::ErrorRange {
-                message,
-                start,
-                end,
-            } => sink.error_range(message, start, end),
             Event::Tombstone => {}
         }
     }
