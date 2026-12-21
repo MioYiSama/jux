@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use jux_base::{FileId, PlatformApiMode, ReleaseTarget, SpecChannel, Utf8Offset, Utf8Range};
 use jux_cache::JuxDirs;
 use jux_diagnostics::{Diagnostic, FileSpan};
@@ -129,31 +129,58 @@ fn compilation_view(
     Ok(view)
 }
 
-fn collect(paths: &[PathBuf], fix: bool, threads: usize) -> Result<Vec<PathBuf>> {
-    let (mut files, dirs) = lint_cmd::targets(paths, fix)?;
-    if let Some((first, rest)) = dirs.split_first() {
-        let mut walk = WalkBuilder::new(first);
-        for dir in rest {
-            walk.add(dir);
-        }
-        walk.require_git(false)
-            .add_custom_ignore_filename(".juxignore");
-        if threads > 0 {
-            walk.threads(threads);
-        }
-        for entry in walk.build() {
-            let entry = entry?;
-            if entry.file_type().is_some_and(|kind| kind.is_file())
-                && entry.path().extension().is_some_and(|ext| ext == "java")
-            {
-                files.push(entry.into_path());
-            }
-        }
+fn worker_count(threads: usize) -> usize {
+    if threads == 0 {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    } else {
+        threads
     }
-    files.sort();
-    let mut seen = HashSet::new();
-    files.retain(|path| seen.insert(fs::canonicalize(path).unwrap_or_else(|_| path.clone())));
-    Ok(files)
+}
+
+fn walk_java_sources(roots: &[PathBuf], threads: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+    let Some((first, rest)) = roots.split_first() else {
+        return Ok(());
+    };
+    let mut walker = WalkBuilder::new(first);
+    for root in rest {
+        walker.add(root);
+    }
+    walker
+        .require_git(false)
+        .add_custom_ignore_filename(".juxignore");
+    walker.threads(worker_count(threads));
+    let found = Mutex::new(Vec::<PathBuf>::new());
+    let errors = Mutex::new(Vec::<String>::new());
+    walker.build_parallel().run(|| {
+        let found = &found;
+        let errors = &errors;
+        Box::new(move |entry| {
+            match entry {
+                Ok(entry)
+                    if entry.file_type().is_some_and(|kind| kind.is_file())
+                        && entry.path().extension().is_some_and(|ext| ext == "java") =>
+                {
+                    found
+                        .lock()
+                        .expect("check walk lock poisoned")
+                        .push(entry.path().to_owned());
+                }
+                Ok(_) => {}
+                Err(error) => errors
+                    .lock()
+                    .expect("check walk error lock poisoned")
+                    .push(error.to_string()),
+            }
+            WalkState::Continue
+        })
+    });
+    let mut errors = errors.into_inner().expect("check walk error lock poisoned");
+    errors.sort();
+    if let Some(error) = errors.into_iter().next() {
+        bail!(error);
+    }
+    out.extend(found.into_inner().expect("check walk lock poisoned"));
+    Ok(())
 }
 
 fn analyze(snapshot: &jux_sema::AnalysisSnapshot, file: &InputFile) -> CheckedFile {
@@ -308,29 +335,15 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode> {
         script_source.as_deref(),
         script_owner,
     )?;
-    let selected = selected_files(args, &model)?;
     let files = register_files(
         args,
         &model,
         &owners,
-        selected,
         &views,
         &mut host,
         stdin_source.as_deref(),
     )?;
     execute(args, host, files)
-}
-
-fn selected_files(args: &CheckArgs, model: &ProjectModel) -> Result<Vec<PathBuf>> {
-    let modules: Vec<_> = model
-        .modules
-        .iter()
-        .filter(|m| args.module.as_ref().is_none_or(|id| &m.id == id))
-        .collect();
-    if modules.is_empty() {
-        bail!("no matching project module");
-    }
-    select_paths(args, model, &modules)
 }
 
 struct ModuleViews {
@@ -495,12 +508,29 @@ fn add_module_views(
     })
 }
 
-fn select_paths(
-    args: &CheckArgs,
-    model: &ProjectModel,
-    modules: &[&ModuleModel],
-) -> Result<Vec<PathBuf>> {
-    let roots: Vec<PathBuf> = modules
+struct SourceRoots {
+    /// Existing module source-root roots for all modules (reference context).
+    context: Vec<PathBuf>,
+    /// Roots/direct files belonging to the selected scope.
+    selected_dirs: Vec<PathBuf>,
+    selected_files: Vec<PathBuf>,
+    /// True when no explicit/stdin selection applies.
+    select_entire_context: bool,
+    /// True when stdin mode disables disk selection.
+    stdin_selected: bool,
+}
+
+fn collect_source_roots(args: &CheckArgs, model: &ProjectModel) -> Result<SourceRoots> {
+    let matching: Vec<&ModuleModel> = model
+        .modules
+        .iter()
+        .filter(|m| args.module.as_ref().is_none_or(|id| &m.id == id))
+        .collect();
+    if matching.is_empty() {
+        bail!("no matching project module");
+    }
+    let context = model
+        .modules
         .iter()
         .flat_map(|m| {
             m.source_roots
@@ -509,14 +539,96 @@ fn select_paths(
         })
         .filter(|p| p.exists())
         .collect();
-    let selected = if args.lint.stdin_filename.is_some() {
-        Vec::new()
-    } else if args.lint.paths.is_empty() {
-        collect(&roots, args.lint.fix, args.lint.threads)?
-    } else {
-        collect(&args.lint.paths, args.lint.fix, args.lint.threads)?
-    };
-    Ok(selected)
+    if args.lint.stdin_filename.is_some() {
+        return Ok(SourceRoots {
+            context,
+            selected_dirs: Vec::new(),
+            selected_files: Vec::new(),
+            select_entire_context: false,
+            stdin_selected: true,
+        });
+    }
+    if args.lint.paths.is_empty() {
+        let selected_dirs = matching
+            .iter()
+            .flat_map(|m| {
+                m.source_roots
+                    .iter()
+                    .map(|r| model.workspace_root.join(&r.path))
+            })
+            .filter(|p| p.exists())
+            .collect();
+        return Ok(SourceRoots {
+            context,
+            selected_dirs,
+            selected_files: Vec::new(),
+            select_entire_context: true,
+            stdin_selected: false,
+        });
+    }
+    let (selected_files, selected_dirs) = lint_cmd::targets(&args.lint.paths, args.lint.fix)?;
+    Ok(SourceRoots {
+        context,
+        selected_dirs,
+        selected_files,
+        select_entire_context: false,
+        stdin_selected: false,
+    })
+}
+
+fn collect_sources(args: &CheckArgs, source: &SourceRoots) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut walk_roots = source.context.clone();
+    let mut seen_roots: HashSet<PathBuf> = walk_roots.iter().cloned().collect();
+    for root in &source.selected_dirs {
+        if seen_roots.insert(root.clone()) {
+            walk_roots.push(root.clone());
+        }
+    }
+    let mut raw = Vec::new();
+    walk_java_sources(&walk_roots, args.lint.threads, &mut raw)?;
+    raw.extend(source.selected_files.iter().cloned());
+    raw.sort();
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for path in raw {
+        let (absolute, _) = normalize_path(&path)?;
+        if seen.insert(absolute.clone()) {
+            files.push((path, absolute));
+        }
+    }
+    Ok(files)
+}
+
+fn read_sources(files: &[(PathBuf, PathBuf)], threads: usize) -> Vec<io::Result<String>> {
+    let workers = worker_count(threads).min(files.len().max(1));
+    let cursor = AtomicUsize::new(0);
+    let mut results: Vec<Option<io::Result<String>>> = (0..files.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let cursor = &cursor;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let index = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, _)) = files.get(index) else {
+                        break;
+                    };
+                    local.push((index, fs::read_to_string(path)));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            for (index, result) in handle.join().expect("check reader panicked") {
+                results[index] = Some(result);
+            }
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| result.expect("read result recorded"))
+        .collect()
 }
 
 struct Files {
@@ -528,25 +640,32 @@ fn register_files(
     args: &CheckArgs,
     model: &ProjectModel,
     owners: &ModuleOwners,
-    selected: Vec<PathBuf>,
     views: &[ModuleViews],
     host: &mut AnalysisHost,
     stdin_source: Option<&str>,
 ) -> Result<Files> {
-    let mut all_roots: Vec<_> = model
-        .modules
+    let source = collect_source_roots(args, model)?;
+    let files = collect_sources(args, &source)?;
+    let selected_file_set: HashSet<PathBuf> = source
+        .selected_files
         .iter()
-        .flat_map(|m| {
-            m.source_roots
-                .iter()
-                .map(|r| model.workspace_root.join(&r.path))
-        })
-        .filter(|p| p.exists())
-        .collect();
-    let selected_ids: HashSet<_> = selected
-        .iter()
-        .map(|p| normalize_path(p).map(|(path, _)| path))
+        .map(|p| normalize_path(p).map(|(abs, _)| abs))
         .collect::<Result<_>>()?;
+    let selected_dir_set: Vec<PathBuf> = source
+        .selected_dirs
+        .iter()
+        .map(|p| normalize_path(p).map(|(abs, _)| abs))
+        .collect::<Result<_>>()?;
+    let is_selected = |absolute: &Path| -> bool {
+        if source.stdin_selected {
+            false
+        } else if source.select_entire_context {
+            selected_dir_set.iter().any(|dir| absolute.starts_with(dir))
+        } else {
+            selected_file_set.contains(absolute)
+                || selected_dir_set.iter().any(|dir| absolute.starts_with(dir))
+        }
+    };
     let stdin_identity = args
         .lint
         .stdin_filename
@@ -557,45 +676,38 @@ fn register_files(
             Ok((identity, owner))
         })
         .transpose()?;
-    all_roots.extend(selected);
-    let all = if all_roots.is_empty() {
-        Vec::new()
-    } else {
-        collect(&all_roots, false, args.lint.threads)?
-    };
+    let read_results = read_sources(&files, args.lint.threads);
     let mut inputs = Vec::new();
     let mut other_files = Vec::new();
     let mut resolver = lint_cmd::EngineResolver::new(&args.lint);
-    for path in all {
-        let absolute = normalize_path(&path)?.0;
+    for ((path, absolute), result) in files.iter().zip(read_results) {
+        let text = result.with_context(|| format!("cannot read {}", path.display()))?;
+        u32::try_from(text.len()).context("Java source is larger than 4 GiB")?;
+        let text: Arc<str> = Arc::from(text);
         if stdin_identity
             .as_ref()
-            .is_some_and(|(identity, _)| identity == &absolute)
+            .is_some_and(|(identity, _)| identity == absolute)
         {
             continue;
         }
-        let is_selected = selected_ids.contains(&absolute);
+        let is_selected = is_selected(absolute);
         let selector = if is_selected {
             args.module.as_deref()
         } else {
             None
         };
-        let index = owners.owner(model, &absolute, selector)?;
-        let text =
-            fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        u32::try_from(text.len()).context("Java source is larger than 4 GiB")?;
-        let text: Arc<str> = Arc::from(text);
+        let index = owners.owner(model, absolute, selector)?;
         let original = (is_selected && args.lint.fix).then(|| Arc::clone(&text));
-        let id = host.try_add_file(views[index].for_path(&absolute), path.clone(), text)?;
+        let id = host.try_add_file(views[index].for_path(absolute), path.clone(), text)?;
         if is_selected {
             inputs.push(InputFile {
-                engine: resolver.resolve(&path)?,
-                path,
+                engine: resolver.resolve(path)?,
+                path: path.clone(),
                 id,
                 original,
             });
         } else {
-            other_files.push((path, id));
+            other_files.push((path.clone(), id));
         }
     }
     if let Some(path) = &args.lint.stdin_filename {
@@ -655,11 +767,7 @@ fn execute(args: &CheckArgs, mut host: AnalysisHost, files: Files) -> Result<Exi
         checked.extend(inputs.iter().map(|input| analyze(&snapshot, input)));
     } else {
         let snapshot = host.snapshot();
-        let count = if args.lint.threads == 0 {
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-        } else {
-            args.lint.threads
-        };
+        let count = worker_count(args.lint.threads);
         let workers = count.min(inputs.len());
         let format = args.fmt;
         let cursor = AtomicUsize::new(0);

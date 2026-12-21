@@ -333,6 +333,195 @@ fn check_output_is_deterministic_across_worker_counts() {
 }
 
 #[test]
+fn check_respects_juxignore_and_thread_counts_deterministically() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    fs::write(root.join("jux.toml"), "[package]\nname = 'fixture'\n").expect("manifest");
+    for (path, source) in [
+        ("src/main/java/A.java", "class A { long n = 1l; }\n"),
+        ("src/main/java/pkg/B.java", "class B { long n = 2l; }\n"),
+        ("src/main/java/ignored/C.java", "class C { long n = 3l; }\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create source dir");
+        fs::write(path, source).expect("write source");
+    }
+    fs::write(root.join("src/main/java/.juxignore"), "ignored/\n").expect("write juxignore");
+    let run = |threads: &str| {
+        Command::new(JUX)
+            .current_dir(root)
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--preset",
+                "minimal",
+                "--select",
+                "suspicious/lowercase-long-suffix",
+                "--threads",
+                threads,
+                ".",
+            ])
+            .output()
+            .expect("run check")
+    };
+    let one = run("1");
+    let four = run("4");
+    assert_eq!(
+        one.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&one.stderr)
+    );
+    assert_eq!(
+        four.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&four.stderr)
+    );
+    assert_eq!(
+        one.stdout, four.stdout,
+        "output must not depend on thread count"
+    );
+    let report: Value = serde_json::from_slice(&one.stdout).expect("JSON output");
+    assert_eq!(report["summary"]["checked_files"], 2);
+    assert_eq!(report["summary"]["total"], 2);
+}
+
+#[test]
+fn check_explicit_paths_select_only_requested_files_but_keep_module_context() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    fs::write(root.join("jux.toml"), "[package]\nname = 'fixture'\n").expect("manifest");
+    for (path, source) in [
+        ("src/main/java/A.java", "class A { long n = 1l; }\n"),
+        ("src/main/java/B.java", "class B { long n = 2l; }\n"),
+        ("extra/Outside.java", "class Outside { long n = 3l; }\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create source dir");
+        fs::write(path, source).expect("write source");
+    }
+    let run = |args: &[&str]| {
+        Command::new(JUX)
+            .current_dir(root)
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--preset",
+                "minimal",
+                "--select",
+                "suspicious/lowercase-long-suffix",
+                "--threads",
+                "2",
+            ])
+            .args(args)
+            .output()
+            .expect("run check")
+    };
+    let selected = run(&["src/main/java/A.java"]);
+    assert_eq!(
+        selected.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let report: Value = serde_json::from_slice(&selected.stdout).expect("JSON output");
+    assert_eq!(report["summary"]["checked_files"], 1);
+    let path = report["diagnostics"][0]["primary_span"]["path"]
+        .as_str()
+        .expect("diagnostic path");
+    assert!(
+        path.ends_with("A.java"),
+        "unexpected diagnostic path: {path}"
+    );
+    assert!(!path.ends_with("B.java"), "unselected file was checked");
+
+    let outside = run(&["extra/Outside.java"]);
+    assert_eq!(
+        outside.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&outside.stderr)
+    );
+    let report: Value = serde_json::from_slice(&outside.stdout).expect("JSON output");
+    assert_eq!(report["summary"]["checked_files"], 1);
+    let path = report["diagnostics"][0]["primary_span"]["path"]
+        .as_str()
+        .expect("diagnostic path");
+    assert!(
+        path.ends_with("Outside.java"),
+        "unexpected diagnostic path: {path}"
+    );
+
+    for args in [
+        &["--module", "does-not-exist", "src/main/java/A.java"][..],
+        &[
+            "--module",
+            "does-not-exist",
+            "--stdin-filename",
+            "src/main/java/A.java",
+        ][..],
+    ] {
+        let missing = run(args);
+        assert_ne!(missing.status.code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&missing.stderr).contains("no matching project module"),
+            "stderr: {}",
+            String::from_utf8_lossy(&missing.stderr)
+        );
+    }
+}
+
+#[test]
+fn check_duplicate_roots_are_deduplicated_across_threads() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path();
+    fs::write(root.join("jux.toml"), "[package]\nname = 'fixture'\n").expect("manifest");
+    let source = root.join("src/main/java/A.java");
+    fs::create_dir_all(source.parent().expect("parent")).expect("create source dir");
+    fs::write(&source, "class A { long n = 1l; }\n").expect("write source");
+    let run = |threads: &str| {
+        Command::new(JUX)
+            .current_dir(root)
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--preset",
+                "minimal",
+                "--select",
+                "suspicious/lowercase-long-suffix",
+                "--threads",
+                threads,
+                "src/main/java",
+                "src/main/java",
+                ".",
+            ])
+            .output()
+            .expect("run check")
+    };
+    let one = run("1");
+    let four = run("4");
+    assert_eq!(
+        one.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&one.stderr)
+    );
+    assert_eq!(
+        four.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&four.stderr)
+    );
+    assert_eq!(one.stdout, four.stdout, "output must not depend on threads");
+    let report: Value = serde_json::from_slice(&one.stdout).expect("JSON output");
+    assert_eq!(report["summary"]["checked_files"], 1);
+}
+
+#[test]
 fn readme_manifest_checks_local_source() {
     let readme = include_str!("../../../README.md").replace("\r\n", "\n");
     let section = readme
