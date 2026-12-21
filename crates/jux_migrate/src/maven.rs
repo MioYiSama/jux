@@ -303,6 +303,7 @@ fn project(path: &Path, resolver: &EffectivePomResolver<'_>) -> Result<Project, 
 }
 
 fn discover(
+    root: &Path,
     path: &Path,
     resolver: &EffectivePomResolver<'_>,
     projects: &mut Vec<Project>,
@@ -329,13 +330,23 @@ fn discover(
     let base = base.to_owned();
     projects.push(project);
     for module in modules {
-        let candidate = base.join(module);
-        let pom = if candidate.is_dir() {
-            candidate.join("pom.xml")
+        let joined = base.join(&module);
+        let module_path = jux_vfs::resolve_within(root, &joined)
+            .map_err(|source| MigrationError::Io {
+                path: joined.clone(),
+                source,
+            })?
+            .ok_or_else(|| {
+                MigrationError::Maven(format!(
+                    "Maven module {module:?} escapes the migration root"
+                ))
+            })?;
+        let pom = if module_path.is_dir() {
+            module_path.join("pom.xml")
         } else {
-            candidate
+            module_path
         };
-        discover(&pom, resolver, projects, seen)?;
+        discover(root, &pom, resolver, projects, seen)?;
     }
     Ok(())
 }
@@ -588,6 +599,14 @@ fn selected_toolchain(project: &Project) -> Result<Map<String, Value>, Migration
     reason = "the migration phases share reactor and per-project state throughout the plan"
 )]
 pub fn migrate_maven_workspace(pom_path: &Path) -> Result<MavenMigrationPlan, MigrationError> {
+    let pom_absolute = jux_vfs::normalize_path(pom_path).map_err(|source| MigrationError::Io {
+        path: pom_path.to_owned(),
+        source,
+    })?;
+    let migration_root = pom_absolute
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
     let raw =
         RawPom::parse(&read_file(pom_path)?).map_err(|e| MigrationError::Maven(e.to_string()))?;
     let mut repositories = raw.repositories;
@@ -607,7 +626,13 @@ pub fn migrate_maven_workspace(pom_path: &Path) -> Result<MavenMigrationPlan, Mi
         .map_err(|e| MigrationError::Maven(e.to_string()))?;
     let resolver = EffectivePomResolver::new(&client);
     let mut projects = Vec::new();
-    discover(pom_path, &resolver, &mut projects, &mut BTreeSet::new())?;
+    discover(
+        &migration_root,
+        pom_path,
+        &resolver,
+        &mut projects,
+        &mut BTreeSet::new(),
+    )?;
     let root = &projects[0];
     let root_dir = root.path.parent().unwrap_or(Path::new("."));
     let reactor = projects.len() > 1 || root.node.child("modules").is_some();
@@ -967,6 +992,24 @@ pub fn migrate_maven_workspace(pom_path: &Path) -> Result<MavenMigrationPlan, Mi
             compile.remove("source");
             compile.remove("target");
         }
+        for (field, values) in &sources {
+            if let Some(paths) = values.as_array() {
+                for path in paths.iter().filter_map(Value::as_str) {
+                    let candidate = base.join(path);
+                    if jux_vfs::resolve_within(&migration_root, &candidate)
+                        .map_err(|source| MigrationError::Io {
+                            path: candidate.clone(),
+                            source,
+                        })?
+                        .is_none()
+                    {
+                        return Err(MigrationError::Maven(format!(
+                            "Maven sources.{field} directory {path:?} escapes the migration root"
+                        )));
+                    }
+                }
+            }
+        }
         section(&mut doc, "compile", compile)?;
         section(&mut doc, "sources", sources)?;
         for (name, entries) in sections {
@@ -1024,6 +1067,20 @@ pub fn migrate_maven_workspace(pom_path: &Path) -> Result<MavenMigrationPlan, Mi
             original,
             content: doc.to_string(),
         });
+    }
+    for file in &files {
+        if jux_vfs::resolve_within(&migration_root, &file.path)
+            .map_err(|source| MigrationError::Io {
+                path: file.path.clone(),
+                source,
+            })?
+            .is_none()
+        {
+            return Err(MigrationError::Maven(format!(
+                "planned manifest {} escapes the migration root",
+                file.path.display()
+            )));
+        }
     }
     Ok(MavenMigrationPlan {
         files,

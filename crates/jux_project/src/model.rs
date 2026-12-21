@@ -265,6 +265,7 @@ impl ProjectModel {
             }
         }
         for module in &self.modules {
+            validate_module_paths(self, module)?;
             if module.id.ends_with("#test") {
                 return Err(ProjectError::InvalidModel(format!(
                     "module id {:?} uses the reserved #test suffix",
@@ -376,6 +377,46 @@ impl ProjectModel {
         }
         Ok(())
     }
+}
+
+/// Checks that a module's filesystem roots and output directories stay inside the workspace.
+///
+/// # Errors
+/// Returns an error when normalization fails or a path escapes the workspace root.
+pub(crate) fn validate_module_paths(
+    model: &ProjectModel,
+    module: &ModuleModel,
+) -> Result<(), ProjectError> {
+    let root = jux_vfs::normalize_path(&model.workspace_root)?;
+    let check = |label: &str, path: &Path| -> Result<(), ProjectError> {
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        let resolved = jux_vfs::normalize_path(&joined)?;
+        if !resolved.starts_with(&root) {
+            return Err(ProjectError::InvalidModel(format!(
+                "module {:?} {label} {} escapes workspace root {}",
+                module.id,
+                resolved.display(),
+                root.display()
+            )));
+        }
+        Ok(())
+    };
+    check("root", &module.root)?;
+    for source in &module.source_roots {
+        check("source root", &source.path)?;
+    }
+    check("main output directory", &module.output_dirs.main)?;
+    check("test output directory", &module.output_dirs.test)?;
+    if let Some(test) = &module.test_compilation {
+        for generated in &test.generated_roots {
+            check("generated test root", generated)?;
+        }
+    }
+    Ok(())
 }
 
 /// Build system that supplied the model.

@@ -134,6 +134,7 @@ fn model_from_workspace(
         });
     }
     restore_workspace_dependencies(workspace, &mut model)?;
+    model.validate()?;
     Ok(model)
 }
 

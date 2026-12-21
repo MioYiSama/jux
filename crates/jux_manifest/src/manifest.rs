@@ -424,6 +424,30 @@ const DEPENDENCY_KEYS: &[&str] = &[
     "extra-inputs",
 ];
 
+fn validate_source_paths(path: &Path, sources: Option<&toml::Value>) -> Result<(), ManifestError> {
+    let Some(table) = sources.and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for field in SOURCES_KEYS {
+        let Some(values) = table.get(*field).and_then(toml::Value::as_array) else {
+            continue;
+        };
+        for value in values.iter().filter_map(toml::Value::as_str) {
+            if value.is_empty()
+                || value.starts_with('/')
+                || value.contains(['\\', ':'])
+                || std::path::Path::new(value).is_absolute()
+            {
+                return Err(ManifestError::new(
+                    path,
+                    format!("sources.{field}: expected a relative portable path, got {value:?}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_document(document: &toml::Value, path: &Path) -> Result<(), ManifestError> {
     let Some(root) = document.as_table() else {
         return Err(ManifestError::new(path, "manifest must be a TOML table"));
@@ -444,6 +468,7 @@ fn validate_document(document: &toml::Value, path: &Path) -> Result<(), Manifest
     validate_table_keys(path, "toolchain", root.get("toolchain"), TOOLCHAIN_KEYS)?;
     validate_table_keys(path, "compile", root.get("compile"), COMPILE_KEYS)?;
     validate_table_keys(path, "sources", root.get("sources"), SOURCES_KEYS)?;
+    validate_source_paths(path, root.get("sources"))?;
     validate_table_keys(path, "test", root.get("test"), TEST_KEYS)?;
     if let Some(tasks) = root.get("tasks").and_then(toml::Value::as_table) {
         for (name, task) in tasks {

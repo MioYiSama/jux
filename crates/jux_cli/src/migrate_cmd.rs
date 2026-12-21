@@ -93,7 +93,22 @@ fn migrate_maven(args: &MigrateArgs) -> Result<ExitCode> {
         "--editorconfig and --output are only supported for Checkstyle migration"
     );
     let pom = args.path.as_deref().unwrap_or_else(|| Path::new("pom.xml"));
+    let pom_absolute = if pom.is_absolute() {
+        pom.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(pom)
+    };
+    let migration_root =
+        jux_vfs::normalize_path(pom_absolute.parent().unwrap_or_else(|| Path::new(".")))?;
     let mut plan = jux_migrate::migrate_maven_workspace(pom)?;
+    for file in &plan.files {
+        anyhow::ensure!(
+            jux_vfs::resolve_within(&migration_root, &file.path)?.is_some(),
+            "planned manifest {} escapes migration root {}",
+            file.path.display(),
+            migration_root.display()
+        );
+    }
     let mut stdout = io::stdout().lock();
     if args.dry_run {
         for file in &plan.files {

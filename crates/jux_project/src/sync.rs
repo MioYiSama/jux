@@ -36,6 +36,7 @@ pub fn sync(path: &Path, jdk: Option<&str>) -> Result<ProjectModel, SyncError> {
         BuildSystemKind::Detached => return Ok(model),
     }
     crate::completeness::audit_static_gaps(&mut model)?;
+    model.validate()?;
     Ok(model)
 }
 

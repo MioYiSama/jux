@@ -1,4 +1,4 @@
-//! File identity, disk snapshots and in-memory source overlays.
+//! File identity, disk snapshots, in-memory source overlays, and path confinement.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,9 @@ use std::time::UNIX_EPOCH;
 use jux_base::{Digest, FileId};
 use rustc_hash::FxHashMap;
 use thiserror::Error;
+
+mod path;
+pub use path::{normalize_path, resolve_within};
 
 /// A real filesystem path or an ephemeral virtual name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

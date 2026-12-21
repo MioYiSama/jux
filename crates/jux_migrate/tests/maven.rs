@@ -319,3 +319,40 @@ fn conditional_profile_default_only_is_not_reported() {
         plan.unmapped_plugins
     );
 }
+
+#[test]
+fn maven_module_outside_root_is_rejected() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path().join("root");
+    write(
+        &root,
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging><modules><module>../outside</module></modules></project>",
+    );
+    write(
+        dir.path(),
+        "outside/pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>outside</artifactId></project>",
+    );
+    let error = migrate_maven_workspace(&root.join("pom.xml"))
+        .expect_err("module outside the migration root must be rejected")
+        .to_string();
+    assert!(error.contains("escapes"), "{error}");
+    assert!(!dir.path().join("outside/jux.toml").exists());
+}
+
+#[test]
+fn maven_source_directory_outside_root_is_rejected() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path().join("root");
+    write(
+        &root,
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>root</artifactId><version>1</version><build><sourceDirectory>../outside-src</sourceDirectory></build></project>",
+    );
+    fs::create_dir_all(dir.path().join("outside-src")).expect("outside source directory");
+    let error = migrate_maven_workspace(&root.join("pom.xml"))
+        .expect_err("source directory outside the migration root must be rejected")
+        .to_string();
+    assert!(error.contains("escapes"), "{error}");
+}

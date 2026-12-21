@@ -318,30 +318,7 @@ pub fn source_archives(model: &ProjectModel) -> HashMap<PathBuf, PathBuf> {
 /// # Errors
 /// Returns a filesystem error when the path cannot be normalized.
 pub fn normalize_path(path: &Path) -> std::io::Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
-    let mut ancestor = absolute.as_path();
-    let mut missing = Vec::new();
-    loop {
-        match dunce::canonicalize(ancestor) {
-            Ok(mut existing) => {
-                for component in missing.iter().rev() {
-                    existing.push(component);
-                }
-                return Ok(existing);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = ancestor.file_name() else {
-                    return Err(error);
-                };
-                missing.push(name.to_os_string());
-                let Some(parent) = ancestor.parent() else {
-                    return Err(error);
-                };
-                ancestor = parent;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    jux_vfs::normalize_path(path)
 }
 
 /// Assigns paths to their most specific project source root or module.

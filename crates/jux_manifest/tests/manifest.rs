@@ -839,3 +839,21 @@ fn workspace_lint_is_opaque_to_manifest_but_rejects_non_table() {
     assert!(error.contains("workspace.lint"), "{error}");
     assert!(error.contains("must be a table"), "{error}");
 }
+
+#[test]
+fn source_paths_must_be_relative_portable_strings() {
+    for field in ["main", "resources", "test", "test-resources"] {
+        for value in ["", "/abs", "C:\\src", "src\\main", "C:/src"] {
+            let text = format!("[sources]\n{field} = [{value:?}]\n");
+            assert!(
+                Manifest::from_toml(&text).is_err(),
+                "field {field} should reject {value:?}"
+            );
+        }
+        for value in ["src/main/java", "../shared/src"] {
+            let text = format!("[sources]\n{field} = [{value:?}]\n");
+            Manifest::from_toml(&text)
+                .unwrap_or_else(|error| panic!("field {field} should accept {value:?}: {error}"));
+        }
+    }
+}

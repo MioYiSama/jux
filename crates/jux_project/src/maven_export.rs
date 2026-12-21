@@ -260,6 +260,7 @@ pub(crate) fn export(model: &mut ProjectModel) -> Result<(), SyncError> {
     for (id, detail) in failures {
         sync::gap(model, (!id.is_empty()).then_some(id), detail);
     }
+    model.validate()?;
     Ok(())
 }
 
@@ -404,19 +405,23 @@ fn load_effective(
     let xml = parse_xml(&std::fs::read_to_string(output)?)?;
     let effective = xml.child("projects").unwrap_or(&xml);
     let mut configs = Vec::with_capacity(model.modules.len());
-    for module in &mut model.modules {
-        let mut candidates = effective.children.iter().filter(|project| {
-            project.name == "project" && project.value("artifactId") == Some(&module.name)
-        });
-        let config = if let (Some(project), None) = (candidates.next(), candidates.next()) {
-            apply_effective(module, project)
-        } else {
-            failures.push((
-                module.id.clone(),
-                "Maven effective POM does not uniquely identify this module".into(),
-            ));
-            CompilerConfig::default()
+    for index in 0..model.modules.len() {
+        let config = {
+            let module = &mut model.modules[index];
+            let mut candidates = effective.children.iter().filter(|project| {
+                project.name == "project" && project.value("artifactId") == Some(&module.name)
+            });
+            if let (Some(project), None) = (candidates.next(), candidates.next()) {
+                apply_effective(module, project)
+            } else {
+                failures.push((
+                    module.id.clone(),
+                    "Maven effective POM does not uniquely identify this module".into(),
+                ));
+                CompilerConfig::default()
+            }
         };
+        crate::model::validate_module_paths(model, &model.modules[index])?;
         configs.push(config);
     }
     for project in effective

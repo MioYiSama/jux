@@ -99,6 +99,7 @@ fn from_build_files(start: &Path, jdk: Option<&str>) -> Result<ProjectModel, Pro
         BuildSystemKind::Gradle => discover_gradle(&mut model, &root)?,
         BuildSystemKind::Jux | BuildSystemKind::Detached => unreachable!(),
     }
+    model.validate()?;
     audit_static_gaps(&mut model)?;
     Ok(model)
 }
@@ -121,6 +122,7 @@ pub fn detached(root: &Path, jdk: Option<&str>) -> Result<ProjectModel, ProjectE
         kind: SourceRootKind::Main,
     }];
     model.modules.push(module);
+    model.validate()?;
     Ok(model)
 }
 
@@ -420,7 +422,17 @@ fn discover_maven(
         for child in &modules.children {
             if child.name == "module" && !child.text.trim().is_empty() && !child.text.contains("${")
             {
-                let child_root = root.join(child.text.trim());
+                let workspace_root =
+                    crate::workspace_layout::normalize_path(&model.workspace_root)?;
+                let child_root =
+                    crate::workspace_layout::normalize_path(&root.join(child.text.trim()))?;
+                if !child_root.starts_with(&workspace_root) {
+                    return Err(ProjectError::InvalidModel(format!(
+                        "Maven module {} escapes workspace root {}",
+                        child.text.trim(),
+                        workspace_root.display()
+                    )));
+                }
                 if child_root.join("pom.xml").is_file() {
                     discover_maven(model, &child_root, visited)?;
                 } else {
@@ -437,6 +449,7 @@ fn discover_maven(
             }
         }
     }
+    model.validate()?;
     Ok(())
 }
 
@@ -595,6 +608,38 @@ fn gradle_compiler_args(line: &str) -> Vec<String> {
     args
 }
 
+fn gradle_includes(
+    root: &Path,
+    workspace_root: &Path,
+    settings: &str,
+) -> Result<Vec<(String, PathBuf)>, ProjectError> {
+    let mut modules = Vec::new();
+    for line in settings
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("include ") || line.starts_with("include("))
+    {
+        for (i, part) in line.split(['\'', '"']).enumerate() {
+            if i % 2 == 1 && !part.is_empty() {
+                let id = format!(":{}", part.trim_start_matches(':'));
+                let dir = crate::workspace_layout::normalize_path(
+                    &root.join(id.trim_start_matches(':').replace(':', "/")),
+                )?;
+                if !dir.starts_with(workspace_root) {
+                    return Err(ProjectError::InvalidModel(format!(
+                        "Gradle include {part:?} escapes workspace root {}",
+                        workspace_root.display()
+                    )));
+                }
+                if !modules.iter().any(|(existing, _)| existing == &id) {
+                    modules.push((id, dir));
+                }
+            }
+        }
+    }
+    Ok(modules)
+}
+
 fn discover_gradle(model: &mut ProjectModel, root: &Path) -> Result<(), ProjectError> {
     let settings = [
         root.join("settings.gradle"),
@@ -613,21 +658,8 @@ fn discover_gradle(model: &mut ProjectModel, root: &Path) -> Result<(), ProjectE
         {
             model.completeness.add_gap(ModelGap { kind: ModelGapKind::UnresolvedBuildConfiguration, module_id: None, source: Some(settings.clone()), detail: "Gradle settings contain dynamic includes or project directory mappings; run jux metadata --sync".into() });
         }
-        for line in text
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("include ") || line.starts_with("include("))
-        {
-            for (i, part) in line.split(['\'', '"']).enumerate() {
-                if i % 2 == 1 && !part.is_empty() {
-                    let id = format!(":{}", part.trim_start_matches(':'));
-                    let dir = root.join(id.trim_start_matches(':').replace(':', "/"));
-                    if !modules.iter().any(|(existing, _)| existing == &id) {
-                        modules.push((id, dir));
-                    }
-                }
-            }
-        }
+        let workspace_root = crate::workspace_layout::normalize_path(&model.workspace_root)?;
+        modules.extend(gradle_includes(root, &workspace_root, &text)?);
     }
     for (id, dir) in modules {
         let mut module = module(&dir, id, BuildSystemKind::Gradle);
@@ -692,5 +724,6 @@ fn discover_gradle(model: &mut ProjectModel, root: &Path) -> Result<(), ProjectE
         }
         model.modules.push(module);
     }
+    model.validate()?;
     Ok(())
 }

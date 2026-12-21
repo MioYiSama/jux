@@ -93,6 +93,8 @@ java = "21"
 
 受管输出目录固定为 `target/classes`（主）与 `target/test-classes`（测试）；APT 生成源码目录固定为 `target/jux/generated-sources/apt/main` 与 `target/jux/generated-sources/apt/test`，不可通过 `[sources]` 配置。
 
+所有路径必须是相对路径并使用 `/` 分隔（禁止空字符串、绝对路径、`\` 与 `:`）；解析后必须位于 Workspace 根目录内（独立项目即模块根目录内）。Workspace 成员可使用根目录内的 `../` 共享目录，越界路径会报错并被拒绝。
+
 ---
 
 ## 6. 依赖表

@@ -365,7 +365,7 @@ fn v1_validation_covers_module_outputs_test_views_and_relative_paths() {
     );
 
     let mut relative = base.clone();
-    relative.workspace_root = ".".into();
+    relative.workspace_root = normalized(root);
     let module = &mut relative.modules[0];
     module.root = ".".into();
     module.source_roots[3] = SourceRoot {

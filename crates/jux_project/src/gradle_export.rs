@@ -340,6 +340,7 @@ fn apply_export(model: &mut ProjectModel, exported: Vec<GradleModule>) -> Result
         argument_gaps.extend(gaps.into_iter().map(|gap| (data.id.clone(), gap)));
     }
     model.modules = modules;
+    model.validate()?;
     for (id, detail) in argument_gaps {
         sync::gap(model, Some(id), detail);
     }
