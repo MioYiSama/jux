@@ -1896,15 +1896,18 @@ impl Check<'_> {
             })
             .collect();
         for (param, arg) in decl.type_params.iter().zip(arguments) {
-            let wildcard_extends = arg.kind() == K::WildcardType
-                && arg.child_tokens().any(|t| t.kind() == K::ExtendsKw);
-            let Some(actual) = type_node(arg) else {
+            let wildcard = arg.kind() == K::WildcardType;
+            let wildcard_extends = wildcard && arg.child_tokens().any(|t| t.kind() == K::ExtendsKw);
+            let actual = if wildcard {
+                arg.children()
+                    .find(|n| matches!(n.kind(), K::ClassType | K::ArrayType))
+            } else {
+                type_node(arg)
+            };
+            let Some(actual) = actual else {
                 continue;
             };
             let actual_text = type_text(&actual);
-            if actual_text == "?" {
-                continue;
-            }
             let base_name = type_base_name(&actual);
             if parameter_in_scope(arg, &base_name) {
                 continue;

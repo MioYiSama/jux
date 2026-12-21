@@ -210,7 +210,7 @@ fn gitignore_applies_without_git_repository() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&out.stdout).replace('\\', "/");
     assert!(
         stdout.contains("src/Main.java"),
         "source file must be reported; stdout={stdout}"
