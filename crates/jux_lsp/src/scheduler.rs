@@ -106,7 +106,19 @@ impl Pool {
                 loop {
                     let job = select_biased! {recv(urgent)->v=>v,recv(background)->v=>v};
                     let Ok(job) = job else { break };
-                    if tx.send(job.execute(&spent)).is_err() {
+                    let stamp = job.stamp;
+                    let id = job.id.clone();
+                    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.execute(&spent)
+                    }))
+                    .unwrap_or_else(|_| Finished {
+                        stamp,
+                        output: id
+                            .as_ref()
+                            .map(|_| Output::Reply(Err(crate::failed("analysis worker panicked")))),
+                        id,
+                    });
+                    if tx.send(finished).is_err() {
                         break;
                     }
                 }
