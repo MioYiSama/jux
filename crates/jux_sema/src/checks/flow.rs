@@ -190,6 +190,160 @@ fn same_parameter_type(left: &str, right: &str) -> bool {
     simple(left) == simple(right)
 }
 
+fn raw_type_name(name: &str) -> String {
+    name.trim()
+        .split('<')
+        .next()
+        .unwrap_or(name)
+        .replace(char::is_whitespace, "")
+}
+
+fn binding_name(node: &SyntaxNode) -> Option<String> {
+    match node.kind() {
+        K::VarDeclarator | K::CatchParam => node
+            .child_tokens()
+            .find(|t| t.kind() == K::Ident)
+            .map(|t| t.text().to_owned()),
+        K::EnhancedForStmt => node
+            .child_tokens()
+            .find(|t| t.kind() == K::Ident)
+            .map(|t| t.text().to_owned()),
+        K::TypePattern | K::LambdaParam => node
+            .child_tokens()
+            .filter(|t| t.kind() == K::Ident)
+            .last()
+            .map(|t| t.text().to_owned()),
+        _ => None,
+    }
+}
+
+fn pattern_binds(node: &SyntaxNode, name: &str) -> bool {
+    matches!(node.kind(), K::TypePattern | K::RecordPattern)
+        && ((node.kind() == K::TypePattern && binding_name(node).as_deref() == Some(name))
+            || node
+                .descendants()
+                .filter(|n| n.kind() == K::TypePattern)
+                .any(|n| binding_name(&n).as_deref() == Some(name)))
+}
+
+fn lexically_bound(node: &SyntaxNode, name: &str) -> bool {
+    let position = node.text_range().start();
+    for ancestor in node.ancestors() {
+        match ancestor.kind() {
+            K::Block => {
+                for declaration in ancestor
+                    .children()
+                    .filter(|n| n.kind() == K::LocalVarDeclStmt)
+                {
+                    for var in declaration
+                        .children()
+                        .filter(|n| n.kind() == K::VarDeclarator)
+                    {
+                        if var.text_range().start() < position
+                            && binding_name(&var).as_deref() == Some(name)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            K::CatchClause => {
+                if ancestor
+                    .children()
+                    .any(|n| n.kind() == K::CatchParam && binding_name(&n).as_deref() == Some(name))
+                {
+                    return true;
+                }
+            }
+            K::ForStmt => {
+                if ancestor.children().any(|init| {
+                    init.kind() == K::ForInit
+                        && init.descendants().any(|n| {
+                            n.kind() == K::VarDeclarator
+                                && n.text_range().start() < position
+                                && binding_name(&n).as_deref() == Some(name)
+                        })
+                }) {
+                    return true;
+                }
+            }
+            K::EnhancedForStmt => {
+                if binding_name(&ancestor).as_deref() == Some(name)
+                    && ancestor
+                        .children()
+                        .last()
+                        .is_some_and(|body| body.text_range().contains_range(node.text_range()))
+                {
+                    return true;
+                }
+            }
+            K::SwitchGroup | K::SwitchRule => {
+                if ancestor
+                    .descendants()
+                    .any(|n| n.text_range().start() < position && pattern_binds(&n, name))
+                {
+                    return true;
+                }
+            }
+            K::LambdaExpr => {
+                if ancestor
+                    .children()
+                    .filter(|n| n.kind() == K::LambdaParamList)
+                    .flat_map(|list| list.children().filter(|n| n.kind() == K::LambdaParam))
+                    .any(|param| binding_name(&param).as_deref() == Some(name))
+                {
+                    return true;
+                }
+            }
+            K::ClassBody => break,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn known_non_resource(name: &str) -> bool {
+    matches!(
+        simple(name),
+        "boolean"
+            | "byte"
+            | "short"
+            | "char"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "void"
+            | "Object"
+            | "String"
+            | "Class"
+            | "Number"
+            | "Integer"
+            | "Double"
+            | "Long"
+            | "Boolean"
+            | "Character"
+            | "Byte"
+            | "Short"
+            | "Float"
+            | "Void"
+            | "Enum"
+            | "Exception"
+            | "RuntimeException"
+            | "Throwable"
+            | "Error"
+            | "Runnable"
+            | "Comparable"
+            | "Iterable"
+            | "CharSequence"
+            | "StringBuilder"
+    )
+}
+
+fn is_closeable_name(name: &str) -> bool {
+    matches!(simple(name), "AutoCloseable" | "Closeable")
+}
+
 fn is_this(node: &SyntaxNode) -> bool {
     node.kind() == K::ThisExpr
         || node.kind() == K::ParenExpr && node.children().next().is_some_and(|n| is_this(&n))
@@ -1968,16 +2122,38 @@ impl Check<'_> {
             }
             return (!unknown).then_some(false);
         }
-        let mut stack = vec![(self.file, name.to_owned(), None)];
-        let mut visited = FxHashSet::default();
-        let mut unknown = false;
-        while let Some((file, reference, context)) = stack.pop() {
-            let raw = reference.split('<').next()?.trim();
-            match simple(raw) {
-                "AutoCloseable" | "Closeable" => return Some(true),
-                "Object" | "String" | "Runnable" | "int" | "long" | "boolean" | "double"
-                | "float" | "char" | "byte" | "short" => continue,
-                _ => {}
+        if raw.ends_with("[]")
+            || matches!(
+                simple(&raw),
+                "boolean"
+                    | "byte"
+                    | "short"
+                    | "char"
+                    | "int"
+                    | "long"
+                    | "float"
+                    | "double"
+                    | "void"
+            )
+        {
+            return Some(false);
+        }
+        let source = context
+            .and_then(|class| resolve_in_class(self.db, class, &raw))
+            .or_else(|| resolve_class(self.db, self.file, &raw))
+            .or_else(|| self.exception_class(self.file, &raw));
+        if let Some(class) = source {
+            return self.source_resource_type(class);
+        }
+        if is_closeable_name(&raw) {
+            return Some(true);
+        }
+        if known_non_resource(&raw) {
+            return Some(false);
+        }
+        if let Some(binary) = self.exception_binary_type(self.file, &raw) {
+            if matches!(binary.name.as_str(), "AutoCloseable" | "Closeable") {
+                return Some(true);
             }
             let mut stack = vec![binary];
             let mut seen = FxHashSet::default();
@@ -2304,23 +2480,36 @@ impl Check<'_> {
         let decl = resource.children().find(|n| n.kind() == K::VarDeclarator);
         let expr = resource
             .children()
-            .find(|n| matches!(n.kind(), K::NameExpr | K::FieldAccessExpr));
+            .find(|n| matches!(n.kind(), K::NameExpr | K::FieldAccessExpr))
+            .or_else(|| {
+                decl.as_ref()
+                    .and_then(|decl| decl.children().find(|n| !matches!(n.kind(), K::ArrayDim)))
+            });
+        let inferred = |expr: &SyntaxNode| {
+            facts
+                .expr_types
+                .iter()
+                .find(|(range, _, _)| *range == expr.text_range())
+                .map(|(_, ty, _)| ty.clone())
+        };
         let text = type_node
             .as_ref()
             .map(SyntaxNode::to_full_string)
             .or_else(|| {
                 let expr = expr.as_ref()?;
-                facts
-                    .expr_types
-                    .iter()
-                    .find(|(range, _, _)| *range == expr.text_range())
-                    .map(|(_, ty, _)| ty.clone())
+                inferred(expr)
                     .or_else(|| {
                         method
                             .params
                             .iter()
                             .find(|p| expr.first_token().is_some_and(|t| t.text() == p.name))
                             .map(|p| p.ty.clone())
+                    })
+                    .or_else(|| {
+                        let name = expr.first_token()?.text().to_owned();
+                        class
+                            .and_then(|class| self.class_field(class, &name))
+                            .map(|(ty, _)| ty)
                     })
             });
         let Some(text) = text else { return };

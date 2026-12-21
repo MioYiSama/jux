@@ -602,6 +602,180 @@ impl Check<'_> {
         }
     }
 
+    fn class_for_type(&self, node: &SyntaxNode) -> Option<ClassId> {
+        let name = node.child_tokens().find(|t| t.kind() == K::Ident)?;
+        let map = file_source_map(self.db, self.file);
+        let index = map
+            .type_spans
+            .iter()
+            .position(|span| span.name_range == name.text_range())?;
+        Some(ClassId::new(self.db, self.file, ordinal(index)))
+    }
+
+    fn resolve_receiver_type(&self, class: ClassId, text: &str) -> ReceiverType {
+        let raw = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>();
+        let raw = raw.split('<').next().unwrap_or(&raw);
+        if raw.is_empty() || matches!(raw, "var" | "void") {
+            return ReceiverType::Shadowed;
+        }
+        if matches!(
+            raw,
+            "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double"
+        ) {
+            return ReceiverType::Shadowed;
+        }
+        if let Some(owner) = resolve_in_class(self.db, class, raw) {
+            return ReceiverType::Source(owner);
+        }
+        if let Some((_, shape)) = binary_parent(self.db, class, raw) {
+            return ReceiverType::Binary(shape);
+        }
+        ReceiverType::Shadowed
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lexical receiver lookup handles each binding scope in source order"
+    )]
+    fn receiver_declaration(
+        &self,
+        call: &SyntaxNode,
+        receiver_name: &str,
+        class: ClassId,
+    ) -> Option<ReceiverType> {
+        let position = call.text_range().start();
+        let type_of = |node: &SyntaxNode| {
+            node.children()
+                .find(|n| matches!(n.kind(), K::ClassType | K::PrimitiveType | K::VarType))
+                .map_or_else(
+                    || ReceiverType::Shadowed,
+                    |ty| self.resolve_receiver_type(class, &ty.to_full_string()),
+                )
+        };
+        for ancestor in call.ancestors() {
+            match ancestor.kind() {
+                K::Block => {
+                    let mut found: Option<(jux_base::Utf8Offset, SyntaxNode)> = None;
+                    for local in ancestor
+                        .children()
+                        .filter(|n| n.kind() == K::LocalVarDeclStmt)
+                    {
+                        for var in local.children().filter(|n| n.kind() == K::VarDeclarator) {
+                            let start = var.text_range().start();
+                            if start < position
+                                && var
+                                    .child_tokens()
+                                    .any(|t| t.kind() == K::Ident && t.text() == receiver_name)
+                                && found.as_ref().is_none_or(|(last, _)| start >= *last)
+                            {
+                                found = Some((start, local.clone()));
+                            }
+                        }
+                    }
+                    if let Some((_, declaration)) = found {
+                        return Some(type_of(&declaration));
+                    }
+                }
+                K::CatchClause => {
+                    if let Some(param) = ancestor.children().find(|n| {
+                        n.kind() == K::CatchParam
+                            && n.child_tokens()
+                                .any(|t| t.kind() == K::Ident && t.text() == receiver_name)
+                    }) {
+                        return Some(type_of(&param));
+                    }
+                }
+                K::ForStmt => {
+                    if let Some(init) = ancestor.children().find(|n| n.kind() == K::ForInit)
+                        && init.descendants().any(|n| {
+                            n.kind() == K::VarDeclarator
+                                && n.text_range().start() < position
+                                && n.child_tokens()
+                                    .any(|t| t.kind() == K::Ident && t.text() == receiver_name)
+                        })
+                    {
+                        return Some(type_of(&init));
+                    }
+                }
+                K::EnhancedForStmt => {
+                    if ancestor
+                        .child_tokens()
+                        .any(|t| t.kind() == K::Ident && t.text() == receiver_name)
+                    {
+                        return Some(type_of(&ancestor));
+                    }
+                }
+                K::LambdaExpr => {
+                    if let Some(param) = ancestor
+                        .children()
+                        .filter(|n| n.kind() == K::LambdaParamList)
+                        .flat_map(|list| list.children().filter(|n| n.kind() == K::LambdaParam))
+                        .find(|param| {
+                            param
+                                .child_tokens()
+                                .any(|t| t.kind() == K::Ident && t.text() == receiver_name)
+                                && param
+                                    .child_tokens()
+                                    .filter(|t| t.kind() == K::Ident)
+                                    .count()
+                                    == 1
+                        })
+                    {
+                        return Some(type_of(&param));
+                    }
+                }
+                K::MethodDecl | K::ConstructorDecl => {
+                    if let Some(param) = ancestor
+                        .children()
+                        .find(|n| n.kind() == K::ParamList)
+                        .into_iter()
+                        .flat_map(|list| list.children().filter(|n| n.kind() == K::Param))
+                        .find(|param| {
+                            param
+                                .child_tokens()
+                                .any(|t| t.kind() == K::Ident && t.text() == receiver_name)
+                        })
+                    {
+                        return Some(type_of(&param));
+                    }
+                }
+                K::ClassBody => {
+                    let Some(owner) = ancestor.parent().and_then(|n| self.class_for_type(&n))
+                    else {
+                        continue;
+                    };
+                    let shape = class_members(self.db, owner);
+                    if let Some(field) = shape.fields.iter().find(|f| f.name == receiver_name) {
+                        return Some(self.resolve_receiver_type(owner, &field.ty));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn static_interface_violation(shape: &TypeDeclShape, name: &str, arity: usize) -> bool {
+        if shape.kind != TypeKind::Interface {
+            return false;
+        }
+        let mut methods = shape
+            .methods
+            .iter()
+            .filter(|method| method.name == name && method.params.len() == arity);
+        let mut found = false;
+        for method in methods.by_ref() {
+            found = true;
+            if !has(&method.modifiers, "static") {
+                return false;
+            }
+        }
+        found
+    }
+
     fn static_interface_calls(&mut self, root: &SyntaxNode) {
         for call in root.descendants().filter(|n| n.kind() == K::CallExpr) {
             let Some(access) = call.children().find(|n| n.kind() == K::FieldAccessExpr) else {
@@ -622,10 +796,7 @@ impl Check<'_> {
             let Some(class) = self.enclosing_class(&call) else {
                 continue;
             };
-            let ty = variable_type
-                .to_full_string()
-                .replace(char::is_whitespace, "");
-            let Some(owner) = resolve_in_class(db, class, ty.split('<').next().unwrap_or(&ty))
+            let Some(declaration) = self.receiver_declaration(&call, receiver_name.text(), class)
             else {
                 continue;
             };

@@ -1758,12 +1758,8 @@ impl Check<'_> {
         for (param, arg) in decl.type_params.iter().zip(arguments) {
             let wildcard_extends = arg.kind() == K::WildcardType
                 && arg.child_tokens().any(|t| t.kind() == K::ExtendsKw);
-            let actual = if arg.kind() == K::WildcardType {
-                arg.children().find(|n| n.kind() == K::ClassType)
-            } else if arg.kind() == K::ClassType {
-                Some(arg.clone())
-            } else {
-                None
+            let Some(actual) = type_node(arg) else {
+                continue;
             };
             let actual_text = type_text(&actual);
             if actual_text == "?" {
@@ -1828,6 +1824,84 @@ impl Check<'_> {
                 }
             }
         }
+    }
+
+    fn enclosing_class_id(&self, node: &SyntaxNode) -> Option<jux_hir::ClassId> {
+        let map = file_source_map(self.db, self.file);
+        let range = node.text_range();
+        let (index, _) = map
+            .type_spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.full_range.contains_range(range))
+            .min_by_key(|(_, span)| span.full_range.len())?;
+        let index = u32::try_from(index).ok()?;
+        Some(jux_hir::ClassId::new(self.db, self.file, index))
+    }
+
+    fn type_known(&self, scope: Option<jux_hir::ClassId>, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        if let Some(rest) = text.strip_prefix('?') {
+            let rest = rest.trim();
+            if let Some(bound) = rest.strip_prefix("extends ") {
+                return self.type_known(scope, bound);
+            }
+            if let Some(bound) = rest.strip_prefix("super ") {
+                return self.type_known(scope, bound);
+            }
+            return rest.is_empty();
+        }
+        if let Some(component) = text.strip_suffix("[]") {
+            return self.type_known(scope, component);
+        }
+        let head = text.split('<').next().unwrap_or(text).trim();
+        let simple_name = simple(head);
+        if matches!(
+            simple_name,
+            "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double" | "void"
+        ) {
+            return true;
+        }
+        if scope.is_some_and(|scope| resolve_in_class(self.db, scope, head).is_some())
+            || resolve_class(self.db, self.file, head).is_some()
+        {
+            return true;
+        }
+        if self.binary_type(head).is_some() {
+            return true;
+        }
+        matches!(
+            simple_name,
+            "Object"
+                | "String"
+                | "Class"
+                | "Number"
+                | "Integer"
+                | "Double"
+                | "Long"
+                | "Boolean"
+                | "Character"
+                | "Byte"
+                | "Short"
+                | "Float"
+                | "Void"
+                | "Enum"
+                | "Exception"
+                | "RuntimeException"
+                | "Throwable"
+                | "Error"
+                | "AutoCloseable"
+                | "Runnable"
+                | "Comparable"
+                | "Iterable"
+                | "CharSequence"
+                | "StringBuilder"
+                | "Cloneable"
+                | "Serializable"
+        )
     }
 
     fn dependent_capture_conflict(
@@ -1923,9 +1997,77 @@ impl Check<'_> {
         (!unknown).then_some(false)
     }
 
-    fn unrelated_root_class(&self, actual: jux_hir::ClassId, bound: &str) -> bool {
-        let decl = class_members(self.db, actual);
-        if decl.kind != TypeKind::Class || !decl.extends.is_empty() {
+    fn known_subtype(&self, scope: jux_hir::ClassId, actual: &str, bound: &str) -> bool {
+        if jux_types::contained_subtype(self.db, scope, actual, bound) {
+            return true;
+        }
+        let actual = actual.trim();
+        let bound = bound.trim();
+        if let Some(component) = actual.strip_prefix("? extends ") {
+            return self.known_subtype(scope, component.trim(), bound);
+        }
+        if actual.starts_with('?') {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (actual.strip_suffix("[]"), bound.strip_suffix("[]")) {
+            return self.known_subtype(scope, a, b);
+        }
+        if actual.ends_with("[]") {
+            return matches!(simple(bound), "Object" | "Cloneable" | "Serializable");
+        }
+        let actual_head = actual.split('<').next().unwrap_or(actual).trim();
+        let bound_head = bound.split('<').next().unwrap_or(bound).trim();
+        let bound_simple = simple(bound_head);
+        if matches!(bound_simple, "Object" | "java.lang.Object") {
+            return true;
+        }
+        let actual_class = resolve_in_class(self.db, scope, actual_head)
+            .or_else(|| resolve_class(self.db, self.file, actual_head));
+        if let Some(class) = actual_class {
+            let target = resolve_in_class(self.db, scope, bound_head)
+                .or_else(|| resolve_class(self.db, self.file, bound_head));
+            let mut pending = vec![class];
+            let mut seen = FxHashSet::default();
+            while let Some(current) = pending.pop() {
+                if !seen.insert(current) {
+                    continue;
+                }
+                if target == Some(current) {
+                    return true;
+                }
+                let decl = class_members(self.db, current);
+                if simple(&decl.name) == bound_simple {
+                    return true;
+                }
+                for parent in decl.extends.iter().chain(&decl.implements) {
+                    let raw = parent
+                        .split('<')
+                        .next()
+                        .unwrap_or(parent)
+                        .trim()
+                        .replace(char::is_whitespace, "");
+                    if simple(&raw) == bound_simple || builtin_subtype(&raw, bound_simple) {
+                        return true;
+                    }
+                    if let Some(parent) = resolve_in_class(self.db, current, &raw) {
+                        pending.push(parent);
+                    }
+                }
+            }
+            return false;
+        }
+        builtin_subtype(actual_head, bound_head)
+    }
+
+    fn incompatible_bound(
+        &self,
+        scope: Option<jux_hir::ClassId>,
+        bound: &str,
+        actual: &str,
+    ) -> bool {
+        let bound = bound.trim();
+        let actual = actual.trim();
+        if bound.is_empty() || actual.is_empty() {
             return false;
         }
         if !self.type_known(scope, bound) || !self.type_known(scope, actual) {

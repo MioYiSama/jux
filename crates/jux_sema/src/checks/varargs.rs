@@ -4,8 +4,11 @@ use super::{Check, generics::parameter_in_scope, simple};
 use crate::absolute;
 use jux_augment::class_members;
 use jux_db::{file_decl_shape, file_source_map};
-use jux_hir::{BodyId, ClassId, Symbol, bytecode_class_data, lower_body_hir, resolve_class};
-use jux_syntax::{SyntaxKind as K, SyntaxNode};
+use jux_hir::{
+    BodyId, ClassId, MethodId, Symbol, binary_declaration, bytecode_class_data, lower_body_hir,
+    resolve_class, resolve_in_class,
+};
+use jux_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 fn type_node(node: &SyntaxNode) -> bool {
     matches!(node.kind(), K::ClassType | K::ArrayType | K::PrimitiveType)
@@ -836,19 +839,81 @@ impl Check<'_> {
         }
     }
 
-    fn varargs_field_references(&mut self, root: &SyntaxNode, field: &SyntaxNode) {
+    fn enclosing_class_of(&self, node: &SyntaxNode) -> Option<ClassId> {
+        let map = file_source_map(self.db, self.file);
+        let range = node.text_range();
+        let (index, _) = map
+            .type_spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.full_range.contains_range(range))
+            .min_by_key(|(_, span)| span.full_range.len())?;
+        let index = u32::try_from(index).expect("type count is bounded by file size");
+        Some(ClassId::new(self.db, self.file, index))
+    }
+
+    fn binary_shape(&self, name: &str) -> Option<std::sync::Arc<jux_stub::TypeDeclShape>> {
+        let db = self.db;
+        let view = self.file.view(db);
+        let shape = file_decl_shape(db, self.file);
+        if name.contains('.') {
+            return binary_declaration(db, view, name).map(|(_, ty)| ty);
+        }
+        if let Some(import) = shape
+            .imports
+            .iter()
+            .find(|i| !i.wildcard && !i.is_module && i.path.rsplit('.').next() == Some(name))
+            && let Some(decl) = binary_declaration(db, view, &import.path).map(|(_, ty)| ty)
+        {
+            return Some(decl);
+        }
+        if let Some(package) = &shape.package
+            && let Some(decl) =
+                binary_declaration(db, view, &format!("{package}.{name}")).map(|(_, ty)| ty)
+        {
+            return Some(decl);
+        }
+        let mut result =
+            binary_declaration(db, view, &format!("java.lang.{name}")).map(|(_, ty)| ty);
+        for import in shape.imports.iter().filter(|i| i.wildcard && !i.is_module) {
+            if let Some(decl) =
+                binary_declaration(db, view, &format!("{}.{name}", import.path)).map(|(_, ty)| ty)
+            {
+                if result.is_some() {
+                    return None;
+                }
+                result = Some(decl);
+            }
+        }
+        result
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "field method-reference analysis walks the SAM and target declarations inline"
+    )]
+    fn varargs_field_references(&mut self, _root: &SyntaxNode, field: &SyntaxNode) {
         if suppressed(field, "unchecked") {
             return;
         }
         let Some(ty) = field.children().find(type_node) else {
             return;
         };
-        let target = ty.to_full_string();
-        let Some(interface) = root.descendants().find(|n| {
-            n.kind() == K::InterfaceDecl
-                && n.child_tokens()
-                    .any(|t| t.kind() == K::Ident && t.text() == target.trim())
-        }) else {
+        let target = ty.to_full_string().replace(char::is_whitespace, "");
+        let raw = target.split('<').next().unwrap_or(&target);
+        let scope = self.enclosing_class_of(field);
+        let source = scope
+            .and_then(|class| resolve_in_class(self.db, class, raw))
+            .or_else(|| resolve_class(self.db, self.file, raw));
+        let binary = if source.is_none() {
+            self.binary_shape(raw)
+        } else {
+            None
+        };
+        let Some(interface) = source
+            .map(|class| class_members(self.db, class))
+            .or(binary.as_deref())
+        else {
             return;
         };
         if interface.kind != jux_stub::TypeKind::Interface {

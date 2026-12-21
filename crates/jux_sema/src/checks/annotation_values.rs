@@ -9,6 +9,174 @@ use jux_stub::TypeKind;
 use jux_syntax::{SyntaxKind as K, SyntaxNode};
 use rustc_hash::FxHashSet;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumericKind {
+    Int,
+    Long,
+    Float,
+    Double,
+    Char,
+}
+
+struct Numeric {
+    kind: NumericKind,
+    value: i128,
+    implicit_long: bool,
+}
+
+fn parse_int_literal(text: &str) -> Option<(i128, bool)> {
+    let mut digits = text.replace('_', "");
+    let explicit_long = digits.ends_with(['l', 'L']);
+    if explicit_long {
+        digits.pop();
+    }
+    let (radix, digits) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (16, hex)
+    } else if let Some(binary) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        (2, binary)
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        (8, &digits[1..])
+    } else {
+        (10, digits.as_str())
+    };
+    let value = i128::from_str_radix(digits, radix).ok()?;
+    Some((value, explicit_long))
+}
+
+fn char_literal_value(text: &str) -> i128 {
+    let body = text
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+        .unwrap_or(text);
+    let mut chars = body.chars();
+    match chars.next() {
+        Some('\\') => match chars.next() {
+            Some('n') => 10,
+            Some('t') => 9,
+            Some('r') => 13,
+            Some('b') => 8,
+            Some('f') => 12,
+            Some('s') => 32,
+            Some('\\') => 92,
+            Some('\'') => 39,
+            Some('"') => 34,
+            Some('u') => {
+                let hex: String = chars.take(4).collect();
+                i128::from_str_radix(&hex, 16).unwrap_or(0)
+            }
+            Some(other) => other as i128,
+            None => 0,
+        },
+        Some(ch) => ch as i128,
+        None => 0,
+    }
+}
+
+fn numeric_value(expr: &SyntaxNode) -> Option<Numeric> {
+    match expr.kind() {
+        K::ParenExpr => numeric_value(&expr.children().next()?),
+        K::LiteralExpr => {
+            let token = expr.first_token()?;
+            match token.kind() {
+                K::IntLiteral => {
+                    let (value, explicit_long) = parse_int_literal(token.text())?;
+                    let (kind, implicit_long) = if explicit_long {
+                        (NumericKind::Long, false)
+                    } else if value <= i128::from(i32::MAX) {
+                        (NumericKind::Int, false)
+                    } else {
+                        (NumericKind::Long, true)
+                    };
+                    Some(Numeric {
+                        kind,
+                        value,
+                        implicit_long,
+                    })
+                }
+                K::FloatLiteral => Some(Numeric {
+                    kind: if token.text().ends_with(['f', 'F']) {
+                        NumericKind::Float
+                    } else {
+                        NumericKind::Double
+                    },
+                    value: 0,
+                    implicit_long: false,
+                }),
+                K::CharLiteral => Some(Numeric {
+                    kind: NumericKind::Char,
+                    value: char_literal_value(token.text()),
+                    implicit_long: false,
+                }),
+                _ => None,
+            }
+        }
+        K::PrefixExpr => {
+            let operator = expr.first_token()?;
+            let mut numeric = numeric_value(&expr.children().next()?)?;
+            match operator.kind() {
+                K::Minus => {
+                    if numeric.kind == NumericKind::Long
+                        && numeric.implicit_long
+                        && numeric.value == 2_147_483_648
+                    {
+                        numeric.kind = NumericKind::Int;
+                        numeric.implicit_long = false;
+                    }
+                    numeric.value = -numeric.value;
+                }
+                K::Plus => {}
+                K::Tilde => {
+                    if matches!(numeric.kind, NumericKind::Int | NumericKind::Long) {
+                        numeric.value = !numeric.value;
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            Some(numeric)
+        }
+        _ => None,
+    }
+}
+
+fn literal_compatible(expected: &str, numeric: &Numeric) -> bool {
+    let expected = simple(expected);
+    match numeric.kind {
+        NumericKind::Int => match expected {
+            "byte" => (-128..=127).contains(&numeric.value),
+            "short" => (-32768..=32767).contains(&numeric.value),
+            "char" => (0..=65535).contains(&numeric.value),
+            "int" => (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&numeric.value),
+            "long" | "float" | "double" => {
+                (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&numeric.value)
+            }
+            _ => false,
+        },
+        NumericKind::Char => match expected {
+            "char" => (0..=65535).contains(&numeric.value),
+            "byte" => (0..=127).contains(&numeric.value),
+            "short" => (0..=32767).contains(&numeric.value),
+            "int" | "long" | "float" | "double" => true,
+            _ => false,
+        },
+        NumericKind::Long => match expected {
+            "long" | "float" | "double" => {
+                (i128::from(i64::MIN)..=i128::from(i64::MAX)).contains(&numeric.value)
+            }
+            _ => false,
+        },
+        NumericKind::Float => matches!(expected, "float" | "double"),
+        NumericKind::Double => expected == "double",
+    }
+}
+
 impl Check<'_> {
     pub(super) fn annotation_form(&mut self, annotation: &SyntaxNode) {
         let Some(args) = annotation
@@ -120,6 +288,49 @@ impl Check<'_> {
                 };
                 annotation_use::resolve(self, self.file, expr, owner) == Some(class)
             })
+    }
+
+    fn binary_shape_named(&self, name: &str) -> Option<std::sync::Arc<jux_stub::TypeDeclShape>> {
+        let db = self.db;
+        let view = self.file.view(db);
+        let shape = file_decl_shape(db, self.file);
+        let lookup = |path: &str| binary_declaration(db, view, path).map(|(_, ty)| ty);
+        if name.contains('.') {
+            return lookup(name);
+        }
+        for import in shape
+            .imports
+            .iter()
+            .filter(|import| !import.wildcard && !import.is_module)
+        {
+            if import.path.rsplit('.').next() == Some(name) {
+                return lookup(&import.path);
+            }
+        }
+        if let Some(package) = &shape.package {
+            if let Some(ty) = lookup(&format!("{package}.{name}")) {
+                return Some(ty);
+            }
+        } else if let Some(ty) = lookup(name) {
+            return Some(ty);
+        }
+        let mut found = None;
+        for import in shape
+            .imports
+            .iter()
+            .filter(|import| import.wildcard && !import.is_module)
+        {
+            if let Some(ty) = lookup(&format!("{}.{name}", import.path)) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ty);
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+        lookup(&format!("java.lang.{name}"))
     }
 
     fn annotation_literal_checked(&mut self, expected: &str, expr: &SyntaxNode) -> bool {
