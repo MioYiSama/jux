@@ -274,3 +274,82 @@ fn pubgrub_gradle_constraints_stay_scoped_by_identity() {
         ["item-3-tests.jar", "platform-1.jar"]
     );
 }
+
+#[test]
+fn pubgrub_unifies_compatible_transitive_versions() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    publish(&repo, "error-prone", "2.50.0", "");
+    publish(&repo, "error-prone", "2.52.0", "");
+    publish(&repo, "gson", "2.15.0", &edge("error-prone", "2.50.0", ""));
+    publish(
+        &repo,
+        "guava",
+        "33.8.0-jre",
+        &edge("error-prone", "2.52.0", ""),
+    );
+    let client = client(temp.path(), &repo);
+    let request = ModuleRequest {
+        id: "root".into(),
+        dependencies: vec![
+            dep("gson", "2.15.0", |_| {}),
+            dep("guava", "33.8.0-jre", |_| {}),
+        ],
+        ..ModuleRequest::default()
+    };
+    let resolution = resolve_module(&client, ResolutionProfile::PubGrub, &request)
+        .expect("compatible transitive versions must unify");
+    assert_eq!(
+        names(&resolution.graph.compile),
+        [
+            "error-prone-2.52.0.jar",
+            "gson-2.15.0.jar",
+            "guava-33.8.0-jre.jar",
+        ]
+    );
+}
+
+#[test]
+fn pubgrub_unifies_compatible_qualified_transitive_versions() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    publish(&repo, "leaf", "4.1.115.Final", "");
+    publish(&repo, "leaf", "4.1.116.Final", "");
+    publish(&repo, "left", "1", &edge("leaf", "4.1.115.Final", ""));
+    publish(&repo, "right", "1", &edge("leaf", "4.1.116.Final", ""));
+    let client = client(temp.path(), &repo);
+    let request = ModuleRequest {
+        id: "root".into(),
+        dependencies: vec![dep("left", "1", |_| {}), dep("right", "1", |_| {})],
+        ..ModuleRequest::default()
+    };
+    let resolution = resolve_module(&client, ResolutionProfile::PubGrub, &request)
+        .expect("qualified compatible versions must unify");
+    assert_eq!(
+        names(&resolution.graph.compile),
+        ["leaf-4.1.116.Final.jar", "left-1.jar", "right-1.jar"]
+    );
+}
+
+#[test]
+fn pubgrub_rejects_incompatible_transitive_majors() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let repo = temp.path().join("repo");
+    publish(&repo, "leaf", "1.0.0", "");
+    publish(&repo, "leaf", "2.0.0", "");
+    publish(&repo, "left", "1", &edge("leaf", "1.0.0", ""));
+    publish(&repo, "right", "1", &edge("leaf", "2.0.0", ""));
+    let client = client(temp.path(), &repo);
+    let request = ModuleRequest {
+        id: "root".into(),
+        dependencies: vec![dep("left", "1", |_| {}), dep("right", "1", |_| {})],
+        ..ModuleRequest::default()
+    };
+    let error = resolve_module(&client, ResolutionProfile::PubGrub, &request)
+        .expect_err("incompatible major versions must still conflict")
+        .to_string();
+    assert!(
+        error.contains("adjust dependency or BOM version constraints"),
+        "{error}"
+    );
+}

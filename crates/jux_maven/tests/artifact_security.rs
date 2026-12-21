@@ -100,7 +100,7 @@ fn sha256_mismatch_leaves_cache_empty() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
-fn sha1_only_artifact_is_rejected_by_default() -> Result<(), Box<dyn std::error::Error>> {
+fn sha1_only_artifact_is_accepted_by_default() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let repo = dir.path().join("repo");
     let folder = repo.join("g/a/1");
@@ -110,23 +110,16 @@ fn sha1_only_artifact_is_rejected_by_default() -> Result<(), Box<dyn std::error:
     fs::write(folder.join("a-1.jar.sha1"), sha1)?;
     let cache = dir.path().join("cache");
     let client = RepositoryClient::new(vec![file_repository(&repo)], cache.clone())?;
-    let error = client
+    let artifact = client
         .artifact(
             &"g:a:1".parse().expect("coordinate"),
             &ArtifactFileSpec::default(),
         )
-        .expect_err("SHA-1-only artifact must fail");
+        .expect("SHA-1-only artifact must be accepted by default");
+    assert_eq!(fs::read(artifact.path)?, b"content");
     assert!(
-        matches!(&error, MavenError::Invalid(message) if message.contains("no SHA-256 checksum for g:a:1")),
-        "unexpected error: {error:?}"
-    );
-    assert!(
-        !has_files(&cache.join("cas"))?,
-        "unverified artifact must not enter CAS"
-    );
-    assert!(
-        !has_files(&cache.join("metadata"))?,
-        "unverified artifact must not get an index entry"
+        has_files(&cache.join("cas"))?,
+        "verified artifact must enter CAS"
     );
     Ok(())
 }

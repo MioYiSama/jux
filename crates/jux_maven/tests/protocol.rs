@@ -647,6 +647,42 @@ fn mutable_metadata_http_single_refresh_and_unavailable_recovery() -> std::io::R
 }
 
 #[test]
+fn gradle_artifact_falls_back_to_sha256_sidecar() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let repo = dir.path().join("repo");
+    let folder = repo.join("g/a/1");
+    fs::create_dir_all(&folder).expect("artifact directory");
+    let bytes = b"gradle artifact";
+    fs::write(folder.join("a-1.jar"), bytes).expect("jar");
+    let digest = jux_base::Sha256Digest::hash(bytes).to_string();
+    fs::write(folder.join("a-1.jar.sha256"), format!("{digest}\n")).expect("checksum");
+    let client = RepositoryClient::new(
+        vec![Repository {
+            id: "fixture".into(),
+            url: format!("file://{}", repo.display()),
+            releases: true,
+            snapshots: false,
+        }],
+        dir.path().join("cache"),
+    )
+    .expect("client");
+    let coord: ArtifactCoord = "g:a:1".parse().expect("coordinate");
+    let artifact = client
+        .gradle_artifact(
+            &coord,
+            &jux_maven::GradleFile {
+                name: "a-1.jar".into(),
+                url: "a-1.jar".into(),
+                sha256: None,
+                size: None,
+            },
+        )
+        .expect("verify via sidecar");
+    assert_eq!(artifact.sha256.to_string(), digest);
+    assert_eq!(fs::read(artifact.path).expect("bytes"), bytes);
+}
+
+#[test]
 fn snapshot_metadata_and_gradle_redirect() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let repo = dir.path().join("repo");

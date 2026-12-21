@@ -22,7 +22,7 @@ use std::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle time between received response chunks before a stalled socket is aborted.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Opt-in environment flag enabling legacy SHA-1 sidecar verification.
+/// Environment flag overriding legacy SHA-1 sidecar verification (`0` disables it).
 const ALLOW_SHA1_ENV: &str = "JUX_MAVEN_ALLOW_SHA1";
 /// Hard ceiling for in-memory metadata responses (POM, `.module`, metadata XML, checksums).
 const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
@@ -330,8 +330,8 @@ impl RepositoryClient {
             read_timeout: READ_TIMEOUT,
             network: OnceLock::new(),
             refreshed: Mutex::new(HashSet::new()),
-            allow_sha1: std::env::var_os(ALLOW_SHA1_ENV).as_deref()
-                == Some(std::ffi::OsStr::new("1")),
+            allow_sha1: std::env::var_os(ALLOW_SHA1_ENV)
+                .is_none_or(|value| value != std::ffi::OsStr::new("0")),
         })
     }
     /// Returns true when `(repository_id, source)` names a repository this
@@ -348,9 +348,9 @@ impl RepositoryClient {
     }
     /// Enables legacy SHA-1 sidecar verification when a repository publishes no SHA-256.
     ///
-    /// Disabled by default; prefer repositories that publish `.sha256`. Setting
-    /// `JUX_MAVEN_ALLOW_SHA1=1` or calling this method opts into legacy SHA-1 verification
-    /// for repositories without a `.sha256` sidecar.
+    /// Enabled by default to interoperate with repositories that only publish `.sha1`;
+    /// prefer `.sha256` when available. Setting `JUX_MAVEN_ALLOW_SHA1=0` disables legacy
+    /// SHA-1 verification, while this method explicitly enables it.
     #[must_use]
     pub fn allow_legacy_sha1(mut self) -> Self {
         self.allow_sha1 = true;
@@ -732,6 +732,8 @@ impl RepositoryClient {
     }
     /// Lists published versions from Maven metadata.
     ///
+    /// File repositories without metadata fall back to listing version directories.
+    ///
     /// # Errors
     /// Returns missing, malformed, or unreadable metadata errors.
     pub fn versions(&self, ga: &GroupArtifact) -> Result<Vec<String>, MavenError> {
@@ -743,9 +745,9 @@ impl RepositoryClient {
             ga.group.replace('.', "/"),
             ga.artifact
         );
-        let bytes = self
-            .metadata(&path, false)?
-            .ok_or_else(|| MavenError::Invalid(format!("version metadata not found: {ga}")))?;
+        let Some(bytes) = self.metadata(&path, false)? else {
+            return self.file_versions(ga);
+        };
         let xml = std::str::from_utf8(&bytes).map_err(|e| MavenError::Invalid(e.to_string()))?;
         let root = parse_xml(xml)?;
         let vs = root
@@ -761,6 +763,41 @@ impl RepositoryClient {
                     .map(|n| n.text.trim().to_owned())
             })
             .collect())
+    }
+    fn file_versions(&self, ga: &GroupArtifact) -> Result<Vec<String>, MavenError> {
+        let relative = format!("{}/{}", ga.group.replace('.', "/"), ga.artifact);
+        for repo in &self.repos {
+            if !repo.releases {
+                continue;
+            }
+            let url = repository_url(repo, "")?;
+            let Ok(base) = url.to_file_path() else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(base.join(&relative)) else {
+                continue;
+            };
+            let mut versions = Vec::new();
+            for entry in entries {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if valid_segment(&name) {
+                    versions.push(name);
+                }
+            }
+            if !versions.is_empty() {
+                versions.sort();
+                return Ok(versions);
+            }
+        }
+        Err(MavenError::Invalid(format!(
+            "version metadata not found: {ga}"
+        )))
     }
     /// Fetches Gradle module metadata only when explicitly requested.
     ///
@@ -834,7 +871,7 @@ impl RepositoryClient {
         seen.remove(c);
         Ok(Some(result))
     }
-    /// Retrieves a Gradle variant file using the SHA-256 declared in its metadata.
+    /// Retrieves a Gradle variant file using its metadata or sidecar SHA-256.
     ///
     /// # Errors
     /// Returns an error for unsafe paths, missing checksums, or download failures.
@@ -849,12 +886,12 @@ impl RepositoryClient {
         {
             return Err(MavenError::Invalid("unsafe Gradle artifact path".into()));
         }
-        let digest = Sha256Digest::from_str(
-            file.sha256
-                .as_deref()
-                .ok_or_else(|| MavenError::Invalid("Gradle artifact has no SHA-256".into()))?,
-        )
-        .map_err(|e| MavenError::Invalid(e.to_string()))?;
+        let declared = file
+            .sha256
+            .as_deref()
+            .map(Sha256Digest::from_str)
+            .transpose()
+            .map_err(|e| MavenError::Invalid(e.to_string()))?;
         let path = format!("{}/{}", coordinate_path(c)?, file.url);
         let store = CasStore::new(self.cache.join("cas"));
         for repo in &self.repos {
@@ -863,29 +900,63 @@ impl RepositoryClient {
             {
                 continue;
             }
-            if store.has_verified_jar(digest)? {
-                let path = store.jar_path(digest);
-                let size = fs::metadata(&path)?.len();
+            if let Some(digest) = declared {
+                if store.has_verified_jar(digest)? {
+                    let path = store.jar_path(digest);
+                    let size = fs::metadata(&path)?.len();
+                    if file.size.is_some_and(|s| s != size) {
+                        return Err(MavenError::Invalid("Gradle artifact size mismatch".into()));
+                    }
+                    return Ok(Artifact {
+                        path,
+                        sha256: digest,
+                        size,
+                        repository: repo.url.clone(),
+                        repository_id: repo.id.clone(),
+                        logical_filename: file.name.clone(),
+                    });
+                }
+                let Some(input) = self.download(repo, &path)? else {
+                    continue;
+                };
+                let size = input.metadata()?.len();
                 if file.size.is_some_and(|s| s != size) {
                     return Err(MavenError::Invalid("Gradle artifact size mismatch".into()));
                 }
+                let actual = store.put_jar_reader(input, Some(digest))?;
                 return Ok(Artifact {
-                    path,
-                    sha256: digest,
+                    path: store.jar_path(actual),
+                    sha256: actual,
                     size,
                     repository: repo.url.clone(),
                     repository_id: repo.id.clone(),
                     logical_filename: file.name.clone(),
                 });
             }
-            let Some(input) = self.download(repo, &path)? else {
+            let Some((mut input, sha256)) = self.download_with_sha256(repo, &path)? else {
                 continue;
+            };
+            let expected = match sha256 {
+                Some(sum) => Some(
+                    Sha256Digest::from_str(checksum(&sum)?)
+                        .map_err(|e| MavenError::Invalid(e.to_string()))?,
+                ),
+                None if self.allow_sha1 => {
+                    let Some(sum) = self.read_url(repo, &format!("{path}.sha1"))? else {
+                        return Err(MavenError::Invalid(format!("no SHA-256 checksum for {c}")));
+                    };
+                    verify_sha1(&mut input, &sum, c)?;
+                    None
+                }
+                None => {
+                    return Err(MavenError::Invalid(format!("no SHA-256 checksum for {c}")));
+                }
             };
             let size = input.metadata()?.len();
             if file.size.is_some_and(|s| s != size) {
                 return Err(MavenError::Invalid("Gradle artifact size mismatch".into()));
             }
-            let actual = store.put_jar_reader(input, Some(digest))?;
+            let actual = store.put_jar_reader(input, expected)?;
             return Ok(Artifact {
                 path: store.jar_path(actual),
                 sha256: actual,

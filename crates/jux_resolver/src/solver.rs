@@ -138,11 +138,23 @@ fn select_version(
         .ok_or_else(|| ResolveError::Invalid(format!("no version of {ga} satisfies {requirement}")))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GradleVersionMode {
+    Strict,
+    Required,
+}
+
+#[derive(Clone)]
+pub(crate) struct GradleEdge {
+    pub(crate) dependency: jux_maven::Dependency,
+    pub(crate) mode: GradleVersionMode,
+}
+
 pub(crate) struct GradleVariant {
     coordinate: ArtifactCoord,
     files: Vec<jux_maven::GradleFile>,
-    pub(crate) dependencies: Vec<jux_maven::Dependency>,
-    pub(crate) constraints: Vec<jux_maven::Dependency>,
+    pub(crate) dependencies: Vec<GradleEdge>,
+    pub(crate) constraints: Vec<GradleEdge>,
     pub(crate) capabilities: Vec<jux_maven::GradleCapability>,
 }
 
@@ -254,18 +266,28 @@ pub(crate) fn gradle_variant(
             };
             continue;
         }
-        let convert = |d: jux_maven::GradleDependency| jux_maven::Dependency {
-            group: d.group,
-            artifact: d.module,
-            version: d
-                .version
-                .and_then(|v| v.strictly.or(v.requires).or(v.prefers)),
-            scope: None,
-            kind: None,
-            classifier: None,
-            optional: false,
-            exclusions: d.excludes,
-            system_path: None,
+        let convert = |d: jux_maven::GradleDependency| {
+            let mode = if d.version.as_ref().is_some_and(|v| v.strictly.is_some()) {
+                GradleVersionMode::Strict
+            } else {
+                GradleVersionMode::Required
+            };
+            GradleEdge {
+                dependency: jux_maven::Dependency {
+                    group: d.group,
+                    artifact: d.module,
+                    version: d
+                        .version
+                        .and_then(|v| v.strictly.or(v.requires).or(v.prefers)),
+                    scope: None,
+                    kind: None,
+                    classifier: None,
+                    optional: false,
+                    exclusions: d.excludes,
+                    system_path: None,
+                },
+                mode,
+            }
         };
         let dependencies = variant.dependencies.into_iter().map(convert).collect();
         let constraints = variant
@@ -727,7 +749,13 @@ fn role_graph(
                 }
             }
         }
-        let children = variant.map_or(pom.dependencies, |variant| variant.dependencies);
+        let children = variant.map_or(pom.dependencies, |variant| {
+            variant
+                .dependencies
+                .into_iter()
+                .map(|edge| edge.dependency)
+                .collect()
+        });
         for (index, child) in children.into_iter().enumerate() {
             if child.optional
                 || exclusions

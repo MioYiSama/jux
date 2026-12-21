@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, ops::Bound};
 
 use jux_maven::{
     ArtifactCoord, EffectivePomResolver, ExclusionPattern, GroupArtifact, MavenError, MavenVersion,
@@ -9,6 +9,7 @@ use pubgrub::{
     PubGrubError, Ranges, Reporter,
 };
 
+use crate::solver::{GradleEdge, GradleVersionMode};
 use crate::{Dependency, ResolveError};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -98,6 +99,12 @@ impl fmt::Display for Choice {
 
 type Requirements = Map<Package, Ranges<Choice>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VersionMode {
+    Exact,
+    Compatible,
+}
+
 fn constrain(requirements: &mut Requirements, package: Package, range: Ranges<Choice>) {
     requirements
         .entry(package)
@@ -114,7 +121,11 @@ struct Provider<'a> {
 }
 
 impl Provider<'_> {
-    fn constraint(&self, dep: &jux_maven::Dependency) -> Result<Ranges<Choice>, MavenError> {
+    fn constraint(
+        &self,
+        dep: &jux_maven::Dependency,
+        mode: VersionMode,
+    ) -> Result<Ranges<Choice>, MavenError> {
         let text = dep.version.as_deref().ok_or_else(|| {
             MavenError::Invalid(format!(
                 "missing version for {}:{}",
@@ -122,7 +133,17 @@ impl Provider<'_> {
             ))
         })?;
         if !text.starts_with(['[', '(', '^', '~']) {
-            return Ok(Ranges::singleton(Choice::Version(text.parse()?)));
+            let version: MavenVersion = text.parse()?;
+            let range = match mode {
+                VersionMode::Exact => Ranges::singleton(Choice::Version(version)),
+                VersionMode::Compatible => match compatible_upper(&version) {
+                    Some(upper) => {
+                        Ranges::between(Choice::Version(version), Choice::Version(upper))
+                    }
+                    None => Ranges::singleton(Choice::Version(version)),
+                },
+            };
+            return Ok(range);
         }
         let constraint: VersionConstraint = text.parse()?;
         let mut range = Ranges::empty();
@@ -141,12 +162,12 @@ impl Provider<'_> {
 
     fn constraints(
         &self,
-        deps: impl IntoIterator<Item = jux_maven::Dependency>,
+        deps: impl IntoIterator<Item = (jux_maven::Dependency, VersionMode)>,
         managed: bool,
         inherited: &[ExclusionPattern],
     ) -> Result<Requirements, MavenError> {
         let mut requirements = Map::default();
-        for mut dep in deps {
+        for (mut dep, mut mode) in deps {
             if inherited
                 .iter()
                 .any(|pattern| pattern.matches(&dep.group, &dep.artifact))
@@ -168,12 +189,13 @@ impl Provider<'_> {
             {
                 if override_dep.version.is_some() {
                     dep.version.clone_from(&override_dep.version);
+                    mode = VersionMode::Exact;
                 }
                 if !override_dep.exclusions.is_empty() {
                     dep.exclusions.clone_from(&override_dep.exclusions);
                 }
             }
-            let range = self.constraint(&dep)?;
+            let range = self.constraint(&dep, mode)?;
             let identity = ArtifactIdentity::from_dep(&dep);
             let exclusions = crate::solver::extend_exclusions(inherited.to_vec(), dep.exclusions);
             constrain(
@@ -213,11 +235,28 @@ impl Provider<'_> {
             self.target_release,
         )?
         .map_or_else(
-            || (pom.dependencies, Vec::new(), Vec::new()),
+            || {
+                (
+                    pom.dependencies
+                        .into_iter()
+                        .map(|dependency| (dependency, VersionMode::Compatible))
+                        .collect::<Vec<_>>(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            },
             |variant| {
                 (
-                    variant.dependencies,
-                    variant.constraints,
+                    variant
+                        .dependencies
+                        .into_iter()
+                        .map(gradle_requirement)
+                        .collect::<Vec<_>>(),
+                    variant
+                        .constraints
+                        .into_iter()
+                        .map(gradle_requirement)
+                        .collect::<Vec<_>>(),
                     variant.capabilities,
                 )
             },
@@ -230,9 +269,12 @@ impl Provider<'_> {
             Package::Constraint(identity.clone()),
             Ranges::singleton(Choice::Version(version.clone())),
         );
-        for dep in constraints.into_iter().filter(|dep| dep.version.is_some()) {
+        for (dep, mode) in constraints
+            .into_iter()
+            .filter(|(dep, _)| dep.version.is_some())
+        {
             let range = self
-                .constraint(&dep)?
+                .constraint(&dep, mode)?
                 .union(&Ranges::singleton(Choice::Absent));
             constrain(
                 &mut requirements,
@@ -288,6 +330,9 @@ impl DependencyProvider for Provider<'_> {
         let (Package::Artifact(identity, _) | Package::Constraint(identity)) = package else {
             return Ok(None);
         };
+        if let Some(choice) = range_candidate(range) {
+            return Ok(Some(choice));
+        }
         let mut versions = self
             .poms
             .repository()
@@ -318,7 +363,11 @@ impl DependencyProvider for Provider<'_> {
                     }
                     Dependency::External(_) | Dependency::Module { .. } => None,
                 });
-                self.constraints(roots, false, &[])?
+                self.constraints(
+                    roots.map(|dependency| (dependency, VersionMode::Exact)),
+                    false,
+                    &[],
+                )?
             }
             (Package::Artifact(identity, inherited), Choice::Version(version)) => {
                 self.component(identity, version, inherited)?
@@ -327,6 +376,79 @@ impl DependencyProvider for Provider<'_> {
         };
         Ok(Dependencies::Available(requirements))
     }
+}
+
+fn gradle_requirement(edge: GradleEdge) -> (jux_maven::Dependency, VersionMode) {
+    let mode = match edge.mode {
+        GradleVersionMode::Strict => VersionMode::Exact,
+        GradleVersionMode::Required => VersionMode::Compatible,
+    };
+    (edge.dependency, mode)
+}
+
+/// Returns the exclusive upper bound of the same-major compatibility range.
+///
+/// Leading numeric components follow caret semantics: `2.50.0` allows
+/// `<3.0.0`, `0.2.3` allows `<0.3.0`, and `0.0.3` allows `<0.0.4`.
+/// Non-numeric leading components or overflowing components return `None`.
+fn compatible_upper(version: &MavenVersion) -> Option<MavenVersion> {
+    let text = version.to_string();
+    let mut components = Vec::new();
+    for part in text.split(['.', '-']) {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            break;
+        }
+        components.push(part.parse::<u64>().ok()?);
+    }
+    let first = *components.first()?;
+    let index = if first > 0 {
+        0
+    } else {
+        components
+            .iter()
+            .position(|component| *component != 0)
+            .unwrap_or(components.len() - 1)
+    };
+    components[index] = components[index].checked_add(1)?;
+    for component in &mut components[index + 1..] {
+        *component = 0;
+    }
+    let upper = components
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    upper.parse().ok()
+}
+
+fn range_candidate(range: &Ranges<Choice>) -> Option<Choice> {
+    let mut segments = range.iter();
+    let (start, end) = segments.next()?;
+    if segments.next().is_none() {
+        return match (start, end) {
+            (Bound::Included(Choice::Version(version)), Bound::Excluded(Choice::Version(_))) => {
+                Some(Choice::Version(version.clone()))
+            }
+            _ => None,
+        };
+    }
+    let mut highest: Option<&MavenVersion> = None;
+    for (start, end) in range.iter() {
+        let (
+            Bound::Included(Choice::Version(start_version)),
+            Bound::Included(Choice::Version(end_version)),
+        ) = (start, end)
+        else {
+            return None;
+        };
+        if start_version != end_version {
+            return None;
+        }
+        if highest.is_none_or(|current| start_version > current) {
+            highest = Some(start_version);
+        }
+    }
+    highest.cloned().map(Choice::Version)
 }
 
 pub(crate) fn solve(
@@ -366,5 +488,26 @@ pub(crate) fn solve(
         Err(error) => Err(ResolveError::Invalid(format!(
             "dependency resolution failed: {error}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compatible_upper;
+
+    #[test]
+    fn compatible_upper_follows_caret_boundaries() {
+        let upper = |version: &str| {
+            compatible_upper(&version.parse().expect("valid version"))
+                .map(|upper| upper.to_string())
+        };
+        assert_eq!(upper("2.50.0").as_deref(), Some("3.0.0"));
+        assert_eq!(upper("33.8.0-jre").as_deref(), Some("34.0.0"));
+        assert_eq!(upper("4.1.115.Final").as_deref(), Some("5.0.0"));
+        assert_eq!(upper("1").as_deref(), Some("2"));
+        assert_eq!(upper("0.2.3").as_deref(), Some("0.3.0"));
+        assert_eq!(upper("0.0.3").as_deref(), Some("0.0.4"));
+        assert_eq!(upper("0.0").as_deref(), Some("0.1"));
+        assert_eq!(upper("v1.2.3"), None);
     }
 }
