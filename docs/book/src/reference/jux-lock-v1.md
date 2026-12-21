@@ -1,15 +1,15 @@
-# `jux.lock` v1 规范
+# `jux.lock` v1 Specification
 
-`jux.lock` 是确定性的跨平台锁文件，v1 在 jux 1.0 冻结。它同时固定：
+`jux.lock` is a deterministic, cross-platform lockfile, with v1 frozen in jux 1.0. It pins:
 
-- 依赖包版本、artifact 校验和与来源；
-- 每个 Workspace 模块在编译、运行、测试与注解处理器角色下的**有序**搜索路径；
-- 跨平台（Linux/macOS/Windows × x86_64/aarch64）的模块路径差异与平台专用 artifact；
-- 清单规范化哈希，用于判断锁文件是否过期。
+- Dependency package versions, artifact checksums, and sources;
+- **Ordered** search paths for each Workspace module across compile, runtime, test, and annotation processor roles;
+- Cross-platform (Linux/macOS/Windows x x86_64/aarch64) module path differences and platform-specific artifacts;
+- The canonical manifest hash used to detect whether the lockfile is stale.
 
-应用项目与 Workspace 根目录应提交唯一的 `jux.lock`。
+Application projects and Workspace roots should commit a single `jux.lock`.
 
-## 顶层结构
+## Top-Level Structure
 
 ```toml
 version = 1
@@ -20,79 +20,79 @@ manifest-hash = "sha256:<64 lowercase hex>"  # jux-manifest-canonical-v2
 ...
 [[module]]
 ...
-# 仅在平台相关且该平台路径与 baseline 不同时出现：
+# Present only when platform-sensitive and that platform's paths differ from baseline:
 # [[platform."macos-aarch64"]]
 # id = "..."
 ```
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | :--- | :--- | :--- |
-| `version` | 整数 | 必须为 `1`。其它值立即拒绝：`version: unsupported lockfile version <n>`。 |
-| `resolver` | 字符串 | 产生该图的解析器：`pubgrub` 或 `maven-compat`。 |
-| `manifest-hash` | 字符串 | `sha256:` + 64 位小写十六进制，算法为 `jux-manifest-canonical-v2`（见下文）。格式不符报错 `manifest-hash: expected sha256:<64 lowercase hex>`。 |
-| `[[package]]` | 表数组 | 外部包记录。可缺省/为空。 |
-| `[[module]]` | 表数组 | 每个 Workspace 模块的搜索路径记录。可缺省/为空。 |
-| `[platform.<os-arch>]` | 表 | 仅当某平台的模块路径与 baseline 不同时写入；值为 `LockModule` 数组，TOML 序列化形态为 `[[platform."macos-aarch64"]]`（表数组）。 |
+| `version` | Integer | Must be `1`. Any other value is rejected immediately: `version: unsupported lockfile version <n>`. |
+| `resolver` | String | Resolver that produced the graph: `pubgrub` or `maven-compat`. |
+| `manifest-hash` | String | `sha256:` + 64 lowercase hex digits, using `jux-manifest-canonical-v2` (see below). Invalid format fails with `manifest-hash: expected sha256:<64 lowercase hex>`. |
+| `[[package]]` | Array of tables | External package records. May be omitted or empty. |
+| `[[module]]` | Array of tables | Search-path records for each Workspace module. May be omitted or empty. |
+| `[platform.<os-arch>]` | Table | Written only when a platform's module paths differ from baseline; values are arrays of `LockModule`, serialized in TOML as `[[platform."macos-aarch64"]]` (array of tables). |
 
-**严格性**：所有层级都启用未知键拒绝（`deny_unknown_fields`）。在 v1 中拼错字段或写入未冻结字段会解析失败；这是冻结契约的一部分。旧锁文件中缺失的可选字段由默认值兼容。
+**Strictness**: Unknown keys are rejected at every level (`deny_unknown_fields`). Misspelling a field or writing an unfrozen field in v1 fails parsing; this is part of the frozen contract. Missing optional fields in older lockfiles fall back to defaults for compatibility.
 
-**排序**：保存时 `[[package]]` 按 `(group, artifact, version, id)` 词典序排序，`[[module]]` 与每个平台的模块列表按 `id` 排序；但每个模块内部的所有有序路径列表**绝不重排**。
+**Sorting**: When saved, `[[package]]` is sorted lexicographically by `(group, artifact, version, id)`, and `[[module]]` and each platform's module list are sorted by `id`. However, all ordered path lists inside each module are **never reordered**.
 
 ## `[[package]]`
 
-| 字段 | 类型 | 必填 | 说明 |
+| Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `id` | 字符串 | 是 | 稳定包标识，通常为 `group:artifact:version`。 |
-| `group` | 字符串 | 是 | Maven group。 |
-| `artifact` | 字符串 | 是 | Maven artifact。 |
-| `version` | 字符串 | 是 | 选中的版本。 |
-| `source` | 字符串 | 是 | 仓库 URL（如 `https://repo.maven.apache.org/maven2`）或本地来源 `system:<path>`。 |
-| `repository_id` | 字符串 | 否 | 用于选择凭证的仓库 ID。 |
-| `artifacts` | 表数组 | 否（默认空数组） | 具体下载/校验条目 `LockArtifact`。 |
-| `dependencies` | 字符串数组 | 否 | 有序的直接依赖 `id` 列表。 |
+| `id` | String | Yes | Stable package identifier, typically `group:artifact:version`. |
+| `group` | String | Yes | Maven group. |
+| `artifact` | String | Yes | Maven artifact. |
+| `version` | String | Yes | Selected version. |
+| `source` | String | Yes | Repository URL (e.g., `https://repo.maven.apache.org/maven2`) or local source `system:<path>`. |
+| `repository_id` | String | No | Repository ID used for credential lookup. |
+| `artifacts` | Array of tables | No (default `[]`) | Concrete download/verification entries (`LockArtifact`). |
+| `dependencies` | Array of strings | No | Ordered list of direct dependency `id` values. |
 
 ### `LockArtifact`
 
-| 字段 | 类型 | 必填 | 说明 |
+| Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `ext` | 字符串 | 是 | 文件扩展名，如 `jar`、`pom`。 |
-| `classifier` | 字符串 | 否 | Maven classifier（如 `sources`、`osx-aarch_64`）。 |
-| `logical_filename` | 字符串 | 否 | 原始逻辑文件名（当物理文件在 CAS 中路径不同时用于保持自动模块名与工具可见名称）。 |
-| `source` | 字符串 | 否 | 覆盖 `[[package]].source` 的仓库 URL 或 `system:<path>`。 |
-| `repository_id` | 字符串 | 否 | 该 artifact 来源的凭证仓库 ID。 |
-| `url` | 字符串 | 否 | Gradle 变体文件 URL（相对于 `coordinate` 指向的组件）；恢复时若存在 `url`，必须同时有 `coordinate` 与 `logical_filename`。 |
-| `coordinate` | 字符串 | 否 | Gradle 变体文件所属的目标坐标（`group:artifact:version`，与包坐标不同时使用）。 |
-| `os` | 字符串 | 否 | 平台限制：`linux`、`macos` 或 `windows`。 |
-| `arch` | 字符串 | 否 | 平台限制：`x86_64`、`aarch64`（Maven 架构别名见映射表）。 |
-| `sha256` | 字符串 | 是 | 64 位小写十六进制 SHA-256。canonical 序列化**不带**前缀；解析端也兼容旧式 `sha256:` 前缀并归一化为无前缀小写十六进制。非法值报错。 |
-| `size` | 整数 | 是 | 文件字节数。 |
-| `optional` | 布尔 | 否（默认 `false`） | 是否为可选下载文件（例如 `sources`）。 |
+| `ext` | String | Yes | File extension, e.g., `jar`, `pom`. |
+| `classifier` | String | No | Maven classifier (e.g., `sources`, `osx-aarch_64`). |
+| `logical_filename` | String | No | Original logical filename (preserves automatic module names and tool-visible names when the physical CAS path differs). |
+| `source` | String | No | Repository URL or `system:<path>` overriding `[[package]].source`. |
+| `repository_id` | String | No | Credential repository ID for this artifact's source. |
+| `url` | String | No | Gradle variant file URL (relative to the component identified by `coordinate`); when restoring an entry with `url`, both `coordinate` and `logical_filename` must also be present. |
+| `coordinate` | String | No | Target coordinate owning the Gradle variant file (`group:artifact:version`, used when different from the package coordinate). |
+| `os` | String | No | Platform restriction: `linux`, `macos`, or `windows`. |
+| `arch` | String | No | Platform restriction: `x86_64` or `aarch64` (see mapping table for Maven architecture aliases). |
+| `sha256` | String | Yes | 64 lowercase hex SHA-256 digits. Canonical serialization omits the prefix; the parser also accepts legacy `sha256:` prefixes and normalizes them to unprefixed lowercase hex. Invalid values fail. |
+| `size` | Integer | Yes | File size in bytes. |
+| `optional` | Boolean | No (default `false`) | Whether this is an optional downloadable file (e.g., `sources`). |
 
-序列化时值为 `None` 的可选字段与值为 `false` 的 `optional` 会被省略。
+When serialized, optional fields with value `None` and `optional = false` are omitted.
 
-## `[[module]]` 与路径引用语法
+## `[[module]]` and Path Reference Syntax
 
-`LockModule` 保存某个模块在各作用域下的有序依赖引用：
+`LockModule` stores the ordered dependency references for a module in each scope:
 
-| 字段 | 说明 |
+| Field | Description |
 | :--- | :--- |
-| `id` | Workspace 模块 ID。 |
-| `compile` | 编译 classpath / modulepath 的有序引用（按角色展开）。 |
-| `runtime` | 运行时路径。 |
-| `test_compile` | 测试编译路径。 |
-| `test_runtime` | 测试运行路径。 |
-| `processor` | 注解处理器路径。 |
+| `id` | Workspace module ID. |
+| `compile` | Ordered compile classpath / modulepath references (expanded by role). |
+| `runtime` | Runtime path. |
+| `test_compile` | Test compile path. |
+| `test_runtime` | Test runtime path. |
+| `processor` | Annotation processor path. |
 
-引用语法（按顺序匹配）：
+Reference syntax (matched in order):
 
-- `module:<id>`：引用同一 Workspace 中的另一个模块；
-- `pkg:<id>`：引用外部包，其中 `<id>` 是完整的 `[[package]].id`（通常为 `group:artifact:version`）；
-- `pkg:<id>:<classifier>`：引用带 classifier 的外部 artifact（classifier 追加在完整 package id 之后，中间用 `:` 分隔）；
-- artifact 选择后缀（`@` 之后）：
-  - 当前冻结格式：`@v1:<digest>:<hex-ext>:<hex-filename>`，其中 `<digest>` 为 64 位小写 SHA-256，`<hex-ext>` 与 `<hex-filename>` 分别为扩展名和逻辑文件名的十六进制编码（小写十六进制）；
-  - 旧式兼容：`@<digest>`（64 位小写十六进制摘要，按摘要匹配）。
+- `module:<id>`: references another module in the same Workspace;
+- `pkg:<id>`: references an external package, where `<id>` is the full `[[package]].id` (typically `group:artifact:version`);
+- `pkg:<id>:<classifier>`: references an external artifact with a classifier (the classifier is appended after the full package id, separated by `:`);
+- Artifact selection suffix (after `@`):
+  - Current frozen format: `@v1:<digest>:<hex-ext>:<hex-filename>`, where `<digest>` is a 64-character lowercase SHA-256 digest, and `<hex-ext>` and `<hex-filename>` are lowercase hex encodings of the extension and logical filename respectively;
+  - Legacy compatibility: `@<digest>` (64-character lowercase hex digest, matched by digest).
 
-示例：
+Example:
 
 ```toml
 [[module]]
@@ -107,12 +107,12 @@ test_runtime = []
 processor = []
 ```
 
-- 引用解析时会按摘要匹配 `[[package]].artifacts` 并校验 CAS 内容；摘要或文件必须存在且一致。
-- 列表顺序就是编译器/运行时看到的顺序。`[[module]]` 之间可以按 id 排序，但模块内路径列表顺序不可重排。
+- Resolving a reference matches `[[package]].artifacts` by digest and verifies the CAS contents; both the digest and file must exist and match.
+- List order is the exact order seen by the compiler and runtime. `[[module]]` entries may be sorted by `id`, but path list order inside a module must never be reordered.
 
-## 多平台矩阵与回退
+## Multi-Platform Matrix and Fallback
 
-冻结的六个平台 key：
+The six frozen platform keys:
 
 ```text
 linux-x86_64
@@ -123,17 +123,17 @@ windows-x86_64
 windows-aarch64
 ```
 
-- **baseline**：固定为 `linux-x86_64`。求解时先得到 baseline 的模块路径与 artifact。只有当解析过程中发现平台敏感条件（POM 含 `${os.detected.*}`，或存在 OS/架构激活条件的 profile）时才继续对其余五个平台分别求解；完全不敏感时只输出 baseline，所有平台共享同一份 `[[module]]` 与未标记 `os`/`arch` 的 artifact。
-- **平台差异**：平台敏感时，其余五个平台各自求解；仅当某平台的 `LockModule` 列表与 baseline 不同才写入 `[platform.<key>]`。
-- **artifact 共享**：平台敏感时，如果同一 artifact 在六个平台都可用，则不写 `os`/`arch`；仅部分平台可用时按平台拆分成带 `os`、`arch` 的条目（`os` 使用 `linux` / `macos` / `windows`，`arch` 使用 `x86_64` / `aarch64`）。
-- **未知平台回退**：读取端若 `platform` 非空但当前 `os-arch` key 不存在，会回退到 baseline `[[module]]`。因此 baseline 必须对所有未列出的平台有效（v1 冻结此行为以保持兼容）。
-- 未写 `platform` 时，所有平台共享唯一一份 `[[module]]`。
+- **Baseline**: Fixed to `linux-x86_64`. Resolution first computes the baseline module paths and artifacts. Only if resolution encounters platform-sensitive conditions (POMs containing `${os.detected.*}`, or profiles activated by OS/architecture) does it solve the remaining five platforms individually. When completely insensitive, only the baseline is emitted and all platforms share the same `[[module]]` entries and artifacts without `os`/`arch`.
+- **Platform diffs**: When platform-sensitive, the other five platforms are solved separately; `[platform.<key>]` is written only when that platform's `LockModule` list differs from baseline.
+- **Artifact sharing**: When platform-sensitive, an artifact available on all six platforms omits `os`/`arch`; an artifact available only on a subset of platforms is split into entries tagged with `os` and `arch` (`os` uses `linux` / `macos` / `windows`; `arch` uses `x86_64` / `aarch64`).
+- **Unknown-platform fallback**: If `platform` is non-empty when reading but the current `os-arch` key is absent, the reader falls back to baseline `[[module]]`. Baseline must therefore remain valid for any unlisted platform (frozen in v1 for compatibility).
+- When `platform` is omitted, all platforms share the single `[[module]]` list.
 
-### 平台 key 与 Maven 命名映射
+### Platform Key and Maven Naming Mapping
 
-六个锁文件平台 key 与 Maven `os.detected.*` 属性的对应关系：
+Mapping between the six lockfile platform keys and Maven `os.detected.*` properties:
 
-| 锁文件 key | 锁文件 `os` / `arch` | Maven `os.detected.name` | Maven `os.detected.arch` | Maven `os.detected.classifier` |
+| Lockfile key | Lockfile `os` / `arch` | Maven `os.detected.name` | Maven `os.detected.arch` | Maven `os.detected.classifier` |
 | :--- | :--- | :--- | :--- | :--- |
 | `linux-x86_64` | `linux` / `x86_64` | `linux` | `x86_64` | `linux-x86_64` |
 | `linux-aarch64` | `linux` / `aarch64` | `linux` | `aarch_64` | `linux-aarch_64` |
@@ -142,53 +142,53 @@ windows-aarch64
 | `windows-x86_64` | `windows` / `x86_64` | `windows` | `x86_64` | `windows-x86_64` |
 | `windows-aarch64` | `windows` / `aarch64` | `windows` | `aarch_64` | `windows-aarch_64` |
 
-补充规则：
+Additional rules:
 
-- Maven 属性 `os.detected.name` 把 `macos` 归一化为 `osx`；`os.detected.arch` 把 `x86_64`/`amd64` 归一化为 `x86_64`，把 `aarch64`/`arm64` 归一化为 `aarch_64`，把 `x86`/`i686` 归一化为 `x86_32`。OS/架构 profile 的激活条件同时接受 `amd64`/`arm64` 等别名。
-- 六平台矩阵之外的 Maven 架构 `x86_32` 不出现在锁文件 `os`/`arch` 或平台 key 中；它只会在 POM 属性插值结果里出现。
-- 锁文件 `classifier` 字段保存 Maven 依赖声明的原始 classifier（如带 native 构件的 `osx-aarch_64`）；常见 classifier 命名与上表 `os.detected.classifier` 一致，但并非自动生成，而是来自 POM 或 Gradle 元数据。
+- The Maven property `os.detected.name` normalizes `macos` to `osx`. `os.detected.arch` normalizes `x86_64`/`amd64` to `x86_64`, `aarch64`/`arm64` to `aarch_64`, and `x86`/`i686` to `x86_32`. OS/architecture profile activation also accepts aliases such as `amd64` and `arm64`.
+- The Maven architecture `x86_32`, which is outside the six-platform matrix, does not appear in lockfile `os`/`arch` fields or platform keys; it only appears in interpolated POM properties.
+- The lockfile `classifier` field stores the original classifier declared by the Maven dependency (such as `osx-aarch_64` for native artifacts). Common classifier names match `os.detected.classifier` in the table above, but they are not synthesized—they come from POM or Gradle metadata.
 
-## `manifest-hash` 与 `jux-manifest-canonical-v2`
+## `manifest-hash` and `jux-manifest-canonical-v2`
 
-`manifest-hash` 的格式固定为 `sha256:<64 lowercase hex>`，算法标识为 `jux-manifest-canonical-v2`。v1 内不得更改领域字符串或摘要输入顺序；任何变更必须提升锁文件 `version`。
+The format of `manifest-hash` is fixed to `sha256:<64 lowercase hex>`, using the algorithm identifier `jux-manifest-canonical-v2`. Within v1, neither the domain string nor the digest input order may change; any change must bump the lockfile `version`.
 
-进入摘要的输入：
+Inputs included in the digest:
 
-- 根清单的 `resolver` 名称（`pubgrub` / `maven-compat`）；
-- 根清单 `[[repositories]]` 的 `id`、`url`、`releases`、`snapshots`；
-- `[workspace.dependencies]` 共享依赖声明；
-- 按顺序的模块列表：模块相对路径（`/` 分隔）、模块 ID、`package.group` / `name` / `version`、模块自己的 `repositories`、`compile.release`、`compile.target`；
-- 六个依赖表：`dependencies`、`provided-dependencies`、`runtime-dependencies`、`test-dependencies`、`annotation-processors`、`boms`；每个依赖项的 `version`、`classifier`、`ext`、`exclusions`、`optional`、`workspace`、`path`（`workspace = true` 的项先继承为模块上的完整声明再参与摘要）。
+- The root manifest's `resolver` name (`pubgrub` / `maven-compat`);
+- Root manifest `[[repositories]]` fields: `id`, `url`, `releases`, `snapshots`;
+- Shared `[workspace.dependencies]` declarations;
+- The ordered module list: module relative path (`/`-separated), module ID, `package.group` / `name` / `version`, module-local `repositories`, `compile.release`, `compile.target`;
+- All six dependency tables: `dependencies`, `provided-dependencies`, `runtime-dependencies`, `test-dependencies`, `annotation-processors`, `boms`; for each entry: `version`, `classifier`, `ext`, `exclusions`, `optional`, `workspace`, `path` (entries with `workspace = true` are expanded to their full declaration on the module before hashing).
 
-**不进入摘要**（改动这些不会使锁文件失效）：
+**Excluded from the digest** (changing these does not invalidate the lockfile):
 
-- `package.description`、`package.license`、`package.main`；
-- `compile.source`、`compile.encoding`、`compile.parameters`、`compile.args`；
-- `toolchain`、`sources`、`test`、`tasks`、`fmt`、`lint`；
-- 依赖项上的 `cache` 与 `extra-inputs`；
-- `workspace.members` / `workspace.exclude` 的模式列表本身（只通过展开后的模块集合影响摘要）；
-- `[workspace.boms]` 表本身（不受直接哈希；只通过被模块以 `workspace = true` 继承并使用到的 BOM 声明进入模块的 `boms` 表从而影响摘要）；
-- 锁文件内部的 `package.source`、`repository_id`、`url` 等字段。
+- `package.description`, `package.license`, `package.main`;
+- `compile.source`, `compile.encoding`, `compile.parameters`, `compile.args`;
+- `toolchain`, `sources`, `test`, `tasks`, `fmt`, `lint`;
+- `cache` and `extra-inputs` on dependency entries;
+- The `workspace.members` / `workspace.exclude` pattern lists themselves (they affect the digest only through the expanded module set);
+- The `[workspace.boms]` table itself (not hashed directly; it affects the digest only through BOM declarations inherited via `workspace = true` into a module's `boms` table);
+- Lockfile-internal fields such as `package.source`, `repository_id`, and `url`.
 
-保鲜行为：`jux lock` / `sync` / `build` 等命令在读取锁文件时比较 `manifest-hash` 与当前清单计算值；不匹配视为过期锁。非 `--locked` 的解析流程会重新求解并写回新锁；`--locked`、`jux tree` 等要求新鲜锁的命令直接报 `jux.lock is absent or stale; run \`jux lock\``。`--offline` 不会静默使用过期锁。
+Freshness behavior: commands such as `jux lock`, `sync`, and `build` compare `manifest-hash` in the lockfile against the value computed from the current manifest; a mismatch marks the lockfile as stale. Non-`--locked` resolution flows re-solve and write back a new lockfile; commands requiring a fresh lockfile (such as `--locked` and `jux tree`) fail with `` jux.lock is absent or stale; run `jux lock` ``. `--offline` does not silently use a stale lockfile.
 
-## 来源重放、校验与凭证
+## Source Replay, Verification, and Credentials
 
-- **artifact 来源**：`artifact.source` 存在时覆盖 `[[package]].source`，否则使用包级 `source`。
-- **`repository_id` 选择**：若 artifact 有 `source` 覆盖，则只使用 `artifact.repository_id`；否则先取 `artifact.repository_id`，再回退 `package.repository_id`。两者都缺失时，运行时使用 `locked` 作为临时仓库 ID 查找凭证；推荐重新生成锁文件以写入准确的 `repository_id`。
-- **`system:` 来源**：`source` 以 `system:` 开头时直接读取本地路径并纳入 CAS，不联网。
-- **校验**：artifact 下载/恢复时校验 SHA-256 与 CAS；校验失败拒绝使用。`optional` 是 artifact 的布尔元数据（序列化时 `false` 省略），例如 optional 依赖对应的构件；`jux sync` 恢复时对当前主机可见的每个 artifact（含 `optional = true`）都会下载并校验，`jux build --offline` 则要求解析实际需要的 artifact 已在缓存中。
-- **离线**：`--offline` 下未命中 CAS 的 artifact 直接报错。
-- **凭证**：锁文件不保存任何凭证。运行时按 `repository_id` 从 `JUX_REPO_<ID>_TOKEN` / `JUX_REPO_<ID>_USERNAME` + `JUX_REPO_<ID>_PASSWORD`、`$JUX_CONFIG_HOME/credentials.toml`（`0600`）或只读回退的 `~/.m2/settings.xml` 解析。
+- **Artifact source**: If `artifact.source` is present, it overrides `[[package]].source`; otherwise the package-level `source` is used.
+- **`repository_id` selection**: If an artifact has a `source` override, only `artifact.repository_id` is used. Otherwise, `artifact.repository_id` is checked first, falling back to `package.repository_id`. If both are absent, the runtime uses `locked` as a temporary repository ID for credential lookup; regenerating the lockfile to record the exact `repository_id` is recommended.
+- **`system:` source**: When `source` starts with `system:`, the local path is read directly and ingested into the CAS without network access.
+- **Verification**: Downloading or restoring an artifact verifies its SHA-256 against the CAS; verification failure rejects the artifact. `optional` is boolean metadata on an artifact (`false` is omitted when serialized), for example for artifacts tied to optional dependencies. During `jux sync`, every artifact visible to the current host (including `optional = true`) is downloaded and verified; `jux build --offline` requires artifacts actually needed by resolution to already be cached.
+- **Offline**: Under `--offline`, any artifact missing from the CAS fails immediately.
+- **Credentials**: Lockfiles never store credentials. At runtime, credentials are resolved by `repository_id` from `JUX_REPO_<ID>_TOKEN` / `JUX_REPO_<ID>_USERNAME` + `JUX_REPO_<ID>_PASSWORD`, `$JUX_CONFIG_HOME/credentials.toml` (`0600`), or the read-only fallback `~/.m2/settings.xml`.
 
-## 前向兼容策略
+## Forward Compatibility Policy
 
-- 锁文件 `version` 必须为 `1`；读取到 `version = 2` 或其它值立即拒绝。未来任何不兼容变更必须提升 `version`。
-- v1 中所有层级拒绝未知键；不要手工向 v1 锁文件添加字段。
-- 旧锁文件（缺少可选字段、或 artifact 摘要带 `sha256:` 前缀）可读入并在保存时归一化。
-- 锁文件应由 `jux lock` / `jux sync` 生成，不建议手工编辑；需要刷新时运行 `jux lock`。
+- Lockfile `version` must be `1`; reading `version = 2` or any other value fails immediately. Any future incompatible change must bump `version`.
+- Unknown keys are rejected at every level in v1; do not manually add fields to a v1 lockfile.
+- Older lockfiles (missing optional fields, or artifact digests with a `sha256:` prefix) can still be read and are normalized when saved.
+- Lockfiles should be generated by `jux lock` / `jux sync` rather than edited by hand; run `jux lock` to refresh them.
 
-## 完整示例
+## Complete Example
 
 ```toml
 version = 1
@@ -235,4 +235,4 @@ test_runtime = []
 processor = []
 ```
 
-> 上例中的摘要与十六进制片段仅为格式示意；实际值由 `jux lock` 生成。`platform` 表的值是 `LockModule` 数组，TOML 序列化形态形如 `[[platform."macos-aarch64"]]`（表数组）。
+> Digests and hex segments in the example above are for format illustration only; actual values are generated by `jux lock`. The value of the `platform` table is an array of `LockModule`, serialized in TOML as `[[platform."macos-aarch64"]]` (array of tables).

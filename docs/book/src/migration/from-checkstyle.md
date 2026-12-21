@@ -1,8 +1,8 @@
-# 从 Checkstyle 与 EditorConfig 迁移
+# Migrating from Checkstyle and EditorConfig
 
-`jux migrate --from checkstyle` 读取 Checkstyle XML 配置（以及可选的 `.editorconfig`），把可表达的检查与格式规则写入现有或新的 `jux.toml`，并明确报告哪些 Checkstyle 模块由 `jux fmt` 接管、哪些模块无法完整迁移。
+`jux migrate --from checkstyle` reads a Checkstyle XML configuration (and optionally an `.editorconfig`), writes expressible lint and formatting rules into an existing or new `jux.toml`, and explicitly reports which Checkstyle modules are handled by `jux fmt` and which cannot be migrated completely.
 
-## 迁移命令
+## Migration Command
 
 ```sh
 jux migrate --from checkstyle --dry-run
@@ -13,76 +13,76 @@ jux migrate --from checkstyle config/checkstyle.xml \
   --output jux.toml
 ```
 
-参数：
+Arguments:
 
-| 参数 | 默认值 | 说明 |
+| Argument | Default | Description |
 | :--- | :--- | :--- |
-| `[PATH]` | `checkstyle.xml` | 输入的 Checkstyle XML 配置文件。 |
-| `--editorconfig <PATH>` | XML 同目录下的 `.editorconfig`（若存在） | 作为格式化默认值的 EditorConfig 文件。 |
-| `--output <PATH>` | XML 同目录下的 `jux.toml` | 写入或合并的目标 TOML 文件。 |
-| `--dry-run` | 关闭 | 把生成的 TOML 输出到 stdout，不修改任何文件。 |
+| `[PATH]` | `checkstyle.xml` | Input Checkstyle XML configuration file. |
+| `--editorconfig <PATH>` | `.editorconfig` next to the XML file (if present) | EditorConfig file used as formatting defaults. |
+| `--output <PATH>` | `jux.toml` next to the XML file | Target TOML file to write or merge into. |
+| `--dry-run` | off | Print the resulting TOML to stdout without modifying any files. |
 
-行为细节：
+Behavior details:
 
-- 已有目标 `jux.toml` 会被保留并合并：迁移只补充缺失的键，**已有设置优先**，注释与格式通过保留式 TOML 编辑保持不变；`--dry-run` 也只打印最终合并结果。
-- 生成的规则写入 `[lint.rules]`；如果根清单没有 `[lint]` 但已有 `[workspace.lint]`，规则会写入 `[workspace.lint]`（迁移器识别两种位置）。
-- 迁移完成后会验证生成的格式化配置；无效配置会报错并中止。
-- stderr 输出两类报告：
+- Existing target `jux.toml` files are preserved and merged: migration only fills in missing keys, **existing settings take precedence**, and comments and formatting are preserved via lossless TOML editing; `--dry-run` also prints only the merged result.
+- Generated rules are written to `[lint.rules]`; if the root manifest lacks `[lint]` but already has `[workspace.lint]`, rules are written to `[workspace.lint]` (the migrator recognizes both locations).
+- After migration, the generated formatting configuration is validated; invalid configuration produces an error and aborts.
+- Two categories of reports are written to stderr:
 
   ```text
-  handled by jux fmt: <Checkstyle 模块名>
-  not migrated: <Checkstyle 模块名或配置路径>
+  handled by jux fmt: <Checkstyle module name>
+  not migrated: <Checkstyle module name or config path>
   ```
 
-  这些报告只提示需要人工关注，不影响成功退出（退出码 0）；XML 解析失败或 I/O 错误返回退出码 2。
+  These reports only flag items for manual review and do not prevent a successful exit (exit code 0); XML parse failures or I/O errors exit with code 2.
 
-## 规则与级别映射
+## Rule and Severity Mapping
 
-所有 Checkstyle `severity` 映射为 jux Lint 级别：
+Every Checkstyle `severity` maps to a jux Lint level:
 
-| Checkstyle severity | jux 级别 |
+| Checkstyle severity | jux level |
 | :--- | :--- |
 | `error` | `error` |
 | `warning` | `warn` |
 | `info` | `info` |
-| `ignore` | `allow`（Lint 映射规则写成 `allow`；仅由 `jux fmt` 接管的格式模块不写入） |
+| `ignore` | `allow` (lint-mapped rules are written as `allow`; formatting-only modules handled by `jux fmt` are not written) |
 
-子模块未显式声明 `severity` 时继承父模块级别（根默认 `error`）。Checkstyle 模块名去掉末尾的 `Check` 后缀（例如 `EqualsHashCodeCheck` → `EqualsHashCode`）后与 jux 规则的 Checkstyle 别名匹配，写入 `[lint.rules]` 的完整规则 ID。支持阈值的复杂度规则可将 Checkstyle 的 `max` 映射为 `{ level = "...", max = N }`；非复杂度规则带 `max` 等额外属性时会被视为不完整并报告。模块带有无法表达的属性（如 `tokens`、`format`、自定义选项）时，仍会迁移可表达部分，并记录 `not migrated: <模块名>`（`handled by jux fmt` 仍可能同时出现）。未知 severity 或结构不完整的模块也会被报告。
+Child modules without an explicit `severity` inherit their parent's level (root default is `error`). The trailing `Check` suffix is stripped from the Checkstyle module name (for example, `EqualsHashCodeCheck` -> `EqualsHashCode`) and matched against jux rule Checkstyle aliases, writing the full rule ID under `[lint.rules]`. Complexity rules that support thresholds map Checkstyle's `max` to `{ level = "...", max = N }`; non-complexity rules carrying extra attributes such as `max` are treated as incomplete and reported. When a module carries unrepresentable attributes (such as `tokens`, `format`, or custom options), the expressible part is still migrated and `not migrated: <module name>` is logged (`handled by jux fmt` may still appear alongside it). Unknown severities or structurally incomplete modules are also reported.
 
-完全无法识别的模块（包括没有 Checkstyle 别名的 `UnusedImports` 等）会报告为 `not migrated`，请人工确认是否需要对应 jux Lint 规则。
+Completely unrecognized modules (including `UnusedImports`, which has no Checkstyle alias) are reported as `not migrated`; review manually whether a corresponding jux Lint rule is needed.
 
-## 格式化模块映射
+## Formatting Module Mapping
 
-Checkstyle 中偏重排版风格的模块由 `jux fmt` 原生接管：
+Style- and layout-oriented Checkstyle modules are natively handled by `jux fmt`:
 
-| Checkstyle 模块 | 映射到 `[fmt]` 或行为 |
+| Checkstyle module | Mapped `[fmt]` setting or behavior |
 | :--- | :--- |
-| `LineLength` | `max` → `line-width`（未给出时默认 80）；除 `max` / `severity` 外的属性会导致额外报告 `not migrated` |
-| `Indentation` | `basicOffset` → `indent-width`（未给出时默认 4）；`lineWrappingIndentation` → `continuation-indent-width`（未给出时默认 4）。由于其它缩进选项无法完整表达，当前总会同时报告 `not migrated` |
-| `FileTabCharacter` | `indent-style = "spaces"`；当前总会同时报告 `not migrated` |
-| `WhitespaceAround`、`WhitespaceAfter`、`NoWhitespaceBefore`、`NoWhitespaceAfter`、`LeftCurly`、`RightCurly`、`NewlineAtEndOfFile` | 由 `jux fmt` 的排版规则覆盖，报告 `handled by jux fmt`；若模块带有额外非 `severity` 属性，还会同时报告 `not migrated` |
-| `ImportOrder` | 尝试把 `groups` 与 `option`（`top`/`bottom`）映射为 `fmt.import-order`，但排序、分组间距与正则匹配并非完全等价，不报告 `handled`，并报告为未完整迁移 |
-| `CustomImportOrder` | 仅尝试从 `customImportOrderRules` 映射 `import-order`，同样报告为未完整迁移 |
-| `Checker`、`TreeWalker` | 容器模块（仅允许 `severity` 属性） |
+| `LineLength` | `max` -> `line-width` (default 80 if omitted); attributes other than `max` / `severity` trigger an additional `not migrated` report |
+| `Indentation` | `basicOffset` -> `indent-width` (default 4 if omitted); `lineWrappingIndentation` -> `continuation-indent-width` (default 4 if omitted). Because other indentation options cannot be represented completely, this currently always logs `not migrated` as well |
+| `FileTabCharacter` | `indent-style = "spaces"`; currently always logs `not migrated` as well |
+| `WhitespaceAround`, `WhitespaceAfter`, `NoWhitespaceBefore`, `NoWhitespaceAfter`, `LeftCurly`, `RightCurly`, `NewlineAtEndOfFile` | Covered by `jux fmt` layout rules and reported as `handled by jux fmt`; extra non-`severity` attributes also trigger `not migrated` |
+| `ImportOrder` | Attempts to map `groups` and `option` (`top`/`bottom`) to `fmt.import-order`, but ordering, blank-line grouping, and regex matching are not fully equivalent, so it is not reported as `handled` and is reported as incompletely migrated |
+| `CustomImportOrder` | Only attempts to map `import-order` from `customImportOrderRules`; likewise reported as incompletely migrated |
+| `Checker`, `TreeWalker` | Container modules (only `severity` attribute is allowed) |
 
-未列出的 Checkstyle 模块若没有匹配的 jux Lint 规则，会被报告为 `not migrated`；有 Checkstyle 别名匹配的规则（如 `EqualsHashCode`、`EmptyCatchBlock`、`RedundantImport`、`SimplifyBooleanExpression`、`AvoidStarImport` 等）按上面的规则映射到 `[lint.rules]`。`UnusedImports` 等语义规则目前没有 Checkstyle 别名，会报告为未迁移。`severity = ignore` 的格式模块不会写入 `[fmt]`；若它没有 Lint 别名，仍可能出现在 `not migrated` 中供人工确认。
+Unlisted Checkstyle modules without a matching jux Lint rule are reported as `not migrated`; rules with matching Checkstyle aliases (such as `EqualsHashCode`, `EmptyCatchBlock`, `RedundantImport`, `SimplifyBooleanExpression`, `AvoidStarImport`, etc.) are mapped to `[lint.rules]` according to the rules above. Semantic rules such as `UnusedImports` currently have no Checkstyle alias and are reported as unmigrated. Formatting modules with `severity = ignore` are not written to `[fmt]`; if they have no Lint alias, they may still appear under `not migrated` for manual confirmation.
 
-## EditorConfig 迁移
+## EditorConfig Migration
 
-`jux migrate --from checkstyle` 会读取 `.editorconfig`（默认位于 XML 同目录，可通过 `--editorconfig` 指定），识别的 Java 节包括 `*`、`*.java`、`**.java` 与包含 `java` 的 `*.{...,java,...}` 列表。支持的键：
+`jux migrate --from checkstyle` reads `.editorconfig` (by default next to the XML file, or via `--editorconfig`), recognizing Java sections `*`, `*.java`, `**.java`, and `*.{...,java,...}` lists containing `java`. Supported keys:
 
-| EditorConfig 键 | 映射到 `[fmt]` |
+| EditorConfig key | Mapped `[fmt]` setting |
 | :--- | :--- |
 | `indent_style = space\|tab` | `indent-style = "spaces"\|"tabs"` |
-| `indent_size`（或未设置时的 `tab_width`） | `indent-width` |
+| `indent_size` (or `tab_width` when unset) | `indent-width` |
 | `max_line_length` | `line-width` |
 | `end_of_line = lf\|crlf` | `line-ending` |
 
-优先级从高到低为：已有 `jux.toml` 中的设置 > Checkstyle 配置 > `.editorconfig`。迁移完成后，在 `jux fmt` 运行时仍会按“预设 < `.editorconfig` < `jux.toml [fmt]`”的规则解析：`.editorconfig` 只提供未在 `jux.toml` 中显式设置的默认值。
+Precedence from highest to lowest is: existing `jux.toml` settings > Checkstyle configuration > `.editorconfig`. After migration, `jux fmt` continues to resolve at runtime as "preset < `.editorconfig` < `jux.toml [fmt]`": `.editorconfig` only supplies defaults not explicitly set in `jux.toml`.
 
-## 示例
+## Example
 
-输入 `checkstyle.xml`：
+Input `checkstyle.xml`:
 
 ```xml
 <module name="Checker">
@@ -102,13 +102,13 @@ Checkstyle 中偏重排版风格的模块由 `jux fmt` 原生接管：
 </module>
 ```
 
-执行：
+Run:
 
 ```sh
 jux migrate --from checkstyle --dry-run
 ```
 
-生成的 TOML 片段（合并到已有 `jux.toml` 的缺失项）：
+Generated TOML snippet (missing keys merged into an existing `jux.toml`):
 
 ```toml
 [fmt]
@@ -119,9 +119,9 @@ line-width = 120
 "complexity/cyclomatic-complexity" = { level = "error", max = 20 }
 ```
 
-（`EqualsHashCode` 按别名表映射到 `suspicious/equals-without-hashcode`；`CyclomaticComplexity` 继承默认 `error` 级别并带 `max = 20`；`UnusedImports` 当前没有 Checkstyle 别名，因此未迁移。）
+(`EqualsHashCode` maps via the alias table to `suspicious/equals-without-hashcode`; `CyclomaticComplexity` inherits the default `error` level with `max = 20`; `UnusedImports` currently has no Checkstyle alias, so it is not migrated.)
 
-stderr 类似：
+Stderr looks like:
 
 ```text
 handled by jux fmt: LineLength
@@ -129,15 +129,15 @@ not migrated: UnusedImports
 not migrated: JavadocMethod
 ```
 
-## 迁移后核查
+## Post-Migration Checklist
 
-1. 运行 `jux fmt --check src`，确认排版结果符合团队预期；如需调整，编辑 `jux.toml [fmt]` 或 `.editorconfig`。
-2. 运行 `jux lint src` 或 `jux check --fmt`，对比原 Checkstyle 报告；可用 `jux lint --list-rules` 查看完整规则列表与摘要。
-3. 若 CI 下游仍消费 Checkstyle XML 或 SARIF，jux 可直接输出：
+1. Run `jux fmt --check src` to confirm the formatting matches team expectations; adjust `jux.toml [fmt]` or `.editorconfig` as needed.
+2. Run `jux lint src` or `jux check --fmt` and compare against your previous Checkstyle report; run `jux lint --list-rules` for the full rule list and summaries.
+3. If downstream CI still consumes Checkstyle XML or SARIF, jux can emit them directly:
    ```sh
    jux lint --format checkstyle src > checkstyle-result.xml
    jux lint --format sarif src > jux.sarif
    ```
-4. 对 `not migrated` 的模块逐项评估：若需要保留某种检查，可寻找对应 jux Lint 规则，或在 `[lint.rules]` 中显式启用；jux 不具备的检查请继续使用原工具或自定义任务（`[tasks]`）。
+4. Review every `not migrated` module: if you need to keep a check, look for a matching jux Lint rule or enable it explicitly in `[lint.rules]`; for checks jux does not provide, keep the original tool or configure a custom task (`[tasks]`).
 
-完整的 `[fmt]` 与 `[lint]` 字段见 [`jux.toml` v1 规范](../reference/jux-toml-v1.md)；格式化与抑制细节见[格式化与 Lint 检查](../guides/formatting-and-linting.md)。
+See the [`jux.toml` v1 Specification](../reference/jux-toml-v1.md) for the complete `[fmt]` and `[lint]` fields, and [Formatting and Linting](../guides/formatting-and-linting.md) for formatting and suppression details.

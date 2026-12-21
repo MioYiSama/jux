@@ -1,142 +1,142 @@
-# 安装 jux
+# Install jux
 
-jux 以单一可执行文件发布，支持 macOS、Linux 与 Windows，以及 x86_64 和 aarch64 架构。安装 jux 本身不需要 Rust 或 JDK；只有从源码构建 jux 时才需要 Rust。
+jux is distributed as a single executable for macOS, Linux, and Windows on both x86_64 and aarch64 architectures. Installing jux itself does not require Rust or a JDK; Rust is only needed when building jux from source.
 
-## 系统要求
+## System Requirements
 
-- **Rust**：仅从源码构建时需要 Rust 1.88 或更高版本（`rust-version = "1.88"`）。
-- **JDK**：`jux fmt` 与单文件 `jux lint` 不需要 JDK；`jux jdk` 自身也不需要预装 JDK（可下载安装）。构建、测试、项目级检查以及外部构建系统对接需要本机 JDK；推荐 JDK 21，jux 也可以自行下载和管理 JDK（见 [JDK 管理与代理](jdk-and-proxy.md)）。
-- **外部构建工具**：仅在显式使用 `--sync` 时才需要对应构建工具（Maven 项目优先使用仓库中的 `mvnw`，Gradle 项目优先使用 `gradlew`；Gradle 导出的验证基线为 Gradle 9.9.4）。`jux migrate --from maven` 直接解析 POM，不调用 Maven CLI。
+- **Rust**: Only required when building from source—Rust 1.88 or later (`rust-version = "1.88"`).
+- **JDK**: `jux fmt` and single-file `jux lint` do not require a JDK; `jux jdk` itself does not require a preinstalled JDK either (it can download and install one). Building, testing, project-level checks, and external build system integration require a local JDK. JDK 21 is recommended, and jux can also download and manage JDKs for you (see [JDK Management and Proxies](jdk-and-proxy.md)).
+- **External build tools**: Only required when explicitly passing `--sync` (Maven projects prefer `mvnw` in the repository; Gradle projects prefer `gradlew`; the Gradle export verification baseline is Gradle 9.9.4). `jux migrate --from maven` parses POM files directly and does not invoke the Maven CLI.
 
-## 使用安装脚本
+## Install via Script
 
-仓库的 `scripts/` 目录提供跨平台安装脚本。脚本会从 GitHub Releases 下载对应平台的发布归档及其 `.sha256` 校验文件（`JUX_VERSION=latest` 时先从 `SHA256SUMS.txt` 选出当前平台的归档名），比对 SHA-256 通过后以原子方式替换安装目录中的 `jux` 可执行文件。
+The repository's `scripts/` directory provides cross-platform installation scripts. Each script downloads the release archive for the current platform and its `.sha256` checksum file from GitHub Releases (when `JUX_VERSION=latest`, it first selects the archive name for the current platform from `SHA256SUMS.txt`), verifies the SHA-256 checksum, and atomically replaces the `jux` executable in the installation directory.
 
-### macOS 与 Linux（`scripts/install.sh`）
+### macOS and Linux (`scripts/install.sh`)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MioYiSama/jux/main/scripts/install.sh | sh
 ```
 
-也可以克隆仓库后在本地执行：
+You can also clone the repository and run it locally:
 
 ```sh
 ./scripts/install.sh
 ```
 
-- 支持的平台：Linux / macOS 的 x86_64 与 aarch64（发布归档为 `jux-<version>-<target>.tar.gz`）；需要 `curl` 或 `wget`。
-- 默认安装到 `$HOME/.local/bin/jux`。可以通过环境变量调整：
-  - `JUX_VERSION`：要安装的版本号或 `latest`（默认 `latest`；`latest` 从最新 release 的 `SHA256SUMS.txt` 选择归档）；
-  - `JUX_INSTALL_DIR`：安装目录（默认 `$HOME/.local/bin`）；
-  - `JUX_DOWNLOAD_BASE_URL`：发布下载基础地址（默认 `https://github.com/MioYiSama/jux/releases`）。
-- 脚本不会自动修改 `PATH`。如果 `$HOME/.local/bin` 不在 `PATH` 中，请自行将其加入并重新打开终端：
+- Supported platforms: Linux and macOS on x86_64 and aarch64 (release archive: `jux-<version>-<target>.tar.gz`); requires `curl` or `wget`.
+- Installs to `$HOME/.local/bin/jux` by default. You can customize this with environment variables:
+  - `JUX_VERSION`: Version to install or `latest` (default: `latest`; `latest` selects the archive from the latest release's `SHA256SUMS.txt`);
+  - `JUX_INSTALL_DIR`: Installation directory (default: `$HOME/.local/bin`);
+  - `JUX_DOWNLOAD_BASE_URL`: Base URL for release downloads (default: `https://github.com/MioYiSama/jux/releases`).
+- The script does not modify `PATH` automatically. If `$HOME/.local/bin` is not in your `PATH`, add it yourself and reopen your terminal:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### Windows（`scripts/install.ps1`）
+### Windows (`scripts/install.ps1`)
 
-在 PowerShell 中执行：
+Run in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/MioYiSama/jux/main/scripts/install.ps1 | iex
 ```
 
-或者从本地检出运行：
+Or run from a local checkout:
 
 ```powershell
 .\scripts\install.ps1
-# 同时把安装目录加入用户 PATH
+# Also add the install directory to the user PATH
 .\scripts\install.ps1 -AddToPath
 ```
 
-- 支持的平台：x86_64 与 aarch64 Windows（发布归档为 `jux-<version>-<target>.zip`）。
-- 默认安装到 `$HOME\.local\bin\jux.exe`。支持与 `install.sh` 相同的 `JUX_VERSION`、`JUX_INSTALL_DIR`、`JUX_DOWNLOAD_BASE_URL` 环境变量。
-- 传入 `-AddToPath` 或设置 `JUX_ADD_TO_PATH=true`（也接受 `1`、`yes`）时，脚本会把安装目录写入当前用户的 `PATH`（不会修改系统级 `PATH`）。若未刷新当前会话，请重新打开 PowerShell。
+- Supported platforms: Windows on x86_64 and aarch64 (release archive: `jux-<version>-<target>.zip`).
+- Installs to `$HOME\.local\bin\jux.exe` by default. Supports the same `JUX_VERSION`, `JUX_INSTALL_DIR`, and `JUX_DOWNLOAD_BASE_URL` environment variables as `install.sh`.
+- When passed `-AddToPath` or when `JUX_ADD_TO_PATH=true` (`1` and `yes` are also accepted), the script writes the installation directory to the current user's `PATH` (it does not modify the system-wide `PATH`). If the current session does not refresh, reopen PowerShell.
 
-## 使用 Homebrew / Scoop 模板
+## Homebrew / Scoop Templates
 
-`packaging/` 目录维护发布用的包管理模板：
+The `packaging/` directory maintains package manager templates for releases:
 
-- `packaging/homebrew/jux.rb.tmpl`：Homebrew formula 模板，引用 macOS（x86_64 / aarch64）与 Linux（x86_64 / aarch64）的 `.tar.gz` 发布归档及 SHA-256；
-- `packaging/scoop/jux.json.tmpl`：Scoop manifest 模板，引用 Windows x86_64 与 aarch64 的 `.zip` 发布归档及 SHA-256。
+- `packaging/homebrew/jux.rb.tmpl`: Homebrew formula template referencing the macOS (x86_64 / aarch64) and Linux (x86_64 / aarch64) `.tar.gz` release archives and SHA-256 checksums;
+- `packaging/scoop/jux.json.tmpl`: Scoop manifest template referencing the Windows x86_64 and aarch64 `.zip` release archives and SHA-256 checksums.
 
-发布流程通过 `.github/scripts/render_pkg_manifests.py` 使用 `SHA256SUMS.txt` 渲染这些模板。若你使用基于模板维护的 tap 或 bucket，可按对应仓库的说明安装，例如：
+The release workflow renders these templates using `SHA256SUMS.txt` via `.github/scripts/render_pkg_manifests.py`. If you use a tap or bucket maintained from these templates, follow the corresponding repository's installation instructions, for example:
 
 ```sh
-# 示例：将 <tap> 替换为实际维护的 Homebrew tap
+# Example: replace <tap> with the actual maintained Homebrew tap
 brew install <tap>/jux
 ```
 
 ```powershell
-# 示例：将 <bucket> 替换为实际维护的 Scoop bucket
+# Example: replace <bucket> with the actual maintained Scoop bucket
 scoop install jux
 ```
 
-模板与安装渠道以仓库 `packaging/` 目录及发布说明为准。
+Refer to the repository's `packaging/` directory and release notes for the authoritative templates and distribution channels.
 
-## 从 Cargo 安装
+## Install from Cargo
 
-安装了 Rust 1.88+ 后，可以从仓库直接安装：
+With Rust 1.88+ installed, you can install directly from the repository:
 
 ```sh
 cargo install --locked --path crates/jux_cli --bin jux
 ```
 
-或者只构建发布二进制：
+Or build only the release binary:
 
 ```sh
 cargo build --locked --release -p jux_cli --bin jux
 ```
 
-产物为 `target/release/jux`（Windows 上为 `target\release\jux.exe`）。将产物复制到 `PATH` 中的任意目录即可。
+The artifact is `target/release/jux` (`target\release\jux.exe` on Windows). Copy it into any directory on your `PATH`.
 
-> 从源码构建使用仓库的 `Cargo.lock`（`--locked`），确保依赖版本与 CI 一致。若只需要一个临时二进制，也可以直接把 `target/release/jux` 的路径加入 `PATH`。
+> Building from source uses the repository's `Cargo.lock` (`--locked`) so dependency versions match CI. If you only need a temporary binary, you can also add the path to `target/release/jux` directly to your `PATH`.
 
-## 验证安装
+## Verify the Installation
 
 ```sh
 jux --version
 jux --help
 ```
 
-查看所有顶层子命令：
+List all top-level subcommands:
 
 ```sh
 jux --help
 ```
 
-不安装 JDK 也可以先验证格式化器：
+You can also verify the formatter without installing a JDK:
 
 ```sh
 printf 'class A{int x=1;}\n' > A.java
 jux fmt --check A.java
 ```
 
-`jux fmt --check` 发现需要重新排版时返回退出码 1；执行 `jux fmt A.java` 即可写入格式化结果。
+`jux fmt --check` exits with code 1 when reformatting is needed; run `jux fmt A.java` to write the formatted output.
 
-## 数据目录与配置
+## Data Directories and Configuration
 
-jux 遵循操作系统的用户目录约定，也可以用环境变量整体重定向：
+jux follows operating system user directory conventions and can also be redirected globally using environment variables:
 
-| 用途 | macOS / Linux | Windows |
+| Purpose | macOS / Linux | Windows |
 | :--- | :--- | :--- |
-| 数据目录（受管 JDK、代理链接等） | `${XDG_DATA_HOME:-~/.local/share}/jux` | `%LOCALAPPDATA%\jux` |
-| 全局配置文件（`config.toml`） | `${XDG_CONFIG_HOME:-~/.config}/jux/config.toml` | `%APPDATA%\jux\config.toml` |
-| 缓存目录（CAS、编译缓存、元数据等） | `${XDG_CACHE_HOME:-~/.cache}/jux` | `%LOCALAPPDATA%\jux\cache` |
+| Data directory (managed JDKs, proxy links, etc.) | `${XDG_DATA_HOME:-~/.local/share}/jux` | `%LOCALAPPDATA%\jux` |
+| Global config file (`config.toml`) | `${XDG_CONFIG_HOME:-~/.config}/jux/config.toml` | `%APPDATA%\jux\config.toml` |
+| Cache directory (CAS, compile cache, metadata, etc.) | `${XDG_CACHE_HOME:-~/.cache}/jux` | `%LOCALAPPDATA%\jux\cache` |
 
-可覆盖的环境变量：
+Override environment variables:
 
-- `JUX_HOME`：使用统一的 jux 根目录（其中包含 `config.toml`、`cache/`、`jdks/`、`bin/` 等）。
-- `JUX_CACHE_DIR`（优先）或 `JUX_CACHE`：单独覆盖缓存目录。
-- `JUX_CONFIG_HOME`：覆盖仓库凭据文件 `credentials.toml` 所在目录（不影响 `config.toml`）。
+- `JUX_HOME`: Use a unified jux root directory (containing `config.toml`, `cache/`, `jdks/`, `bin/`, etc.).
+- `JUX_CACHE_DIR` (takes precedence) or `JUX_CACHE`: Override only the cache directory.
+- `JUX_CONFIG_HOME`: Override the directory containing the repository credentials file `credentials.toml` (does not affect `config.toml`).
 
-详见 [CLI 参考](../reference/cli.md) 中的环境变量表。
+See the environment variables table in the [CLI Reference](../reference/cli.md) for details.
 
-## 升级与卸载
+## Upgrade and Uninstall
 
-- **升级**：重新运行安装脚本，或用新版本的二进制替换现有 `jux`。项目若在 `jux.toml` 中声明了 `toolchain.jux`，清单解析阶段会检查当前 `jux` 版本是否满足约束；不满足时会明确报错，提示升级 jux。
-- **卸载**：删除 `jux` 可执行文件；若使用过代理，还要从 `PATH` 中移除 jux 的 `bin` 目录。随后可以删除上表中的数据、配置与缓存目录。注意这些目录中包含由 jux 管理的 JDK 与已被项目引用的依赖缓存，删除前请确认其他项目不再使用。
+- **Upgrade**: Re-run the install script, or replace the existing `jux` binary with the newer version. If a project declares `toolchain.jux` in `jux.toml`, manifest parsing checks whether the current `jux` version satisfies the constraint; if not, it fails with a clear error prompting you to upgrade jux.
+- **Uninstall**: Delete the `jux` executable; if you set up proxies, also remove jux's `bin` directory from your `PATH`. You can then delete the data, config, and cache directories listed above. Note that these directories contain JDKs managed by jux and dependency caches referenced by projects—confirm that no other projects need them before deleting.
 
-下一步：阅读[五分钟快速上手](quickstart.md)，或先配置 JDK 与命令代理：[JDK 管理与代理](jdk-and-proxy.md)。
+Next steps: read the [5-Minute Quick Start](quickstart.md), or configure JDKs and command proxies first in [JDK Management and Proxies](jdk-and-proxy.md).

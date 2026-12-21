@@ -300,7 +300,7 @@ Put `jux` on your `PATH` and install the extension for your editor:
 
 ## Learn More
 
-- **[Documentation Site](https://jux.mioyi.net/)** — full step-by-step guides (currently in Chinese; source in [`docs/book/`](docs/book/))
+- **[Documentation Site](https://jux.mioyi.net/)** — full step-by-step guides and reference (English & [中文](https://jux.mioyi.net/zh/))
 - **[`jux.toml` Reference](docs/manifest-reference.md)** — every supported project setting and script header option
 - **[Roadmap](docs/ROADMAP.md)** — where `jux` is heading next
 - **[Brand Assets](assets/README.md)** — logos, icons, colors, and social preview graphics

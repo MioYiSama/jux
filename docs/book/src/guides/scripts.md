@@ -1,8 +1,8 @@
-# 单文件脚本
+# Single-File Scripts
 
-jux 支持直接运行或检查带有内联依赖元数据的单个 Java 文件，面向 JDK 25 的 **JEP 512 紧凑源文件（Compact Source Files and Instance Main Methods）**，无需创建 `jux.toml`、目录结构或 `pom.xml`。这一设计与 PEP 723 的内联脚本元数据思路类似，但元数据本身就是合法的 Java 行注释，`javac` 可以直接忽略。
+jux supports running or checking single Java files with inline dependency metadata, targeting **JEP 512 (Compact Source Files and Instance Main Methods)** in JDK 25 — no `jux.toml`, directory layout, or `pom.xml` required. The design mirrors PEP 723 inline script metadata, except the metadata itself consists of valid Java line comments that `javac` ignores directly.
 
-## 运行脚本
+## Running Scripts
 
 ```sh
 jux run Script.java
@@ -11,14 +11,14 @@ jux run --offline Script.java
 jux run --jdk temurin-25 Script.java
 ```
 
-- 当 `jux run` 的第一个位置参数是以 `.java` 结尾的文件时，进入脚本模式；其余参数原样传给脚本的 `main`。文件路径按当前目录解析并规范化；脚本的 JDK 选择以脚本所在目录为上下文，运行脚本的 JVM 继承调用 `jux` 时的当前工作目录。
-- 脚本模式不允许使用 `--package` 或 `--locked`；可以使用 `--jdk`、`--offline`、`--no-daemon` 等项目执行选项。
-- jux 读取脚本的 `/// jux` 头，选择并解析 JDK，求解依赖与 BOM，填充 CAS 缓存，编译并运行脚本。脚本的构建缓存按脚本内容、脚本路径、所选 JDK 与版本摘要隔离；不会在当前目录生成 `jux.toml` 或 `jux.lock`。
-- 编译后的运行脚本需要 JDK 25+ 才能使用紧凑源文件与实例 `main` 方法。JDK 选择顺序为：命令行 `--jdk` > 头中的 `java` / `vendor` 组合选择器 > 环境变量 `JUX_JDK` 与常规项目/全局解析；可通过 `jux jdk install <SPEC>` 预先安装。
+- When the first positional argument to `jux run` ends with `.java`, jux enters script mode and forwards all remaining arguments verbatim to the script's `main`. The file path is resolved and normalized relative to the current directory; JDK selection uses the script's parent directory as context, while the script JVM inherits the caller's working directory.
+- Script mode disallows `--package` and `--locked`; execution flags such as `--jdk`, `--offline`, and `--no-daemon` are allowed.
+- jux reads the script's `/// jux` header, selects and resolves the JDK, solves dependencies and BOMs, populates the CAS cache, compiles, and runs the script. The build cache is isolated by script content, script path, selected JDK, and version digest; no `jux.toml` or `jux.lock` is generated in the current directory.
+- Running compact source files with instance `main` methods requires JDK 25+. JDK selection precedence is: CLI `--jdk` > combined `java` / `vendor` header selectors > `JUX_JDK` environment variable and normal project/global resolution. Install a JDK beforehand with `jux jdk install <SPEC>`.
 
-## `/// jux` 头格式
+## The `/// jux` Header Format
 
-头必须位于文件开头（允许 UTF-8 BOM）；第一个非空行去除首尾空白后必须**恰好**是 `/// jux`（不能是 `/// jux ...` 这样的其它注释）。之后的每一行去掉行首空白后以 `///` 开头；遇到一行在 `///` 后只有空白（通常是单独的 `///`）时，头结束，后续为 Java 源码。若头一直未遇到结束标记，同样报 `unterminated jux header`。
+The header must appear at the start of the file (an optional UTF-8 BOM is allowed). The first non-blank line, trimmed of leading and trailing whitespace, must be **exactly** `/// jux` (not another comment like `/// jux ...`). Each subsequent line, after trimming leading whitespace, must start with `///`; a line containing only whitespace after `///` (typically a bare `///`) ends the header, and Java source follows. Reaching EOF without a terminator reports `unterminated jux header`.
 
 ```java
 /// jux
@@ -49,31 +49,31 @@ void main() throws Exception {
 }
 ```
 
-解析规则：
+Parsing rules:
 
-- 每行去掉行首空白、`///` 前缀与紧随其后的至多一个空格后拼接为 TOML 文本并解析。
-- 若在结束标记（内容为空的 `///` 行）之前遇到不是以 `///` 开头的行，报错 `unterminated jux header`，退出码为 2。
-- 若文件没有以 `/// jux` 开头，则视为普通 Java 文件，没有脚本头。
-- 仓库声明复用 `jux.toml` 的校验规则：`[[repositories]]` 中禁止 `username`、`password`、`token` 等凭据字段，也禁止 URL 中的 userinfo。
-- 头内容必须能解析为 TOML；未知字段不会被读取（当前脚本头结构未拒绝未知键）。
-- 当前解析器只读取下表中的字段；其它字段不会被读取。
+- Each line strips leading whitespace, the `///` prefix, and at most one immediately following space, then lines are concatenated and parsed as TOML.
+- Encountering a line that does not start with `///` before the closing marker (an empty `///` line) fails with `unterminated jux header` and exit code 2.
+- Files that do not begin with `/// jux` are treated as plain Java files with no script header.
+- Repository declarations reuse `jux.toml` validation rules: credential fields such as `username`, `password`, and `token` are forbidden in `[[repositories]]`, as is userinfo in URLs.
+- Header contents must be valid TOML; unknown fields are ignored (the current header struct does not reject unknown keys).
+- The parser reads only the fields listed in the table below; other fields are ignored.
 
-| 字段 | 类型 | 默认值 | 说明 |
+| Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `java` | 字符串 | 无 | JDK 版本或规格选择器，如 `"25"`、`"temurin-25"`。 |
-| `vendor` | 字符串 | 无 | JDK 发行商偏好；`any` 表示不限制。 |
-| `preview` | 布尔 | `false` | 启用预览特性；要求所选 JDK 主版本与目标 `release` 一致。 |
-| `release` | 字符串 | 无 | Java 目标 release；不能超过所选 JDK 的主版本。 |
-| `dependencies` | 字符串数组 | `[]` | Maven 依赖坐标，元素必须是完整的 `"group:artifact:version"` 字符串；重复坐标报错。 |
-| `boms` | 字符串数组 | `[]` | Maven BOM 坐标，元素必须是完整的 `"group:artifact:version"` 字符串。 |
-| `repositories` | 表数组 | `[]` | 额外 Maven 仓库；字段为 `id`、`url`（必填），`releases`、`snapshots`（默认 `true`），禁止凭证。 |
-| `args` | 字符串数组 | `[]` | 运行脚本时传给 `java` 的额外 JVM 参数。 |
+| `java` | string | none | JDK version or spec selector, e.g. `"25"`, `"temurin-25"`. |
+| `vendor` | string | none | Preferred JDK vendor; `any` imposes no restriction. |
+| `preview` | boolean | `false` | Enable preview features; requires the selected JDK major version to match the target `release`. |
+| `release` | string | none | Target Java release; cannot exceed the selected JDK's major version. |
+| `dependencies` | string array | `[]` | Maven dependency coordinates; each element must be a full `"group:artifact:version"` string. Duplicate coordinates are errors. |
+| `boms` | string array | `[]` | Maven BOM coordinates; each element must be a full `"group:artifact:version"` string. |
+| `repositories` | table array | `[]` | Extra Maven repositories with required `id` and `url`, plus `releases` and `snapshots` (default `true`). Credentials are forbidden. |
+| `args` | string array | `[]` | Extra JVM arguments passed to `java` when running the script. |
 
-`preview = true` 时，jux 会以 `--enable-preview` 编译和运行脚本，并要求目标 release 与所选 JDK 主版本一致。`release` 不能高于所选 JDK 的主版本。
+When `preview = true`, jux compiles and runs the script with `--enable-preview` and requires the target release to match the selected JDK's major version. `release` may not exceed the selected JDK's major version.
 
-## 检查单文件脚本
+## Checking Single-File Scripts
 
-`jux check Script.java` 同样会解析 `/// jux` 头，并在可能时应用其中的依赖与 JDK 选择：
+`jux check Script.java` also parses the `/// jux` header and applies its dependencies and JDK selection when available:
 
 ```sh
 jux check Script.java
@@ -81,14 +81,14 @@ jux check Script.java --sync
 jux check --fix Script.java
 ```
 
-- 如果脚本头声明了 `dependencies` 或 `boms`，而既没有 `--sync` 也没有 `--classpath`，jux 会在 stderr 提示 `note: partial project model: script dependencies are unavailable without --sync or --classpath`，并以部分模型继续检查；
-- 单文件脚本检查默认不执行构建工具；需要解析头中依赖时使用 `--sync`（对单文件脚本会解析 `/// jux` 头中的依赖与 BOM，而不是调用项目构建工具）或显式 `--classpath`；脚本头中的 JDK 选择与 `release` / `preview` 也会应用于检查；
-- 与项目检查相同，支持 `--fix`、`--fmt`、`--format`、`--deny-warnings` 等选项，退出码规则一致。
+- If the header declares `dependencies` or `boms` and neither `--sync` nor `--classpath` is passed, jux prints `note: partial project model: script dependencies are unavailable without --sync or --classpath` to stderr and continues checking with a partial model.
+- Single-file checking does not invoke build tools by default. Pass `--sync` (which for single-file scripts resolves the `/// jux` header's dependencies and BOMs rather than calling a project build tool) or an explicit `--classpath` to resolve header dependencies. Header JDK selection, `release`, and `preview` are applied to the check as well.
+- Supports the same `--fix`, `--fmt`, `--format`, `--deny-warnings`, and related flags as project checks, with identical exit code rules.
 
-## 典型用途
+## Common Uses
 
-- 分享可复现的一次性工具脚本：把依赖坐标固定在 `/// jux` 头中，收到文件的人只需 `jux run Script.java`。
-- 在 CI 中运行单个维护任务或数据迁移脚本，无需创建完整项目。
-- 在提交前用 `jux check Script.java` 做语法、语义与 Lint 检查。
+- Sharing reproducible one-off utility scripts: pin dependency coordinates in the `/// jux` header so anyone receiving the file only needs `jux run Script.java`.
+- Running standalone maintenance tasks or data migration scripts in CI without setting up a full project.
+- Checking syntax, semantics, and lint rules before committing with `jux check Script.java`.
 
-对于多文件程序、测试与发布产物，请使用标准 jux 项目：参见[五分钟快速上手](../getting-started/quickstart.md)与[构建与测试](build-and-test.md)。
+For multi-file applications, tests, and published artifacts, use a standard jux project: see [5-Minute Quick Start](../getting-started/quickstart.md) and [Building and Testing](build-and-test.md).

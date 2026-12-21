@@ -1,18 +1,18 @@
-# `jux-project.json` v1 规范
+# `jux-project.json` v1 Specification
 
-`jux-project.json` 是 jux 的 Build-to-IDE 编译视图协议，v1 在 jux 1.0 冻结。`jux check`、`jux explain`、`jux lsp` 与 `jux metadata` 共同消费该模型；第三方构建系统（如 Bazel / Buck2）也可以直接导出同一格式，让 jux 的检查与语言服务接入自定义构建。
+`jux-project.json` is jux's Build-to-IDE compilation view protocol, and v1 is frozen in jux 1.0. `jux check`, `jux explain`, `jux lsp`, and `jux metadata` all consume this model; third-party build systems (such as Bazel / Buck2) can also export the same format directly to connect jux's checks and language server to custom builds.
 
-## 版本与导出
+## Versioning and Export
 
-- `schema_version = 1` 是冻结格式；jux 1.0 的 `jux metadata` 默认输出 v1。
-- 读取端同时兼容 `schema_version = 0`（旧实验格式），按版本执行对应校验。
-- `jux metadata --format-version 0` 输出 **v0 投影**，供尚未升级的消费者过渡：
-  - 字段形状与旧 v0 一致：`test_compilation` 只保留 `generated_roots` 与 `ordered_classpath`（且仅对 `build_system = "jux"` 的原生项目输出；Maven/Gradle 等模型投影为省略 `test_compilation`）；`language_level` 去除 `compiler_options`；移除 `test_compilation.language_level` 以及测试视图的 `ordered_modulepath`、`ordered_upgrade_modulepath`、`ordered_processor_path`（模块主视图的四类 `ordered_*` 字段保留）。
-  - 投影不修改内存模型；`--format-version` 不接受 `0`、`1` 之外的值。
-  - 弃用窗口：1.x 中 v0 继续可读/可投影；计划在 2.0 移除 v0 支持。
-- 输出前会执行严格模型校验；`--output <FILE>` 原子写入文件，否则写到 stdout。
+- `schema_version = 1` is the frozen format; `jux metadata` in jux 1.0 outputs v1 by default.
+- Readers remain compatible with `schema_version = 0` (the legacy experimental format) and run the corresponding validation per version.
+- `jux metadata --format-version 0` outputs a **v0 projection** as a transition path for consumers that have not yet upgraded:
+  - Field shapes match legacy v0: `test_compilation` retains only `generated_roots` and `ordered_classpath` (and is emitted only for native `build_system = "jux"` projects; Maven/Gradle and other non-native models omit `test_compilation` when projected); `language_level` strips `compiler_options`; `test_compilation.language_level` and the test view's `ordered_modulepath`, `ordered_upgrade_modulepath`, and `ordered_processor_path` are removed (the four `ordered_*` fields on the main module view are retained).
+  - Projection does not mutate the in-memory model; `--format-version` rejects any value other than `0` or `1`.
+  - Deprecation window: v0 remains readable and projectable throughout 1.x; v0 support is planned for removal in 2.0.
+- Strict model validation runs before output; `--output <FILE>` writes atomically to the file, otherwise output goes to stdout.
 
-## 顶层结构
+## Top-Level Structure
 
 ```json
 {
@@ -27,32 +27,32 @@
 }
 ```
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | :--- | :--- | :--- |
-| `schema_version` | 整数 | 固定为 `1`（读取兼容 `0`）。其它值报 `unsupported schema_version <n> (expected 0 or 1)`。 |
-| `workspace_root` | 路径字符串 | 工作区根目录（v1 导出为规范化绝对路径）。 |
-| `build_system` | 字符串枚举 | `jux`、`maven`、`gradle`、`detached`。表示模型来源。 |
-| `completeness` | 对象 | `{ "status": "complete" \| "partial", "gaps": [...] }`。 |
-| `jdks` | 对象映射 | 命名 JDK 描述符：`{ "home": 路径 \| null, "feature": 整数 \| null }`。不包含 `jimage` / `ct_sym` / `src_zip` 等派生路径。 |
-| `modules` | 数组 | 编译模块列表，见下文。 |
+| `schema_version` | integer | Fixed at `1` (readers accept `0`). Any other value reports `unsupported schema_version <n> (expected 0 or 1)`. |
+| `workspace_root` | path string | Workspace root directory (exported as a canonical absolute path in v1). |
+| `build_system` | string enum | `jux`, `maven`, `gradle`, `detached`. Indicates the origin of the model. |
+| `completeness` | object | `{ "status": "complete" \| "partial", "gaps": [...] }`. |
+| `jdks` | object map | Named JDK descriptors: `{ "home": path \| null, "feature": integer \| null }`. Derived paths such as `jimage` / `ct_sym` / `src_zip` are excluded. |
+| `modules` | array | List of compilation modules; see below. |
 
 ### `completeness`
 
-- `status`：`complete` 或 `partial`。任何已知缺口都会使状态为 `partial`。
-- `gaps`：缺口数组，每项：
+- `status`: `complete` or `partial`. Any known gap forces the status to `partial`.
+- `gaps`: array of gap entries, each containing:
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | :--- | :--- | :--- |
-| `kind` | 字符串 | `external_dependencies`（依赖路径需构建系统导出）、`unresolved_build_configuration`（构建表达式/父配置无法求值）、`dynamic_sources`（生成或动态配置的源码可能缺失）、`missing_jdk`（没有可用 JDK）。 |
-| `module_id` | 字符串 \| null | 受影响的模块 ID（若可知）。 |
-| `source` | 路径字符串 \| null | 构建文件或其他缺口来源。 |
-| `detail` | 字符串 | 可操作的说明。 |
+| `kind` | string | `external_dependencies` (dependency paths must be exported by the build system), `unresolved_build_configuration` (build expressions or parent configuration could not be evaluated), `dynamic_sources` (generated or dynamically configured sources may be missing), `missing_jdk` (no usable JDK is available). |
+| `module_id` | string \| null | Affected module ID, if known. |
+| `source` | path string \| null | Build file or other source of the gap. |
+| `detail` | string | Actionable explanation. |
 
-**诚实原则**：静态发现或外部导出只要存在已知遗漏就必须标记 `partial` 并列出原因，而不是输出看似权威的残缺模型。`CompletenessStatus::Partial` 会阻止 `jux lsp` 的全局重命名；`jux check` 会向 stderr 输出 `note: partial project model: ...`；`jux explain` 会显示 `Partial project model:` 列表。
+**Honesty principle**: Whenever static discovery or an external export has known omissions, it must mark the model `partial` and list the reasons instead of emitting a seemingly authoritative incomplete model. `CompletenessStatus::Partial` disables global rename in `jux lsp`; `jux check` prints `note: partial project model: ...` to stderr; `jux explain` displays a `Partial project model:` list.
 
-导出器两次审计规则（v1 冻结的 Maven/Gradle 行为要求）：启动构建工具前先做静态发现与审计，拒绝无法读取或格式错误的构建描述（例如含无效 UTF-8 的次级构建文件）；成功导出后再根据权威模块与源码根重新审计，区分已解决与仍存在的缺口（包括生成源码）。两次检查不可互换。
+Two-pass exporter audit rule (frozen v1 behavior requirement for Maven/Gradle): before invoking the build tool, run static discovery and audit to reject unreadable or malformed build descriptors (for example, secondary build files containing invalid UTF-8); after a successful export, re-audit against the authoritative modules and source roots to distinguish resolved gaps from remaining gaps (including generated sources). The two passes are not interchangeable.
 
-## 模块 `modules[]`
+## Modules (`modules[]`)
 
 ```json
 {
@@ -85,46 +85,46 @@
 }
 ```
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | :--- | :--- | :--- |
-| `id` | 字符串 | 稳定模块标识；**不得以保留后缀 `#test` 结尾**。 |
-| `name` | 字符串 | 显示名称。 |
-| `root` | 路径字符串 | 模块根目录（v1 导出为绝对路径）。 |
-| `jdk` | 字符串 | 必须是 `jdks` 中的键。 |
-| `language_level` | 对象 | 主编译语言级别，见下文。 |
-| `source_roots` | 数组 | 源根列表：`{ "path": 路径, "kind": "main" \| "test" \| "generated" }`。 |
-| `output_dirs` | 对象 | `{ "main": 路径, "test": 路径 }`。 |
-| `ordered_classpath` | 数组 | 有序 classpath 条目 `SearchPathEntry`。 |
-| `ordered_modulepath` | 数组 | 有序 modulepath 条目。 |
-| `ordered_upgrade_modulepath` | 数组 | 有序 upgrade-module-path 条目。 |
-| `ordered_processor_path` | 数组 | 有序注解处理器路径条目。 |
-| `test_compilation` | 对象 \| 省略 | 测试编译视图；`null`/省略表示不存在或由旧模型提供。 |
+| `id` | string | Stable module identifier; **must not end with the reserved suffix `#test`**. |
+| `name` | string | Display name. |
+| `root` | path string | Module root directory (exported as an absolute path in v1). |
+| `jdk` | string | Must be a key present in `jdks`. |
+| `language_level` | object | Main compilation language level; see below. |
+| `source_roots` | array | Source roots: `{ "path": path, "kind": "main" \| "test" \| "generated" }`. |
+| `output_dirs` | object | `{ "main": path, "test": path }`. |
+| `ordered_classpath` | array | Ordered classpath `SearchPathEntry` items. |
+| `ordered_modulepath` | array | Ordered modulepath items. |
+| `ordered_upgrade_modulepath` | array | Ordered upgrade-module-path items. |
+| `ordered_processor_path` | array | Ordered annotation processor path items. |
+| `test_compilation` | object \| omitted | Test compilation view; `null`/omitted means absent or supplied by a legacy model. |
 
-v1 不包含 `augmentations`（Lombok/空安全默认等由路径派生）与 `platform_api` / `spec_channel`（语义层内部派生值）；不要向 v1 JSON 添加这些字段。v1 校验对 `ModuleOutput` 的检查覆盖主视图与测试视图的全部有序路径及 `boot_classpath`。
+v1 does not include `augmentations` (Lombok / nullness defaults are derived from paths) or `platform_api` / `spec_channel` (internal derived values in the semantic layer); do not add these fields to v1 JSON. v1 validation checks `ModuleOutput` across all ordered paths and `boot_classpath` in both the main view and the test view.
 
 ### `language_level`
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | :--- | :--- | :--- |
-| `release` | 整数 \| null | `--release` 目标（Java feature 号，≥7；稳定支持 8–25，更高版本走实验通道）。 |
-| `source` | 整数 \| null | `-source` 级别。 |
-| `target` | 整数 \| null | `-target` 级别。 |
-| `compiler_options` | 字符串数组 | 非结构化 `javac` 选项，**保持原始顺序**（如 `--patch-module`、`--add-reads`、`--add-exports`、`--enable-preview`、`-encoding`）。结构化的路径参数（classpath/modulepath/processor path/upgrade module path）与 `--add-modules` 不重复写入此列表。原生项目由 `toolchain.preview`（`--enable-preview`）与 `compile.args` 按序组成。 |
-| `extra_add_modules` | 字符串数组 | 额外解析的平台系统模块（如 `java.sql`）。 |
-| `boot_classpath` | 数组 | 显式 boot classpath 的 `SearchPathEntry` 有序列表。 |
+| `release` | integer \| null | `--release` target (Java feature number, ≥7; 8–25 on the stable channel, higher versions use the experimental channel). |
+| `source` | integer \| null | `-source` level. |
+| `target` | integer \| null | `-target` level. |
+| `compiler_options` | string array | Unstructured `javac` options **in their original order** (such as `--patch-module`, `--add-reads`, `--add-exports`, `--enable-preview`, `-encoding`). Structured path flags (classpath/modulepath/processor path/upgrade module path) and `--add-modules` are not duplicated here. For native projects, this is assembled in order from `toolchain.preview` (`--enable-preview`) and `compile.args`. |
+| `extra_add_modules` | string array | Additional platform system modules to resolve (such as `java.sql`). |
+| `boot_classpath` | array | Ordered list of `SearchPathEntry` items for an explicit boot classpath. |
 
-`language_level` 的版本号低于最低支持版本（Java 7）或 `jdks[*].feature` 低于该版本会导致校验失败。
+A `language_level` version below the minimum supported version (Java 7), or a `jdks[*].feature` lower than that level, fails validation.
 
-### `source_roots` 与路径规范化
+### `source_roots` and Path Normalization
 
-- v1 导出端**一律输出规范化绝对路径**（对已存在前缀做规范化，保留尚未存在的尾部组件）。读取端兼容相对路径，并按 `workspace_root` 解析后参与校验与比较。
-- 同一路径不能同时具有主源码与测试源码角色，否则报 `ambiguous overlapping main and test source root`。
-- 生成源码根（包括测试生成根）必须出现在 `source_roots` 中且 `kind = "generated"`；测试编译的 `generated_roots` 与主模块 `source_roots` 按**规范化路径**比较。配置的生成目录即使尚不存在也可记录为生成根。
-- 主视图永远不能看到测试源码根或测试依赖；测试视图通过 `test_compilation` 表达。
+- v1 exporters **always emit canonical absolute paths** (canonicalizing the existing prefix while preserving trailing components that do not yet exist). Readers accept relative paths and resolve them against `workspace_root` before validation and comparison.
+- The same path cannot have both `main` and `test` roles; doing so reports `ambiguous overlapping main and test source root`.
+- Generated source roots (including test generated roots) must appear in `source_roots` with `kind = "generated"`; `test_compilation.generated_roots` is compared against the main module's `source_roots` by **canonicalized path**. Configured generated directories may be recorded as generated roots even if they do not exist yet.
+- The main view must never see test source roots or test dependencies; the test view is represented via `test_compilation`.
 
 ### `SearchPathEntry`
 
-路径条目使用 `kind` 标签联合：
+Search path entries are tagged unions keyed by `kind`:
 
 ```json
 {
@@ -147,31 +147,31 @@ v1 不包含 `augmentations`（Lombok/空安全默认等由路径派生）与 `p
 }
 ```
 
-| 变体 | 字段 | 说明 |
+| Variant | Field | Description |
 | :--- | :--- | :--- |
-| `external_jar` | `jar`（必填） | 物理归档路径。 |
-| | `logical_filename`（必填） | 原始文件名（即使物理文件位于 CAS 也保持逻辑名，确保自动模块名/工具可见名称不变）。 |
-| | `sha256`（可选） | 64 位小写十六进制 SHA-256（`Sha256Digest` 序列化不带前缀）。 |
-| | `sources_jar`（可选） | 源码归档路径。 |
-| | `scope`（必填） | 依赖作用域。 |
-| | `coordinates`（可选） | 构建系统坐标字符串。 |
-| `module_output` | `module_id`（必填） | 引用的 Workspace 模块 ID；**可为带 `#test` 后缀的测试输出**（见校验规则）。保留值 `standalone` 表示没有 Workspace 模块归属的类目录（不是真实模块 ID，导出器需同时记录完整性缺口）。 |
-| | `classes_dir`（必填） | 类文件目录。 |
-| | `scope`（必填） | 依赖作用域。 |
+| `external_jar` | `jar` (required) | Physical archive path. |
+| | `logical_filename` (required) | Original filename (kept logical even when stored in CAS so automatic module names and tool-visible names are preserved). |
+| | `sha256` (optional) | 64 lowercase hex SHA-256 characters (`Sha256Digest` serialized without a prefix). |
+| | `sources_jar` (optional) | Sources archive path. |
+| | `scope` (required) | Dependency scope. |
+| | `coordinates` (optional) | Build-system coordinates string. |
+| `module_output` | `module_id` (required) | Referenced workspace module ID; **may carry the `#test` suffix for test output** (see validation rules). The reserved value `standalone` denotes a classes directory without a workspace module owner (it is not a real module ID, and exporters must also record a completeness gap). |
+| | `classes_dir` (required) | Compiled classes directory. |
+| | `scope` (required) | Dependency scope. |
 
-`scope` 取值：`compile`（默认）、`test`、`runtime`、`provided`、`system`。
+Allowed `scope` values: `compile` (default), `test`, `runtime`, `provided`, `system`.
 
-四类搜索路径角色严格分立：`ordered_upgrade_modulepath`、`boot_classpath`、`ordered_modulepath`、`ordered_classpath` 分别对应升级模块路径、平台/显式 boot classpath、模块路径与类路径。每种角色内部是有序数组，`external_jar` 与 `module_output` 可以任意交错；顺序就是编译器顺序，任何导出器都不得排序或合并。
+The four search-path roles are strictly distinct: `ordered_upgrade_modulepath`, `boot_classpath`, `ordered_modulepath`, and `ordered_classpath` correspond to upgrade module path, platform/explicit boot classpath, modulepath, and classpath respectively. Within each role, entries form an ordered array where `external_jar` and `module_output` may be freely interleaved; array order is compiler order, and exporters must not sort or merge them.
 
-#### `ModuleOutput` 校验
+#### `ModuleOutput` Validation
 
-- 所有 `ModuleOutput.module_id` 必须引用 `modules` 中存在的模块（带 `#test` 后缀时引用对应基础模块的测试输出），唯一例外是保留值 `standalone`：它表示没有 Workspace 模块归属的类目录（例如手动添加的类路径目录或散落的 `directory.jar`），不是真实模块 ID。导出器使用 `standalone` 时必须同时在 `completeness.gaps` 中记录缺口；独立的 `--classpath` 查询也使用它。`standalone` 必须精确匹配，`standalone#test` 仍按未知模块拒绝。
-- 若 `module_id` 以 `#test` 结尾，`classes_dir` 必须等于目标模块的 `output_dirs.test`；否则必须等于目标模块的 `output_dirs.main`。v1 在校验时比较规范化路径。`standalone` 不参与模块查找与 `output_dirs` 目录校验。
-- 校验覆盖主模块与测试视图的 `ordered_classpath`、`ordered_modulepath`、`ordered_upgrade_modulepath`、`ordered_processor_path` 以及 `boot_classpath`；除保留值 `standalone` 外，任意未知模块或目录不匹配都会导致整个模型校验失败。
-- 测试 `ordered_classpath` 不应把本模块自己的 `output_dirs.test` 当作依赖；引用本模块主输出时使用不带后缀的基础模块 ID（`module_id = 本模块 id`，`classes_dir = output_dirs.main`）。
-- Workspace 模块 ID 不得以 `#test` 结尾；测试视图模块 ID 固定为 `{module.id}#test`。
+- Every `ModuleOutput.module_id` must reference an existing module in `modules` (or, with a `#test` suffix, that base module's test output). The only exception is the reserved value `standalone`, which represents a classes directory not owned by any workspace module (such as a manually added classpath directory or a loose `directory.jar`) and is not a real module ID. Exporters using `standalone` must also record a gap in `completeness.gaps`; standalone `--classpath` queries use it as well. `standalone` must match exactly—`standalone#test` is still rejected as an unknown module.
+- If `module_id` ends with `#test`, `classes_dir` must equal the target module's `output_dirs.test`; otherwise it must equal the target module's `output_dirs.main`. v1 compares canonicalized paths during validation. `standalone` skips module lookup and `output_dirs` directory checks.
+- Validation covers `ordered_classpath`, `ordered_modulepath`, `ordered_upgrade_modulepath`, `ordered_processor_path`, and `boot_classpath` on both the main module and the test view. Aside from `standalone`, any unknown module or directory mismatch fails validation of the entire model.
+- Test `ordered_classpath` must not list the module's own `output_dirs.test` as a dependency; reference the module's own main output using the unsuffixed base module ID (`module_id` = this module's id, `classes_dir = output_dirs.main`).
+- Workspace module IDs must not end with `#test`; the test view module ID is always `{module.id}#test`.
 
-### 测试编译视图 `test_compilation`
+### Test Compilation View (`test_compilation`)
 
 ```json
 {
@@ -211,64 +211,64 @@ v1 不包含 `augmentations`（Lombok/空安全默认等由路径派生）与 `p
 }
 ```
 
-字段：
+Fields:
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | :--- | :--- | :--- |
-| `generated_roots` | 数组 | 测试编译的生成源码根；每一项必须出现在模块 `source_roots` 且 `kind = "generated"`（按规范化路径比较）。 |
-| `language_level` | 对象 \| 省略 | 测试专用语言级别。`null`/省略表示继承模块 `language_level`；`Some` 时给出测试的有效设置（`release` / `source` / `target` 独立于主模块，`compiler_options` 可包含 `--patch-module`、`--add-reads`、`--add-exports`、`--enable-preview`、`-encoding` 等，`extra_add_modules` 与 `boot_classpath` 为测试值）。 |
-| `ordered_classpath` | 数组 \| `null` | 测试类路径；`None`/`null` 表示测试依赖图不可用。 |
-| `ordered_modulepath` | 数组 \| `null` | 测试模块路径；`Some([])` 是权威的空路径。 |
-| `ordered_upgrade_modulepath` | 数组 \| `null` | 测试升级模块路径；`Some([])` 是权威的空路径。 |
-| `ordered_processor_path` | 数组 \| `null` | 测试注解处理器路径；`None`/`null` 表示继承主模块的 `ordered_processor_path`。 |
+| `generated_roots` | array | Generated source roots for test compilation; every entry must appear in the module's `source_roots` with `kind = "generated"` (compared by canonicalized path). |
+| `language_level` | object \| omitted | Test-specific language level. `null`/omitted inherits the module's `language_level`; when present (`Some`), supplies the effective test settings (`release` / `source` / `target` independent of the main module, `compiler_options` may contain `--patch-module`, `--add-reads`, `--add-exports`, `--enable-preview`, `-encoding`, etc., and `extra_add_modules` and `boot_classpath` are the test values). |
+| `ordered_classpath` | array \| `null` | Test classpath; `None`/`null` means the test dependency graph is unavailable. |
+| `ordered_modulepath` | array \| `null` | Test modulepath; `Some([])` is an authoritative empty path. |
+| `ordered_upgrade_modulepath` | array \| `null` | Test upgrade modulepath; `Some([])` is an authoritative empty path. |
+| `ordered_processor_path` | array \| `null` | Test annotation processor path; `None`/`null` inherits the main module's `ordered_processor_path`. |
 
-#### `None` 与 `Some([])` 语义（v1 冻结）
+#### `None` vs. `Some([])` Semantics (Frozen in v1)
 
-`null`（旧模型或缺少图信息）与空数组（权威的空路径）语义不同，导出器必须明确区分：
+`null` (legacy model or missing graph information) and an empty array (authoritative empty path) have distinct semantics; exporters must differentiate them explicitly:
 
-| 字段 | `null` / 缺失 | `[]`（权威空） | 非空数组 |
+| Field | `null` / missing | `[]` (authoritative empty) | Non-empty array |
 | :--- | :--- | :--- | :--- |
-| `ordered_classpath` | 测试类路径不可用：测试视图 `classpath = []`、`complete = false`、`source_visibility = transitive`，`jux check` / LSP 提示运行同步；非原生模型不应静默当作完整。 | 权威的空类路径（是否 `complete` 取决于模型完整性）。 | 权威的有序测试类路径；必须过滤自身 `output_dirs.test`，本模块主输出映射为基础模块 ID 的 `module_output`。 |
-| `ordered_modulepath` | 旧行为：视为空模块路径（测试视图清空 modulepath）。 | 权威空模块路径。 | 权威有序测试模块路径（如模块化 Maven/Gradle 测试的 `target/classes` 与依赖模块）。 |
-| `ordered_upgrade_modulepath` | 旧行为：视为空。 | 权威空升级模块路径。 | 权威有序升级模块路径。 |
-| `ordered_processor_path` | 继承主模块 `ordered_processor_path`。 | 权威空处理器路径（测试编译禁用处理器）。 | 权威有序测试处理器路径。 |
-| `language_level` | 继承模块语言级别。 | 不适用（字段为对象或 `null`）。 | 覆盖测试视图的有效语言级别。 |
+| `ordered_classpath` | Test classpath unavailable: test view gets `classpath = []`, `complete = false`, `source_visibility = transitive`; `jux check` / LSP prompt the user to run sync. Non-native models must not silently treat this as complete. | Authoritative empty classpath (whether `complete` is true depends on overall model completeness). | Authoritative ordered test classpath; must exclude the module's own `output_dirs.test`, and map the module's own main output to a `module_output` using the base module ID. |
+| `ordered_modulepath` | Legacy behavior: treated as an empty modulepath (test view clears modulepath). | Authoritative empty modulepath. | Authoritative ordered test modulepath (such as `target/classes` and dependency modules for modular Maven/Gradle tests). |
+| `ordered_upgrade_modulepath` | Legacy behavior: treated as empty. | Authoritative empty upgrade modulepath. | Authoritative ordered upgrade modulepath. |
+| `ordered_processor_path` | Inherits the main module's `ordered_processor_path`. | Authoritative empty processor path (annotation processors disabled for test compilation). | Authoritative ordered test processor path. |
+| `language_level` | Inherits the module's language level. | N/A (field is an object or `null`). | Overrides the effective language level for the test view. |
 
-语义约定：
+Semantic conventions:
 
-- `test_compilation` 存在或模块包含 `kind = "test"` 的源码根时，测试视图一定生成，ID 固定为 `{module.id}#test`；主视图不得包含测试根。
-- 生产 `main` 视图只有在 `test_compilation.ordered_classpath` 非 `null` 时才使用 `source_visibility = direct`；未同步的外部静态模型保持 `transitive` 且不完整。测试视图在 `ordered_classpath` 为 `null` 时固定 `source_visibility = transitive`、`complete = false`。
-- Maven 导出器使用 `test-compile`（一次执行同时获取 `compile` 与 `testCompile` 两个 goal 的 `Classpath` / `Modulepath` / `Source roots` / `Command line options`），映射测试作用域依赖与模块化 `--patch-module` / `--add-reads` / `--add-modules`；主编译成功而测试编译失败时保留主视图并标记部分模型；没有测试源码时生成权威空测试视图。Gradle 导出器读取 `compileTestJava` 与 `test` source set 并映射项目依赖，而不执行任何编译任务。
+- Whenever `test_compilation` is present or the module contains any `kind = "test"` source root, a test view is always synthesized with ID `{module.id}#test`; the main view must never include test roots.
+- The production `main` view uses `source_visibility = direct` only when `test_compilation.ordered_classpath` is non-`null`; unsynchronized external static models stay `transitive` and incomplete. When `ordered_classpath` is `null`, the test view always uses `source_visibility = transitive` and `complete = false`.
+- The Maven exporter invokes `test-compile` (capturing `Classpath`, `Modulepath`, `Source roots`, and `Command line options` for both `compile` and `testCompile` in a single run), mapping test-scoped dependencies and modular `--patch-module` / `--add-reads` / `--add-modules` flags. If main compilation succeeds while test compilation fails, the main view is retained and the model is marked partial; if there are no test sources, an authoritative empty test view is emitted. The Gradle exporter reads `compileTestJava` and the `test` source set and maps project dependencies without executing any compilation tasks.
 
-## 路径规范化与平台
+## Path Normalization and Platforms
 
-- 导出端输出规范化绝对路径：已存在前缀解析真实路径，不存在的尾部保留；Windows 使用平台原生路径分隔符。读取端对相对路径按 `workspace_root` 连接后再规范化与校验。
-- `jdks[*].home`、`workspace_root`、`root`、`source_roots[*].path`、`output_dirs`、`jar`、`sources_jar`、`classes_dir`、`classes_dir` 与 `test_compilation.generated_roots` 都使用这一规则。
-- JDK 描述符只需要 `home` 与 `feature`；`feature` 必须 ≥ 7（`ReleaseTarget::MIN_SUPPORTED`，稳定通道为 8–25）。`jimage` / `ct.sym` / `src.zip` 等路径由使用方从 `home` 推导。
-- `source`/`target`/`release` 使用 Java feature 号（如 `21`），不是 `"1.8"` 字符串。
+- Exporters emit canonical absolute paths: existing prefixes are resolved to real paths while non-existent trailing components are preserved; Windows uses native platform path separators. Readers join relative paths against `workspace_root` before normalizing and validating them.
+- This rule applies to `jdks[*].home`, `workspace_root`, `root`, `source_roots[*].path`, `output_dirs`, `jar`, `sources_jar`, `classes_dir`, and `test_compilation.generated_roots`.
+- JDK descriptors need only `home` and `feature`; `feature` must be ≥ 7 (`ReleaseTarget::MIN_SUPPORTED`, with 8–25 on the stable channel). Paths such as `jimage`, `ct.sym`, and `src.zip` are derived by consumers from `home`.
+- `source`/`target`/`release` use Java feature numbers (such as `21`), not `"1.8"` strings.
 
-## 第三方导出器指南（Bazel / Buck2 等）
+## Third-Party Exporter Guide (Bazel / Buck2, etc.)
 
-自定义构建系统可以通过编写几十行规则生成 `jux-project.json` 接入 jux。请遵循：
+Custom build systems can integrate with jux by writing a small rule that generates `jux-project.json`. Follow these guidelines:
 
-1. **放置位置或显式传入**：把 `jux-project.json` 放在工作区根目录可被自动发现（发现顺序优先于 `jux.toml` / `pom.xml` / Gradle 构建文件）；也可以始终用 `--project <PATH>` 传给 `check` / `explain` / `lsp` / `metadata`，避免误读。
-2. **填写完整顶层结构**：`schema_version: 1`、规范化绝对 `workspace_root`、`build_system`、`completeness`、`jdks`、非空 `modules`。`build_system` 只有 `jux`、`maven`、`gradle`、`detached` 四个合法值；无对应原生构建时使用 `detached`，不要发明新枚举值。`modules[*].jdk` 必须引用 `jdks` 中的键，`jdks` 条目至少提供 `home` 或 `feature`。
-3. **完整描述每个模块**：`id`、`name`、`root`、`jdk`、`language_level`、`source_roots`、`output_dirs`、四类 `ordered_*` 路径。`id` 唯一且不得以 `#test` 结尾。
-4. **所有路径输出规范化绝对路径**：包括源码根、输出目录、生成根、JAR、类目录与源码归档；不要让读取端猜测相对路径。
-5. **测试视图**：存在测试源码时提供 `test_compilation`：
-   - 把测试源码根以 `kind = "test"` 放进 `source_roots`，测试生成目录以 `kind = "generated"` 放进 `source_roots` 并列入 `generated_roots`；
-   - 明确区分 `null` 与 `[]`：无法确定路径时用 `null`（同时设置 `completeness.status = "partial"` 与缺口），确定为空时用 `[]`；
-   - 测试视图的 `language_level` 按需覆盖 `release/source/target`、`compiler_options`、`extra_add_modules` 与 `boot_classpath`；
-   - `ordered_classpath` 不包含自身测试输出；引用本模块主输出与其它模块主输出使用基础模块 ID；引用测试输出使用 `{id}#test` 并令 `classes_dir = output_dirs.test`。
-6. **保持顺序**：`ordered_classpath`、`ordered_modulepath`、`ordered_upgrade_modulepath`、`ordered_processor_path` 以及 `boot_classpath` 必须按实际编译器顺序输出；角色之间不可混用。同一角色内 `external_jar` 与 `module_output` 可以交错。
-7. **`SearchPathEntry` 细节**：
-   - `external_jar` 必填 `jar`、`logical_filename`、`scope`；`sha256` 使用 64 位小写十六进制（不带 `sha256:` 前缀）；可选 `sources_jar`、`coordinates`；
-   - `module_output` 必填 `module_id`、`classes_dir`、`scope`；除保留值 `standalone` 外，`classes_dir` 必须与目标模块对应的 `output_dirs.main`/`output_dirs.test` 一致（规范化后比较）。
-8. **完整性诚实**：只要存在动态源码、未建模依赖、缺失生成根或无法求值的配置，必须设 `completeness.status = "partial"` 并在 `gaps` 中给出 `kind`、`module_id`、`source`、`detail`。不要输出没有缺口的 `complete` 来掩盖未知。
-9. **校验方式**：jux 在读取模型时（`lsp --project`、`check --project`、`explain --project`、`metadata --project`）调用 `ProjectModel::validate()`；也可以通过 `jux metadata --project jux-project.json --format-version 1` 验证并重新输出。校验会检查 `schema_version`、模块 `#test` 后缀保留、JDK 引用与 feature 下限、语言级别下限、生成根一致性、`ModuleOutput` 的模块引用与目录匹配（保留值 `standalone` 除外）。
+1. **Placement or explicit flag**: Placing `jux-project.json` at the workspace root enables automatic discovery (it takes precedence over `jux.toml`, `pom.xml`, and Gradle build files). Alternatively, pass `--project <PATH>` explicitly to `check` / `explain` / `lsp` / `metadata` to avoid ambiguity.
+2. **Complete top-level structure**: Include `schema_version: 1`, canonical absolute `workspace_root`, `build_system`, `completeness`, `jdks`, and non-empty `modules`. The only valid `build_system` values are `jux`, `maven`, `gradle`, and `detached`; use `detached` when there is no matching native build system—do not invent new enum values. `modules[*].jdk` must reference a key in `jdks`, and each `jdks` entry must provide at least `home` or `feature`.
+3. **Describe every module completely**: Include `id`, `name`, `root`, `jdk`, `language_level`, `source_roots`, `output_dirs`, and all four `ordered_*` paths. `id` must be unique and must not end with `#test`.
+4. **Emit canonical absolute paths everywhere**: This includes source roots, output directories, generated roots, JARs, classes directories, and source archives; do not make readers guess relative paths.
+5. **Test view**: When test sources exist, provide `test_compilation`:
+   - Add test source roots to `source_roots` with `kind = "test"`, and add test generated directories to `source_roots` with `kind = "generated"` as well as to `generated_roots`;
+   - Distinguish `null` from `[]` explicitly: use `null` when a path cannot be determined (and set `completeness.status = "partial"` with a gap), and `[]` when it is authoritatively empty;
+   - Override `release/source/target`, `compiler_options`, `extra_add_modules`, and `boot_classpath` on `test_compilation.language_level` as needed;
+   - Exclude the module's own test output from `ordered_classpath`; use base module IDs when referencing this module's or another module's main output, and use `{id}#test` with `classes_dir = output_dirs.test` when referencing test output.
+6. **Preserve order**: Emit `ordered_classpath`, `ordered_modulepath`, `ordered_upgrade_modulepath`, `ordered_processor_path`, and `boot_classpath` in actual compiler order; never mix roles. `external_jar` and `module_output` may be interleaved within the same role.
+7. **`SearchPathEntry` details**:
+   - `external_jar` requires `jar`, `logical_filename`, and `scope`; `sha256` uses 64 lowercase hex characters (no `sha256:` prefix); `sources_jar` and `coordinates` are optional;
+   - `module_output` requires `module_id`, `classes_dir`, and `scope`; except for the reserved value `standalone`, `classes_dir` must match the target module's `output_dirs.main` or `output_dirs.test` (compared after normalization).
+8. **Be honest about completeness**: Whenever there are dynamic sources, unmodeled dependencies, missing generated roots, or unevaluated configuration, set `completeness.status = "partial"` and report `kind`, `module_id`, `source`, and `detail` in `gaps`. Never emit `complete` with empty gaps to mask unknowns.
+9. **Validation**: jux invokes `ProjectModel::validate()` when loading a model (`lsp --project`, `check --project`, `explain --project`, `metadata --project`). You can also validate and re-emit with `jux metadata --project jux-project.json --format-version 1`. Validation checks `schema_version`, reserved `#test` module suffixes, JDK references and minimum feature level, language-level minimums, generated-root consistency, and `ModuleOutput` module references and directory matches (except for reserved `standalone`).
 
-## v0 投影与迁移
+## v0 Projection and Migration
 
-- `jux metadata --format-version 0` 输出纯兼容形状：只对原生 `jux` 项目保留 `test_compilation` 的 `generated_roots` 与 `ordered_classpath`；对 Maven/Gradle 等非原生模型投影时省略 `test_compilation`（因为 v0 消费者按 `build_system == "jux"` 决定是否使用测试视图）。`language_level.compiler_options` 不出现在 v0 中。
-- 读取端接受 `schema_version = 0` 或 `1`；v0 校验仅覆盖旧字段（例如只校验测试 `ordered_classpath` 中的 `ModuleOutput`）。v1 校验扩展至所有有序路径与 `boot_classpath`。
-- 新代码应直接消费 v1；规划中的弃用路径为：1.x 继续接受 v0，2.0 移除 v0。
+- `jux metadata --format-version 0` emits a pure compatibility shape: it keeps `test_compilation`'s `generated_roots` and `ordered_classpath` only for native `jux` projects, and omits `test_compilation` when projecting non-native models such as Maven/Gradle (because v0 consumers check `build_system == "jux"` to decide whether to use the test view). `language_level.compiler_options` is excluded in v0.
+- Readers accept `schema_version = 0` or `1`; v0 validation covers only legacy fields (for example, validating `ModuleOutput` only in test `ordered_classpath`). v1 validation extends to all ordered paths and `boot_classpath`.
+- New code should consume v1 directly; the planned deprecation path is to keep accepting v0 during 1.x and remove v0 in 2.0.

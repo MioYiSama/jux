@@ -1,7 +1,8 @@
 [book]
 title = "jux"
+description = "The unified native Java toolchain: JDK management, dependencies, builds, testing, formatting, linting, and LSP."
 authors = ["MioYiSama"]
-language = "zh-CN"
+language = "en"
 src = "src"
 
 [output.html]

@@ -1,8 +1,8 @@
-# LSP 与编辑器
+# LSP and Editors
 
-jux 提供原生的 Java 语言服务器 `jux lsp`，以及 VS Code、Zed、Neovim 的薄适配扩展。语言服务器与 `jux check` 共享同一语义引擎与修复逻辑，诊断集合、规则代码与修复结果保持一致。
+jux provides a native Java language server (`jux lsp`) along with thin adapter extensions for VS Code, Zed, and Neovim. The language server shares the same semantic engine and fix logic as `jux check`, keeping the diagnostic set, rule codes, and fix results consistent.
 
-## 启动语言服务器
+## Starting the Language Server
 
 ```sh
 jux lsp
@@ -14,50 +14,50 @@ jux lsp --jdk temurin-21
 jux lsp --auto-sync
 ```
 
-| 参数 | 说明 |
+| Flag | Description |
 | :--- | :--- |
-| `--stdio` | 使用标准输入输出（默认）。与 `--listen` / `--connect` 互斥。 |
-| `--listen <ADDR>` | 监听 TCP 地址等待客户端连接。 |
-| `--connect <ADDR>` | 主动连接某个 TCP 地址上的客户端。 |
-| `--project <PATH>` | 读取显式的 `jux-project.json` 项目模型。 |
-| `--jdk <SPEC_OR_PATH>` | 选择 JDK 安装或主目录。 |
-| `--auto-sync` | 初始化期间运行项目构建工具同步模型。 |
+| `--stdio` | Use standard input/output (default). Mutually exclusive with `--listen` / `--connect`. |
+| `--listen <ADDR>` | Listen on a TCP address and wait for a client connection. |
+| `--connect <ADDR>` | Actively connect to a client at the given TCP address. |
+| `--project <PATH>` | Read an explicit `jux-project.json` project model. |
+| `--jdk <SPEC_OR_PATH>` | Select a JDK installation or home directory. |
+| `--auto-sync` | Run the project build tool to sync the model during initialization. |
 
-TCP 连接**没有身份认证**，只应在可信环境（如本机调试）使用；日常编辑器集成请使用 stdio。
+TCP connections have **no authentication** and should only be used in trusted environments (such as local debugging); use stdio for everyday editor integration.
 
-服务器会自动识别 `jux.toml`、Maven 与 Gradle 项目，也优先读取工作区中的 `jux-project.json`。默认只做静态发现，不执行构建脚本。在信任项目时，可以通过客户端命令 `jux.syncProject` 或启动参数 `--auto-sync` 运行构建工具同步模型——同步会执行项目构建脚本，存在任意代码执行风险。
+The server automatically detects `jux.toml`, Maven, and Gradle projects, and prefers reading a `jux-project.json` file in the workspace when present. By default, it only performs static discovery and does not execute build scripts. When you trust a project, you can run the build tool to sync the model via the client command `jux.syncProject` or the startup flag `--auto-sync` — syncing executes project build scripts and carries arbitrary code execution risk.
 
-### 分级就绪与重载
+### Staged Readiness and Reloading
 
-- 打开文件后先提供语法诊断与文档大纲；
-- 随后按需提供类型检查、补全、悬停与跳转；
-- 后台完成全局索引后，查找引用才可用；
-- 重命名（全局改写）还要求项目模型完整（`ModelCompleteness::Complete`）且该快照的全局反向索引已就绪。
+- Opening a file immediately provides syntax diagnostics and document outline;
+- Type checking, completions, hover, and go-to-definition follow on demand;
+- Find references becomes available after the background global index completes;
+- Rename (global refactoring) additionally requires a complete project model (`ModelCompleteness::Complete`) and a ready global reverse index for that snapshot.
 
-构建文件（如 `jux.toml`、`jux-project.json` 等）变化会触发模型重载。重载失败时会保留未保存的编辑，并暂停全局改写，避免在不完整模型上执行重命名。
+Changes to build files (such as `jux.toml`, `jux-project.json`, etc.) trigger a model reload. If reloading fails, unsaved edits are preserved and global rewrites are paused to prevent renaming against an incomplete model.
 
-## 安全重命名边界
+## Safe Rename Boundaries
 
-全局 `Rename` / 跨文件重构是最需要谨慎的操作。jux 强制以下前置条件：
+Global `Rename` / cross-file refactoring is the operation that requires the most care. jux enforces the following preconditions:
 
-1. **相关项目模型完整**：`completeness.status` 必须为 `complete`。即使已知文件 100% 已建索引，只要模型漏掉了生成源码根等（`partial`），全局重命名就会被拦截并说明原因。
-2. **全局反向索引就绪**：当前快照尚未完成全局反向索引时拒绝重命名。
-3. **服务端返回的编辑与文档版本匹配**：对客户端已打开的文档使用 LSP 版本化标识符；版本不匹配则拒绝应用。
-4. **未打开文件的快照校验与确认**：服务端返回针对未打开磁盘文件的编辑时，客户端必须支持修改确认（change annotations / 预览确认）或校验快照摘要。服务端在客户端不支持相应能力时会拒绝编辑未打开的文件。
+1. **Complete project model**: `completeness.status` must be `complete`. Even if 100% of known files are indexed, if the model is missing items such as generated source roots (`partial`), global rename is blocked with an explanation of the reason.
+2. **Global reverse index ready**: Rename is rejected if the current snapshot has not finished building the global reverse index.
+3. **Document version match for returned edits**: Open documents on the client use LSP versioned identifiers; edits are rejected on a version mismatch.
+4. **Snapshot verification and confirmation for unopened files**: When the server returns edits targeting unopened files on disk, the client must support change confirmation (change annotations / preview confirmation) or verify snapshot digests. The server refuses to edit unopened files when the client lacks the corresponding capability.
 
-客户端集成情况：
+Client integration status:
 
-- **VS Code**：扩展在把编辑交给编辑器应用前，读取未打开文件并与服务端返回的 SHA-256 快照比对；不一致会中止重命名。VS Code 自身的 change-annotation 确认仍会生效。
-- **Neovim**：重命名时先校验已打开文档版本，提示服务端的 change annotations；随后在应用前本地计算未打开文件的 SHA-256，并请求服务器 `jux.verifyUnopenedDigests` 再校验一次，任一失败即中止。
-- **Zed**：Zed 扩展 API 无法拦截重命名写入，也不支持客户端摘要校验；服务端因此拒绝编辑未打开的文件，除非客户端声明支持 change annotation。若需要客户端快照校验，请使用 VS Code 或 Neovim。
+- **VS Code**: Before passing edits to the editor to apply, the extension reads unopened files and compares them against the SHA-256 snapshot returned by the server; any mismatch aborts the rename. VS Code's own change-annotation confirmation still applies.
+- **Neovim**: On rename, it first checks open document versions and prompts for server change annotations; before applying, it locally computes the SHA-256 of unopened files and also asks the server to verify again via `jux.verifyUnopenedDigests`. Failure at either step aborts the rename.
+- **Zed**: The Zed extension API cannot intercept rename writes and does not support client-side digest verification; the server therefore refuses to edit unopened files unless the client advertises change annotation support. Use VS Code or Neovim if you need client-side snapshot verification.
 
-**重要限制**：摘要校验与实际写入不是原子操作。在确认预览期间或服务端返回编辑之后，如果外部进程修改了文件，仍存在文件系统竞态（TOCTOU）。请避免在确认重命名时同时修改相关文件；服务端与客户端会尽力在任何可检测的变更上拒绝静默覆盖，但不会宣称无条件安全。
+**Important limitation**: Digest verification and the actual write are not atomic. If an external process modifies a file during preview confirmation or after the server returns edits, a filesystem race condition (TOCTOU) still exists. Avoid modifying affected files concurrently while confirming a rename; the server and clients make a best effort to refuse silent overwrites on any detectable change, but do not claim unconditional safety.
 
 ## VS Code
 
-扩展源码位于 `editors/vscode/`。
+The extension source lives in `editors/vscode/`.
 
-安装与开发：
+Installation and development:
 
 ```sh
 cd editors/vscode
@@ -65,21 +65,21 @@ npm install
 npm run compile
 ```
 
-在 VS Code 中打开该目录，启动 Extension Development Host 即可加载扩展。扩展需要单独安装 `jux`（扩展不内嵌二进制）。工作区必须受信任：扩展声明不支持不受信任的工作区，因为启动工作区语言服务器并同步项目可能执行构建脚本。
+Open that directory in VS Code and launch an Extension Development Host to load the extension. The extension requires `jux` to be installed separately (it does not bundle the binary). The workspace must be trusted: the extension declares no support for untrusted workspaces because launching the workspace language server and syncing the project may execute build scripts.
 
-- 设置 `jux.server.path` 指定 `jux` 可执行文件；否则按顺序搜索工作区文件夹内的 `.jux/bin`、`PATH`、`~/.jux/bin`。
-- 打开 Java 项目后，状态栏显示索引就绪度与模型缺口。
-- 命令面板提供 **jux: Sync Project**、**jux: Restart Server**、**jux: Show Output**。
-- 重命名前校验未打开文件的服务端 SHA-256 快照，发现磁盘变更会中止；VS Code 的修改确认仍适用。
-- 验证发生在编辑器应用编辑之前，验证之后的外部磁盘修改仍属于文件系统竞态。
+- Set `jux.server.path` to specify the `jux` executable; otherwise it searches `.jux/bin` inside the workspace folder, `PATH`, and `~/.jux/bin` in that order.
+- After opening a Java project, the status bar displays indexing readiness and model gaps.
+- The Command Palette provides **jux: Sync Project**, **jux: Restart Server**, and **jux: Show Output**.
+- Before applying a rename, unopened files are verified against the server's SHA-256 snapshot and disk changes abort the operation; VS Code's change confirmation still applies.
+- Verification runs before the editor applies edits; external disk modifications after verification remain a filesystem race condition.
 
 ## Zed
 
-扩展位于 `editors/zed/`。
+The extension lives in `editors/zed/`.
 
-- 单独安装 `jux`；
-- 在 Zed 中执行 **zed: install dev extension** 并选择 `editors/zed/` 目录（或通过扩展仓库发布渠道安装）；扩展自带 Java 语言定义、tree-sitter-java 语法与查询，并注册 `jux` 语言服务器；
-- 若之前安装过 Zed 的 **Java** 扩展（`zed-extensions/java`），请卸载它，或在 `settings.json` 中只启用 `jux`，避免重复的 Java 语言定义与 `jdtls`：
+- Install `jux` separately;
+- In Zed, run **zed: install dev extension** and select the `editors/zed/` directory (or install through the extension registry distribution channel); the extension bundles Java language definitions, the tree-sitter-java grammar and queries, and registers the `jux` language server;
+- If you previously installed Zed's **Java** extension (`zed-extensions/java`), uninstall it or enable only `jux` in `settings.json` to avoid duplicate Java language definitions and `jdtls`:
 
 ```json
 {
@@ -91,48 +91,48 @@ npm run compile
 }
 ```
 
-- 扩展在 worktree 的 `PATH` 中寻找 `jux`，也可在设置中配置 `lsp.jux.binary.path`；
-- 可按需配置 `lsp.jux.initialization_options` 与 `lsp.jux.settings`。
+- The extension looks for `jux` on the worktree's `PATH`, or you can set `lsp.jux.binary.path` in settings;
+- Configure `lsp.jux.initialization_options` and `lsp.jux.settings` as needed.
 
-由于 Zed 扩展 API 不暴露重命名编辑拦截或客户端摘要校验，服务端会拒绝未经客户端能力声明的未打开文件编辑；需要客户端快照校验时请改用 VS Code 或 Neovim。
+Because the Zed extension API does not expose rename edit interception or client-side digest verification, the server refuses unopened file edits unless the client advertises the required capability; use VS Code or Neovim when you need client-side snapshot verification.
 
 ## Neovim
 
-客户端位于 `editors/neovim/`，要求 Neovim 0.11 或更高版本，`jux` 在 `PATH` 中。
+The client lives in `editors/neovim/`. It requires Neovim 0.11 or newer and `jux` on `PATH`.
 
 ```lua
 vim.opt.runtimepath:append("/path/to/jux/editors/neovim")
--- 使用标准配置
+-- Use the standard configuration
 vim.lsp.enable("jux")
--- 或覆盖配置
+-- Or override the configuration
 require("jux").setup({})
 ```
 
-打开 jux、Maven 或 Gradle 项目中的 Java 文件即可启动。提供的命令：
+Open any Java file inside a jux, Maven, or Gradle project to start it. Provided commands:
 
-| 命令 | 行为 |
+| Command | Behavior |
 | :--- | :--- |
-| `:JuxSync` | 请求服务器重新加载项目（`jux.syncProject`）。 |
-| `:JuxInfo` | 查看就绪状态与模型缺口。 |
-| `:JuxVerifyDigests {json}` | 校验一个 JSON 对象（文件 URI → SHA-256 摘要），发送前会先在本地检查文件摘要。 |
+| `:JuxSync` | Requests the server to reload the project (`jux.syncProject`). |
+| `:JuxInfo` | Shows readiness status and model gaps. |
+| `:JuxVerifyDigests {json}` | Verifies a JSON object (file URI -> SHA-256 digest), checking file digests locally before sending. |
 
-重命名会提示服务端的 change annotations，在应用前本地读取未打开文件并校验 SHA-256，同时请求服务器校验快照；任一环节失败都会中止。与 VS Code 一样，校验与实际写入之间的外部修改仍属于文件系统竞态。
+Rename prompts for the server's change annotations, reads unopened files locally to verify SHA-256 digests before applying, and asks the server to verify the snapshot as well; failure at any step aborts the rename. As with VS Code, external modifications between verification and the actual write remain a filesystem race condition.
 
-## 其他 LSP 客户端
+## Other LSP Clients
 
-在任意 LSP 客户端中把 Java 语言服务器命令设为：
+In any LSP client, set the Java language server command to:
 
 ```text
 jux lsp --stdio
 ```
 
-根目录设为工作区目录。客户端应支持：
+Set the root directory to the workspace directory. The client should support:
 
-- LSP 变更注解（change annotations）与服务端返回的 `needsConfirmation` 预览确认；
-- 服务器自定义的 `workspace/executeCommand`，用于 `jux.syncProject`、`jux.verifyUnopenedDigests` 等操作。
+- LSP change annotations and preview confirmation for server-returned `needsConfirmation`;
+- The server's custom `workspace/executeCommand` requests for operations such as `jux.syncProject` and `jux.verifyUnopenedDigests`.
 
-若客户端不能支持未打开文件的修改确认，服务端会保守拒绝跨文件重命名中涉及未打开文件的编辑；常规诊断、补全、悬停、跳转与已打开文件内的操作不受影响。
+If a client cannot support change confirmation for unopened files, the server conservatively refuses edits targeting unopened files during cross-file renames; regular diagnostics, completions, hover, go-to-definition, and operations within open files are unaffected.
 
-## 诊断与修复一致性
+## Diagnostic and Fix Consistency
 
-语言服务器直接复用 `jux check` / `jux lint` 的诊断、规则配置与 `CodeFix`：编辑器中的 Diagnostic 与 Code Action 对应 CLI 的同一批规则与修复，`jux check` 与 `jux lsp` 在同一项目模型下诊断集合、规则代码、位置与修复应保持一致。配置的抑制与 `[lint]` 规则同样对 LSP 生效。
+The language server directly reuses the diagnostics, rule configuration, and `CodeFix` engine from `jux check` / `jux lint`: Diagnostics and Code Actions in the editor map to the exact same rules and fixes as the CLI. Under the same project model, `jux check` and `jux lsp` produce consistent diagnostic sets, rule codes, locations, and fixes. Configured suppressions and `[lint]` rules also apply to the LSP.

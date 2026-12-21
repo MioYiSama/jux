@@ -1,53 +1,53 @@
-# 格式化与 Lint 检查
+# Formatting and Linting
 
-jux 提供三层逐级增强的代码质量工具，全部内置于同一个二进制中：
+jux provides three progressively richer layers of code quality tooling, all built into the same binary:
 
-| 命令 | 输入 | 是否需要项目模型 / JDK | 作用 |
+| Command | Input | Needs Project Model / JDK | Purpose |
 | :--- | :--- | :--- | :--- |
-| `jux fmt` | Java 源文件 | 否 | 纯语法格式化，保留注释与未解析区域，不改变 Text Block 的运行时字符串值 |
-| `jux lint` | Java 源文件 | 否 | Tier 1 语法与单文件规则检查，支持抑制与安全修复 |
-| `jux check` | 项目或文件 | 是（静态模型或 `jux-project.json`） | 在项目类路径上进行类型、空安全、资源检查，叠加 Tier 2 语义 Lint，并可融合格式检查与修复 |
+| `jux fmt` | Java source files | No | Pure syntax formatting that preserves comments, error regions, and text block runtime string values |
+| `jux lint` | Java source files | No | Tier 1 syntax and single-file rules with suppressions and safe auto-fixes |
+| `jux check` | Project or files | Yes (static model or `jux-project.json`) | Type, nullness, and resource checking over the project classpath, plus Tier 2 semantic lints and optional format checking/fixing |
 
-## 格式化：`jux fmt`
+## Formatting: `jux fmt`
 
-### 基本用法
+### Basic Usage
 
 ```sh
-jux fmt                    # 格式化当前目录下的 Java 文件
-jux fmt src/main/java      # 格式化指定文件或目录
-jux fmt --check src         # 只检查格式，需要调整时退出 1，不写盘
-jux fmt --diff src          # 输出 unified diff，需要调整时退出 1，不写盘
+jux fmt                    # Format Java files under the current directory
+jux fmt src/main/java      # Format specific files or directories
+jux fmt --check src        # Check formatting only; exit 1 if changes are needed without writing
+jux fmt --diff src         # Print unified diff; exit 1 if changes are needed without writing
 jux fmt --stdin-filename src/Foo.java < src/Foo.java
 ```
 
-默认遍历会尊重 `.gitignore` 与 `.juxignore`。格式化是零 JVM、无项目模型依赖的纯语法过程，因此可以在任意 Maven/Gradle 仓库甚至没有构建配置的目录中直接运行。
+Default directory traversal respects `.gitignore` and `.juxignore`. Formatting is a zero-JVM, project-model-free syntactic pass, so it can run directly in any Maven/Gradle repository or even in directories without build configuration.
 
-常用参数：
+Common flags:
 
-| 参数 | 说明 |
+| Flag | Description |
 | :--- | :--- |
-| `--check` | 仅检查格式；若有文件需要重排，退出码为 1。 |
-| `--diff` | 仅输出 unified diff；若有差异，退出码为 1。 |
-| `--stdin-filename <PATH>` | 从 stdin 读取源码，并以 `<PATH>` 解析配置与文件名。写入模式下把格式化结果写到 stdout；配合 `--check` / `--diff` 时仍以退出码 1 表示需要调整。 |
-| `--style <google\|palantir\|standard>` | 临时覆盖风格预设。 |
-| `--line-width <N>` | 临时覆盖最大行宽。 |
-| `--indent-width <N>` | 临时覆盖块缩进宽度。 |
-| `--config <PATH>` | 从指定的 `jux.toml` 读取格式化配置。 |
-| `--threads <N>` | 并行工作线程数；`0` 表示自动。 |
+| `--check` | Check formatting only; exit with code 1 if any file would change. |
+| `--diff` | Print a unified diff only; exit with code 1 if any file differs. |
+| `--stdin-filename <PATH>` | Read source from stdin and resolve config/filename using `<PATH>`. Writes formatted output to stdout in write mode; still exits with code 1 when paired with `--check` / `--diff` and changes are needed. |
+| `--style <google\|palantir\|standard>` | Temporarily override the style preset. |
+| `--line-width <N>` | Temporarily override the maximum line width. |
+| `--indent-width <N>` | Temporarily override the block indent width. |
+| `--config <PATH>` | Read formatting configuration from the specified `jux.toml`. |
+| `--threads <N>` | Number of parallel worker threads; `0` means auto. |
 
-退出码：`0` 表示完成（或 `--check` / `--diff` 下无需修改）；`1` 表示检查发现需要重排；配置或 I/O 等工具错误返回 `2`。
+Exit codes: `0` when done (or no changes needed under `--check` / `--diff`); `1` when formatting changes are required; `2` for configuration, I/O, or other tooling errors.
 
-### 风格预设与配置
+### Style Presets and Configuration
 
-内置预设：
+Built-in presets:
 
-| 风格 | `line-width` | `indent-width` | `continuation-indent-width` | `indent-style` | `line-ending` | 默认 `import-order` |
+| Style | `line-width` | `indent-width` | `continuation-indent-width` | `indent-style` | `line-ending` | Default `import-order` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `google`（默认） | 100 | 2 | 4 | `spaces` | `auto` | `["static", "*", "module"]` |
+| `google` (default) | 100 | 2 | 4 | `spaces` | `auto` | `["static", "*", "module"]` |
 | `palantir` | 120 | 4 | 8 | `spaces` | `auto` | `["*", "static", "module"]` |
 | `standard` | 100 | 4 | 8 | `spaces` | `auto` | `["java", "javax", "jakarta", "*", "static", "module"]` |
 
-`[fmt]` 只支持顶层表（`[workspace.fmt]` 不在 v1 中，推迟到 post-1.0）。可配置键：
+`[fmt]` is only supported as a top-level table (`[workspace.fmt]` is not in v1 and is deferred to post-1.0). Supported keys:
 
 ```toml
 [fmt]
@@ -60,33 +60,33 @@ line-ending = "auto"          # "lf" | "crlf" | "auto"
 import-order = ["static", "*", "module"]
 ```
 
-- `style` 指定时先整体重置为该预设，再应用其它显式键。
-- `line-width`、`indent-width`、`continuation-indent-width` 必须大于 0。只设置 `indent-width` 而未设置 `continuation-indent-width` 时，续行缩进同步为 `indent-width * 2`。
-- `indent-style` 为 `spaces` 或 `tabs`；`line-ending` 为 `lf`、`crlf` 或 `auto`（源文件含 CRLF 时用 CRLF，否则 LF）。
-- `import-order` 元素中，`static` 表示静态导入组，`module` 表示 JEP 511 模块导入组，`*` 是非静态导入的兜底组，其余视为包前缀（忽略尾部 `.`）。匹配时优先选择最长包前缀组；若配置缺少对应组，则归入最后一组。`jux fmt` 只做纯语法层面的 Import 分组与排序，**不会默认删除未使用的导入**——证明导入确实无用属于语义分析，由 `jux check --fix` 的语义规则负责。
+- When `style` is specified, settings reset to that preset before other explicit keys are applied.
+- `line-width`, `indent-width`, and `continuation-indent-width` must be greater than 0. If `indent-width` is set without `continuation-indent-width`, continuation indentation is updated to `indent-width * 2`.
+- `indent-style` is `spaces` or `tabs`; `line-ending` is `lf`, `crlf`, or `auto` (CRLF if the source file contains CRLF, otherwise LF).
+- In `import-order`, `static` matches static imports, `module` matches JEP 511 module imports, `*` is the catch-all group for non-static imports, and all other entries are package prefixes (trailing `.` is ignored). Matching picks the longest package-prefix group; if no matching group exists, the import falls into the last group. `jux fmt` only groups and sorts imports syntactically and **never removes unused imports by default** — proving an import is unused requires semantic analysis and is handled by `jux check --fix`.
 
-格式化配置的优先级（由低到高）为：
+Configuration precedence (lowest to highest):
 
-1. 默认预设（`google`）；若目标文件最近的 `jux.toml` 指定了 `style`，先整体重置为该预设；
-2. `.editorconfig`（从最远祖先到最近目录依次应用；遇到 `root = true` 停止向上收集）；
-3. 最近的 `jux.toml` 中 `[fmt]` 的显式键（覆盖 `.editorconfig`）；
-4. 命令行 `--style`、`--line-width`、`--indent-width` 等显式参数。
+1. Default preset (`google`); if the nearest `jux.toml` specifies `style`, reset to that preset first.
+2. `.editorconfig` (applied from farthest ancestor to nearest directory, stopping upward discovery at `root = true`).
+3. Explicit keys under `[fmt]` in the nearest `jux.toml` (overriding `.editorconfig`).
+4. Explicit CLI flags such as `--style`, `--line-width`, and `--indent-width`.
 
-使用 `--config <PATH>` 时，只从指定文件读取 `[fmt]` 配置（不再发现 `.editorconfig` 与 `jux.toml`），命令行参数仍可覆盖其中的显式键。
+When `--config <PATH>` is passed, `[fmt]` is read only from that file (skipping `.editorconfig` and `jux.toml` discovery); CLI flags still override its keys.
 
-`.editorconfig` 支持 Java 相关节名 `*`、`*.java`、`**.java` 以及包含 `java` 的 `*.{...}` 列表，识别的键为 `indent_style`（`space` / `tab`）、`indent_size` / `tab_width`、`max_line_length`、`end_of_line`（`lf` / `crlf`）。
+For Java files, `.editorconfig` supports section headers `*`, `*.java`, `**.java`, and `*.{...}` lists containing `java`, recognizing `indent_style` (`space` / `tab`), `indent_size` / `tab_width`, `max_line_length`, and `end_of_line` (`lf` / `crlf`).
 
-### 保真与保护区
+### Fidelity and Protected Regions
 
-- 格式化器基于完整保留 trivia 的语法树，不会丢失注释；注释位置会随相邻语法结构一起排版。
-- `// @formatter:off` 与 `// @formatter:on` 之间的字节原样保留；未闭合的 `@formatter:off` 会保护到文件末尾。
-- 语法错误区域（解析器的 `ERROR` 节点）原样保留，不做重写。
-- Text Block 的缩进调整保持其运行期字符串值不变（严格保留闭合分隔符的空白剥离基准、行尾 `\s` 与 `\` 续行语义）。
-- 语法错误、I/O 错误或无效配置会返回退出码 2。
+- The formatter operates on a full-fidelity syntax tree that preserves trivia, so comments are never dropped; comment positions reflow with adjacent syntax.
+- Bytes between `// @formatter:off` and `// @formatter:on` are preserved verbatim; an unclosed `@formatter:off` protects through the end of the file.
+- Syntax-error regions (parser `ERROR` nodes) are preserved verbatim without rewriting.
+- Text block re-indentation preserves the exact runtime string value (strictly honoring the closing delimiter's incidental-whitespace stripping baseline, trailing `\s`, and `\` line-continuation semantics).
+- Syntax errors, I/O errors, or invalid configuration return exit code 2.
 
-## 单文件 Lint：`jux lint`
+## Single-File Linting: `jux lint`
 
-### 基本用法
+### Basic Usage
 
 ```sh
 jux lint src
@@ -96,39 +96,39 @@ jux lint --fix --unsafe-fixes src
 jux lint --list-rules
 ```
 
-`jux lint` 默认检查当前目录下的 Java 文件，不启动 JVM，也不运行构建工具。常用参数：
+By default, `jux lint` inspects Java files under the current directory without starting a JVM or invoking a build tool. Common flags:
 
-| 参数 | 说明 |
+| Flag | Description |
 | :--- | :--- |
-| `--fix` | 应用安全（`Safe`）修复，然后报告剩余诊断。 |
-| `--unsafe-fixes` | 与 `--fix` 一起使用，额外应用可能改变程序行为的修复。 |
-| `--format <tty\|json\|sarif\|checkstyle>` | 输出格式；`checkstyle` 输出 Checkstyle XML，`sarif` 输出 SARIF 2.1.0。 |
-| `--preset <minimal\|recommended\|strict>` | 覆盖当前预设。 |
-| `--select <LIST>` | 逗号分隔的规则 ID 或类别名，追加启用；提供时替换配置文件中的 `select` 列表。 |
-| `--ignore <LIST>` | 逗号分隔的规则 ID 或类别名，禁用（优先于 `select`，并移除对应显式规则覆盖）；提供时替换配置文件中的 `ignore` 列表。 |
-| `--deny-warnings` | 存在警告时也返回退出码 1。 |
-| `--config <PATH>` | 使用指定的 TOML 配置，不再查找 `jux.toml`。 |
-| `--stdin-filename <PATH>` | 把 stdin 当作该文件检查；配合 `--fix` 时把修复后的源码写到 stdout，诊断写到 stderr。 |
-| `--color <auto\|always\|never>` | TTY 着色策略。 |
-| `--threads <N>` | 并行工作线程数；`0` 表示自动。 |
-| `--list-rules` | 列出所有规则 ID 与摘要后退出。 |
+| `--fix` | Apply safe (`Safe`) fixes, then report remaining diagnostics. |
+| `--unsafe-fixes` | Used with `--fix` to also apply fixes that may change program behavior. |
+| `--format <tty\|json\|sarif\|checkstyle>` | Output format; `checkstyle` emits Checkstyle XML and `sarif` emits SARIF 2.1.0. |
+| `--preset <minimal\|recommended\|strict>` | Override the active preset. |
+| `--select <LIST>` | Comma-separated rule IDs or category names to enable; replaces the config file's `select` list when provided. |
+| `--ignore <LIST>` | Comma-separated rule IDs or category names to disable (takes precedence over `select` and removes matching explicit rule overrides); replaces the config file's `ignore` list when provided. |
+| `--deny-warnings` | Also return exit code 1 when warnings are present. |
+| `--config <PATH>` | Use the specified TOML configuration file instead of discovering `jux.toml`. |
+| `--stdin-filename <PATH>` | Lint stdin as if it were `<PATH>`; with `--fix`, write fixed source to stdout and diagnostics to stderr. |
+| `--color <auto\|always\|never>` | TTY coloring policy. |
+| `--threads <N>` | Number of parallel worker threads; `0` means auto. |
+| `--list-rules` | Print all rule IDs and summaries and exit. |
 
-退出码：`0` 表示没有错误级诊断（除非 `--deny-warnings`）；存在错误级诊断，或在 `--deny-warnings` 下存在警告时返回 `1`；配置、参数或工具错误返回 `2`。
+Exit codes: `0` when there are no error-level diagnostics (unless `--deny-warnings`); `1` when error-level diagnostics exist, or warnings exist under `--deny-warnings`; `2` for configuration, argument, or tooling errors.
 
-### 规则、预设与配置
+### Rules, Presets, and Configuration
 
-规则分为 7 个类别，**不存在 `performance` 类别**：
+Rules are organized into 7 categories (**there is no `performance` category**):
 
-`correctness`、`suspicious`、`style`、`complexity`、`restriction`、`nullness`、`valhalla`。
+`correctness`, `suspicious`, `style`, `complexity`, `restriction`, `nullness`, `valhalla`.
 
-预设按 `minimal < recommended < strict` 累积启用规则：
+Presets enable rules cumulatively as `minimal < recommended < strict`:
 
-- `minimal`：仅启用最低预设为 `minimal` 的确定性正确性规则（如自赋值、`finally` 中 `return`、字面量除零等）；
-- `recommended`（默认）：在 `minimal` 基础上增加高信噪比规则，包括语法风格、`suspicious/*`，以及需要语义信息的高价值规则（`nullness/*`、`correctness/unclosed-resource`、`style/unused-import` 等）；
-- `strict`：再增加命名规范、复杂度限制（圈复杂度、参数数量、嵌套深度、方法长度）等规则；
-- 两条 `restriction/*` 规则（`restriction/avoid-star-import`、`restriction/no-system-print`）不随任何预设启用，必须通过 `select` 或 `rules` 显式开启。
+- `minimal`: deterministic correctness rules whose minimum preset is `minimal` (such as self-assignment, `return` in `finally`, literal division by zero).
+- `recommended` (default): adds high-signal rules on top of `minimal`, including syntax style, `suspicious/*`, and high-value semantic rules (`nullness/*`, `correctness/unclosed-resource`, `style/unused-import`, and others).
+- `strict`: adds naming conventions and complexity limits (cyclomatic complexity, parameter count, nesting depth, method length).
+- Two `restriction/*` rules (`restriction/avoid-star-import`, `restriction/no-system-print`) are not enabled by any preset and must be opted into via `select` or `rules`.
 
-`[lint]` 配置（也支持工作区根清单中的 `[workspace.lint]`）：
+`[lint]` configuration (also supported as `[workspace.lint]` in a workspace root manifest):
 
 ```toml
 [lint]
@@ -142,94 +142,94 @@ ignore = ["suspicious/lowercase-long-suffix"]
 "complexity/cyclomatic-complexity" = { level = "warn", max = 20 }
 ```
 
-- `preset` 取 `minimal`、`recommended` 或 `strict`。
-- `select` / `ignore` 接受类别名或完整规则 ID；未知选择器报错并导致退出码 2。
-- `rules` 的键必须是完整规则 ID，级别为 `allow`、`info`、`warn`、`error`，或带 `level` 与 `max` 的表；`max` 必须大于 0，目前由复杂度规则消费。
-- 生效顺序：预设启用 → `select` 启用 → `ignore` 禁用 → `rules` 显式覆盖（优先级最高，可将规则设为 `allow` 关闭或直接启用预设未包含的规则）。
-- 配置文件查找：未指定 `--config` 时，从被检查文件所在目录向上查找**最近的、包含 `[lint]` 或 `[workspace.lint]` 的 `jux.toml`**（没有 lint 表的清单会被跳过，继续向上）；同一文件中顶层 `[lint]` 优先于 `[workspace.lint]`。成员清单声明自己的 `[lint]` 时会先命中，从而覆盖更上层根清单的 `[workspace.lint]`。见 [`jux.toml` v1 规范](../reference/jux-toml-v1.md)。
-- 命令行 `--preset`、`--select`、`--ignore` 会覆盖配置文件中的对应字段；`--select` / `--ignore` 与配置文件中的列表是替换关系，而不是合并。
+- `preset` accepts `minimal`, `recommended`, or `strict`.
+- `select` / `ignore` accept category names or full rule IDs; unknown selectors fail with exit code 2.
+- Keys in `rules` must be full rule IDs with level `allow`, `info`, `warn`, `error`, or a table with `level` and `max`; `max` must be greater than 0 and is currently consumed by complexity rules.
+- Precedence order: preset enables → `select` enables → `ignore` disables → `rules` explicit overrides (highest priority; can disable a rule with `allow` or enable one not included in the preset).
+- Config discovery: without `--config`, jux walks upward from the checked file's directory to the **nearest `jux.toml` containing `[lint]` or `[workspace.lint]`** (manifests without either table are skipped and discovery continues upward). Within the same file, top-level `[lint]` takes precedence over `[workspace.lint]`. A member manifest defining `[lint]` is matched first and overrides a root manifest's `[workspace.lint]`. See the [`jux.toml` v1 Specification](../reference/jux-toml-v1.md).
+- CLI `--preset`, `--select`, and `--ignore` override the corresponding fields in the config file; `--select` / `--ignore` replace the config file's lists rather than merging with them.
 
-### 抑制诊断
+### Suppressing Diagnostics
 
-可以用注释或注解抑制诊断，语法规则与语义规则（`jux check`）共用同一套机制：
+Diagnostics can be suppressed with comments or annotations using the same mechanism for both syntax rules and semantic rules (`jux check`):
 
 ```java
 // jux-ignore
-int x = 1; // 整行全部规则被抑制
+int x = 1; // suppress all rules on this line
 
 // jux-ignore: suspicious/lowercase-long-suffix
 long n = 12l;
 
-// jux-ignore: suspicious/lowercase-long-suffix, style/unused-import -- 原因
-// 单独一行注释时作用于下一行代码
+// jux-ignore: suspicious/lowercase-long-suffix, style/unused-import -- reason
+// standalone comment line applies to the next line of code
 
 // jux-ignore-start: style
-// 区域开始
+// region start
 // jux-ignore-end
 ```
 
-- 指令写在行注释中（`//`；`///` 前缀在解析时被剥除）。`jux-ignore` 后可接 `: 名称列表`；列表以逗号分隔，可用 `--` 开始一段说明文字。省略名称表示抑制全部规则（等价于 `all`）。
-- `jux-ignore` 所在行如果在该注释之前已有代码，作用于该行；否则作用于下一行有代码的行。
-- `jux-ignore-start` 与 `jux-ignore-end` 之间整段区域被抑制；名称匹配规则与单行相同；未闭合的区域持续到文件末尾。
-- 名称可以匹配：规则代码（如 `suspicious/lowercase-long-suffix`）、带 `jux:` 前缀的代码、`all`、规则的 `javac` lint 别名，以及 Checkstyle 别名（或 `checkstyle:` 前缀的别名）。
-- 也支持 `@SuppressWarnings` / `@java.lang.SuppressWarnings` 注解：作用于注解所修饰的声明或变量（类、接口、枚举、record、注解类型、方法、构造器、字段、局部变量、参数、record 组件等）。名称匹配同上，因此可以写规则代码、`jux:` 前缀的代码、`javac` 别名或 `all`。
+- Directives are written in line comments (`//`; a `///` prefix is stripped during parsing). `jux-ignore` may be followed by `: <name list>`, comma-separated, with an optional `--` explanation. Omitting names suppresses all rules (equivalent to `all`).
+- If code precedes `jux-ignore` on the same line, it applies to that line; otherwise, it applies to the next line containing code.
+- `jux-ignore-start` through `jux-ignore-end` suppresses the entire region using the same name-matching rules; an unclosed region continues to the end of the file.
+- Names may match: rule codes (such as `suspicious/lowercase-long-suffix`), `jux:`-prefixed codes, `all`, `javac` lint aliases, and Checkstyle aliases (or `checkstyle:`-prefixed aliases).
+- `@SuppressWarnings` / `@java.lang.SuppressWarnings` annotations are also supported and apply to the annotated declaration or variable (class, interface, enum, record, annotation type, method, constructor, field, local variable, parameter, record component, etc.). Matching uses the same rules as above: rule codes, `jux:`-prefixed codes, `javac` aliases, or `all`.
 
-### 自动修复
+### Auto-Fixes
 
-带 `CodeFix` 的诊断附带适用性（`Safe` / `Unsafe` / `DisplayOnly`）。`--fix` 只应用互不重叠的安全修复，最多迭代 10 轮（并拒绝任何会新增语法或语义错误的修订），然后在修复后的源码上报告剩余诊断；`--unsafe-fixes` 才包含可能改变行为的修复。修复后的诊断位置会映射到更新后的源码。`jux lsp` 复用同一批修复作为编辑器 Code Action，因此编辑器中的一键修复与 CI 中的 `--fix` 结果一致。
+Diagnostics carrying a `CodeFix` mark its applicability as `Safe`, `Unsafe`, or `DisplayOnly`. `--fix` applies non-overlapping safe fixes for up to 10 iterations (rejecting any edit that introduces new syntax or semantic errors) and then reports remaining diagnostics on the updated source; `--unsafe-fixes` additionally applies fixes that may change behavior. Remaining diagnostic spans are mapped onto the updated source. `jux lsp` reuses the exact same fixes as editor code actions, keeping one-click editor fixes consistent with CI `--fix`.
 
-## 项目检查：`jux check`
+## Project Checking: `jux check`
 
-`jux check` 在语法与单文件 Lint 之上叠加语义分析：它根据项目源码和类路径检查类型、空值流与资源使用，并运行 Tier 2 规则（如空安全、未使用导入等）。省略路径时检查项目源码根；指定测试源码路径时会切换到对应的测试编译视图。
+`jux check` layers semantic analysis on top of syntax and single-file linting: it checks types, nullness flow, and resource usage against project sources and classpath, and runs Tier 2 rules (such as nullness and unused imports). When no paths are passed, it checks project source roots; passing test source paths switches to the corresponding test compilation view.
 
 ```sh
-jux check                       # 检查项目源码根
-jux check src/test/java         # 按测试编译视图检查测试
-jux check --fmt                 # 同时检查格式
-jux check --fix                 # 写入安全修复
-jux check --fmt --fix           # 修复后排版
+jux check                       # Check project source roots
+jux check src/test/java         # Check tests using the test compilation view
+jux check --fmt                 # Check formatting as well
+jux check --fix                 # Write safe fixes
+jux check --fmt --fix           # Fix, then format
 jux check --deny-warnings
 jux check --format sarif > jux.sarif
 ```
 
-常用参数：
+Common flags:
 
-- 继承 `jux lint` 的 `--fix`、`--unsafe-fixes`、`--format`、`--preset`、`--select`、`--ignore`、`--deny-warnings`、`--config`、`--stdin-filename`、`--color`、`--threads`；
-- `--fmt`：同时检查格式（产生 `format/not-formatted` 错误诊断）；与 `--fix` 一起使用时先应用修复，再对修复后的结果排版；
-- `--project <PATH>`：读取显式的 `jux-project.json` 而不是自动发现；与 `--sync` 冲突；
-- `--module <ID>`：只检查指定编译模块；与 `--classpath` 冲突；
-- `--jdk <SPEC_OR_PATH>`：选择 JDK 安装或主目录；
-- `--release <N>`：使用指定版本的标准库 API 视图（与 `--source` / `--target` 冲突）；
-- `--source <N>`、`--target <N>`：分别覆盖源码级别与字节码目标，保留本机 JDK 的平台 API 视图（两者需同时给出）；
-- `--add-modules <LIST>`：添加命名的平台模块（逗号分隔）；
-- `--classpath <ENTRIES>`：使用独立的宿主路径列表（按平台路径列表语法，Unix 用 `:`、Windows 用 `;` 分隔），不读取项目模型；与 `--project`、`--module`、`--sync` 冲突；
-- `--sync`：运行项目构建工具导出编译视图（Maven/Gradle）；仅用于信任的项目；
-- `--experimental-channel <PROFILE:BUILD>`：启用实验性规范通道。
+- Inherits `--fix`, `--unsafe-fixes`, `--format`, `--preset`, `--select`, `--ignore`, `--deny-warnings`, `--config`, `--stdin-filename`, `--color`, and `--threads` from `jux lint`.
+- `--fmt`: also check formatting (emitting `format/not-formatted` error diagnostics); when combined with `--fix`, applies fixes first and then formats the result.
+- `--project <PATH>`: read an explicit `jux-project.json` instead of auto-discovering; conflicts with `--sync`.
+- `--module <ID>`: check only the specified compilation module; conflicts with `--classpath`.
+- `--jdk <SPEC_OR_PATH>`: select a JDK installation or home directory.
+- `--release <N>`: use the standard-library API view for the specified release (conflicts with `--source` / `--target`).
+- `--source <N>`, `--target <N>`: override source level and bytecode target while retaining the host JDK's platform API view (both must be provided together).
+- `--add-modules <LIST>`: add named platform modules (comma-separated).
+- `--classpath <ENTRIES>`: use a standalone host path list (platform syntax: `:` on Unix, `;` on Windows) without reading a project model; conflicts with `--project`, `--module`, and `--sync`.
+- `--sync`: run the project's build tool to export the compilation view (Maven/Gradle); use only on trusted projects.
+- `--experimental-channel <PROFILE:BUILD>`: enable an experimental specification channel.
 
-### 模型、外部依赖与 `--sync`
+### Project Model, External Dependencies, and `--sync`
 
-默认情况下 `jux check` **不运行构建工具**：
+By default, `jux check` **does not run build tools**:
 
-- 对于原生项目，读取 `jux.toml`、`jux.lock` 与本地依赖缓存；
-- 对于 Maven/Gradle 项目，使用静态发现模型；外部依赖或动态生成源码可能不完整，stderr 会输出 `note: partial project model: ...`，部分符号无法验证；
-- 可用 `--classpath` 手动提供搜索路径，或在信任项目构建脚本时运行 `jux check --sync`（调用 Maven/Gradle 导出编译视图）。
+- For native projects, it reads `jux.toml`, `jux.lock`, and the local dependency cache.
+- For Maven/Gradle projects, it uses static discovery; external dependencies or dynamically generated sources may be incomplete, stderr prints `note: partial project model: ...`, and some symbols cannot be verified.
+- Supply search paths manually with `--classpath`, or run `jux check --sync` on trusted projects to invoke Maven/Gradle and export the compilation view.
 
-`--release` 选择目标版本的标准库视图（按 JEP 247 区分历史 `ct.sym`、同版本 `lib/modules` 与当前 JDK 映像）；`--source` 与 `--target` 则保持本机 JDK 的 API 视图。未指定 JDK 且无可用平台视图时，平台 API 相关诊断可能缺失或呈现为部分模型。
+`--release` selects the target release's standard-library view (distinguishing historical `ct.sym`, matching `lib/modules`, and the current JDK image per JEP 247); `--source` and `--target` keep the host JDK's API view. If no JDK is specified and no platform view is available, platform API diagnostics may be omitted or reported as a partial model.
 
-### 修复、格式与 stdin
+### Fixes, Formatting, and stdin
 
-- `--fix` 写入安全修复（含具备语义证明的未使用 Import 清理）；`--unsafe-fixes` 额外允许不安全修复；
-- `--fmt --fix` 在修复后执行排版；单用 `--fmt` 只检查格式；
-- `--stdin-filename <PATH> --fix` 把修复后的源码写到 stdout，诊断写到 stderr；
-- 文件写回采用保留原内容的检查替换，避免覆盖检查期间被外部修改的文件。
+- `--fix` writes safe fixes (including semantically proven unused-import removals); `--unsafe-fixes` also allows unsafe fixes.
+- `--fmt --fix` formats after applying fixes; `--fmt` alone only checks formatting.
+- `--stdin-filename <PATH> --fix` writes fixed source to stdout and diagnostics to stderr.
+- In-place writes perform a guarded compare-and-replace against the original contents so files modified externally during checking are not overwritten.
 
-退出码与 `jux lint` 相同：诊断错误（或 `--deny-warnings` 下的警告、`--fmt` 下的格式差异）返回 1；清单、配置、模型或工具错误返回 2。
+Exit codes match `jux lint`: `1` on error diagnostics (or warnings under `--deny-warnings`, or formatting diffs under `--fmt`); `2` on manifest, configuration, model, or tooling errors.
 
-## CI 推荐配置
+## Recommended CI Setup
 
 ```sh
 jux fmt --check src
 jux check --fmt --deny-warnings
 ```
 
-若项目依赖外部仓库，先执行 `jux sync --locked`，再在离线环境 `jux build --locked --offline`、`jux test --locked --offline`。Checkstyle 规则迁移见[从 Checkstyle 与 EditorConfig 迁移](../migration/from-checkstyle.md)，规则与配置的完整字段见 [`jux.toml` v1 规范](../reference/jux-toml-v1.md)。
+If the project depends on external repositories, run `jux sync --locked` first, then run `jux build --locked --offline` and `jux test --locked --offline` offline. For Checkstyle rule migration, see [Migrating from Checkstyle and EditorConfig](../migration/from-checkstyle.md); for the full rule and configuration schema, see the [`jux.toml` v1 Specification](../reference/jux-toml-v1.md).

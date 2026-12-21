@@ -6,10 +6,12 @@ on:
     tags: ['v*']
     paths:
       - 'docs/**'
+      - 'assets/**'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
       - 'docs/**'
+      - 'assets/**'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -34,8 +36,17 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: mdbook
-      - name: Build documentation
+      - name: Build English documentation
         run: mdbook build docs/book
+      - name: Build Chinese documentation
+        run: mdbook build docs/book-zh -d docs/book/book/zh
+      - name: Copy brand assets for Open Graph and favicons
+        run: |
+          mkdir -p docs/book/book/assets
+          cp assets/favicon.svg docs/book/book/assets/favicon.svg
+          cp assets/png/icon-32.png docs/book/book/assets/icon-32.png
+          cp assets/png/icon-180.png docs/book/book/assets/icon-180.png
+          cp assets/png/social-preview.png docs/book/book/assets/social-preview.png
       - name: Configure GitHub Pages
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: actions/configure-pages@v5

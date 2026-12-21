@@ -1,8 +1,8 @@
-# JDK 管理与代理
+# JDK Management and Proxies
 
-jux 内置 JDK 管理器（`jux jdk`），可以下载、校验、安装、切换与接管本地 JDK，并通过 hardlink proxy 让 `java`、`javac` 等命令直接使用项目选定的工具链。
+jux includes a built-in JDK manager (`jux jdk`) that can download, verify, install, switch, and adopt local JDKs, and uses hardlink proxies so commands like `java` and `javac` automatically run the toolchain selected by your project.
 
-## `jux jdk` 子命令
+## `jux jdk` Subcommands
 
 ```text
 jux jdk list [--available]
@@ -15,43 +15,43 @@ jux jdk adopt [<PATH>]
 jux jdk setup-proxies
 ```
 
-| 子命令 | 行为 |
+| Subcommand | Behavior |
 | :--- | :--- |
-| `list` | 列出已安装或已接管的 JDK（输出 `id` 与安装目录）。加 `--available` 列出当前平台可下载的发行版、版本与通道。 |
-| `install <SPEC>` | 从索引选择匹配的最新发行版，流式下载并校验 SHA-256，解压后原子发布到数据目录，输出 JDK 主目录路径。 |
-| `use <SPEC>` | 设置全局默认 JDK，写入全局 `config.toml`。 |
-| `pin <SPEC>` | 把工具链固定到当前目录的 `jux.toml` 的 `[toolchain]` 中。 |
-| `path [<SPEC>]` | 解析工具链并输出 `JAVA_HOME` 路径。若全局配置 `auto_install = true` 且版本缺失，会按需安装。 |
-| `uninstall <SPEC>` | 删除由 jux 安装的 JDK，或移除对已接管 JDK 的记录（不删除原目录）。 |
-| `adopt [<PATH>]` | 接管已有 JDK 而不修改其原始安装。传入路径时接管该 JDK；省略路径时检测系统 JDK：只发现一个时直接接管，发现多个时列出并报错要求传入路径。 |
-| `setup-proxies` | 在 jux 数据目录的 `bin/` 下创建 Java 工具代理（见下文），并输出该目录路径。 |
+| `list` | List installed or adopted JDKs (prints `id` and install directory). Pass `--available` to list downloadable distributions, versions, and channels for the current platform. |
+| `install <SPEC>` | Select the latest matching release from the index, stream-download and verify its SHA-256 checksum, extract it, atomically publish it to the data directory, and print the JDK home path. |
+| `use <SPEC>` | Set the global default JDK by writing it to the global `config.toml`. |
+| `pin <SPEC>` | Pin the toolchain in `[toolchain]` of the current directory's `jux.toml`. |
+| `path [<SPEC>]` | Resolve the toolchain and print its `JAVA_HOME` path. If `auto_install = true` is set in the global config and the version is missing, it is installed on demand. |
+| `uninstall <SPEC>` | Remove a JDK installed by jux, or remove the record of an adopted JDK (without deleting its original directory). |
+| `adopt [<PATH>]` | Adopt an existing JDK without modifying its original installation. When a path is provided, adopt that JDK; when omitted, detect system JDKs—if exactly one is found, adopt it directly; if multiple are found, list them and error asking for an explicit path. |
+| `setup-proxies` | Create Java tool proxies under the `bin/` directory of jux's data directory (see below) and print that directory path. |
 
-`SPEC` 是工具链选择器，常见形式包括 `21`、`temurin-21`、`25-ea`、`openjdk-25`、`graalvm-21` 等。发行商包括 `temurin`、`corretto`、`zulu`、`graalvm`、`openjdk`；`any` 表示不限制发行商。默认只匹配 GA（含 LTS）版本；显式请求 `-ea` 或清单中设置 `preview = true` 才使用 EA 通道。
+`SPEC` is a toolchain selector; common forms include `21`, `temurin-21`, `25-ea`, `openjdk-25`, and `graalvm-21`. Vendors include `temurin`, `corretto`, `zulu`, `graalvm`, and `openjdk`; `any` matches any vendor. By default only GA (including LTS) releases are matched; the EA channel is only used when `-ea` is explicitly requested or `preview = true` is set in the manifest.
 
-受管归档覆盖 macOS、Linux 与 Windows 的 x86_64 / aarch64 平台；具体版本与发行商以 `jux jdk list --available` 为准。标准 Linux 归档不含 musl。
+Managed archives cover macOS, Linux, and Windows on x86_64 and aarch64; run `jux jdk list --available` for the exact versions and vendors. Standard Linux archives do not include musl.
 
-## 工具链解析优先级
+## Toolchain Resolution Precedence
 
-多个命令（`build`、`run`、`test`、`check --jdk`、`explain --jdk`、`metadata --jdk`、`lsp --jdk`）与 proxy 共用同一套解析规则。优先级从高到低为：
+Multiple commands (`build`, `run`, `test`, `check --jdk`, `explain --jdk`, `metadata --jdk`, `lsp --jdk`) and the proxy share the same resolution rules. From highest to lowest priority:
 
-1. **显式选择器**：命令行的 `--jdk <SPEC>`，或 proxy 模式的 `+<SPEC>` 参数（如 `java +25 -version`）；
-2. **环境变量 `JUX_JDK`**；
-3. **项目声明**：从当前目录逐级向上查找；在每个目录中先看 `jux.toml` 的 `[toolchain]`（或 `[workspace.toolchain]`），再看该目录的 `.java-version` 与 `.sdkmanrc`（`java=<spec>` 行）。最近目录中命中的声明优先；
-4. **全局默认**：`config.toml` 中由 `jux jdk use` 写入的默认工具链。
+1. **Explicit selector**: `--jdk <SPEC>` on the command line, or a `+<SPEC>` argument in proxy mode (such as `java +25 -version`);
+2. **Environment variable `JUX_JDK`**;
+3. **Project declaration**: Search upward from the current directory; in each directory, check `jux.toml`'s `[toolchain]` (or `[workspace.toolchain]`) first, then `.java-version` and `.sdkmanrc` (`java=<spec>` line) in that directory. The declaration found in the nearest directory wins;
+4. **Global default**: The default toolchain written to `config.toml` by `jux jdk use`.
 
-[compile] 中的 `release` 等设置不会决定下载的 JDK 版本；工具链由上述选择链或 `[toolchain]` 决定。清单的 `[toolchain]` 支持字符串简写（如 `toolchain = "temurin-21"`）或表形式；`java`、`jdk`、`version` 是同一选择器的别名，同一时刻最多指定一个。`preview = true` 会在选择器中追加 `-ea`（若尚未包含），并在编译与运行脚本时启用 `--enable-preview`。
+Settings such as `release` in `[compile]` do not determine which JDK version is downloaded; the toolchain is determined by the selection chain above or by `[toolchain]`. In the manifest, `[toolchain]` accepts either a string shorthand (such as `toolchain = "temurin-21"`) or a table form; `java`, `jdk`, and `version` are aliases for the same selector, and at most one may be specified at a time. `preview = true` appends `-ea` to the selector (if not already present) and enables `--enable-preview` when compiling and running scripts.
 
-工作区成员可使用 `[toolchain] workspace = true` 继承根清单的 `[workspace.toolchain]`；根未声明工具链时会报错。详见 [`jux.toml` v1 规范](../reference/jux-toml-v1.md)。
+Workspace members can use `[toolchain] workspace = true` to inherit the root manifest's `[workspace.toolchain]`; an error is reported if the root does not declare a toolchain. See the [`jux.toml` v1 Specification](../reference/jux-toml-v1.md) for details.
 
-## 代理（Hardlink Proxy）
+## Hardlink Proxies
 
-执行：
+Run:
 
 ```sh
 jux jdk setup-proxies
 ```
 
-会在 jux 数据目录的 `bin/` 下为以下工具创建指向当前 `jux` 可执行文件的链接（优先 hardlink，不支持时回退为符号链接或副本）：
+This creates links in the `bin/` directory of jux's data directory pointing to the current `jux` executable (preferring hardlinks, falling back to symlinks or copies if unsupported) for the following tools:
 
 ```text
 java  javac  jar  javadoc  jshell  jdeps  jcmd  jfr
@@ -59,55 +59,55 @@ javap jps  jstack jmap  jinfo  jstat  keytool  jlink
 jmod  jpackage  serialver  rmiregistry  juxx
 ```
 
-同时安装的 `juxx` 是 `jux x` 的别名。把该 `bin/` 目录放到 `PATH` 最前面即可接管 Java 命令：
+`juxx`, installed alongside them, is an alias for `jux x`. Put this `bin/` directory at the front of your `PATH` to take over Java commands:
 
 ```sh
 export PATH="$(jux jdk setup-proxies):$PATH"
 ```
 
-在 Windows 上把输出的目录加入 `PATH`。代理不会覆盖同名的无关文件；若目标路径已存在且既不是同一个可执行文件也不是相同内容的副本，命令会报错。
+On Windows, add the printed directory to your `PATH`. The proxy never overwrites an unrelated file with the same name; if the target path already exists and is neither the same executable nor an identical copy, the command reports an error.
 
-### Proxy 解析流程
+### Proxy Resolution Flow
 
-当以 `java`、`javac` 等名字调用时，jux 在进入 `clap` 参数解析**之前**根据 `argv[0]` 分发：
+When invoked as `java`, `javac`, or another proxied name, jux dispatches on `argv[0]` **before** entering `clap` argument parsing:
 
-1. 若首个参数以 `+` 开头（如 `+21`、`+temurin-21`、`+29-ea`），剥离 `+` 作为本次工具链选择器；
-2. 否则读取 `JUX_JDK`；
-3. 否则按项目声明链（`jux.toml`、`.java-version`、`.sdkmanrc`）查找；
-4. 否则使用全局默认。
+1. If the first argument starts with `+` (such as `+21`, `+temurin-21`, `+29-ea`), strip `+` and use it as the toolchain selector for this invocation;
+2. Otherwise read `JUX_JDK`;
+3. Otherwise search the project declaration chain (`jux.toml`, `.java-version`, `.sdkmanrc`);
+4. Otherwise use the global default.
 
-代理只解析本地已安装或已接管的 JDK，**不会联网安装**；未找到时向 stderr 输出诊断并以状态码 2 退出。找到目标 JDK 后，代理把 `JAVA_HOME` 设置为该 JDK 主目录，并直接运行对应工具：
+The proxy only resolves locally installed or adopted JDKs and **never installs from the network**; if none is found, it writes a diagnostic to stderr and exits with status 2. Once the target JDK is found, the proxy sets `JAVA_HOME` to that JDK's home directory and runs the corresponding tool directly:
 
-- 在 macOS/Linux 上通过 `execve` 替换当前进程，不额外驻留进程，信号与退出行为透明；
-- 在 Windows 上转发子进程控制台事件与退出码。
+- On macOS/Linux, it replaces the current process via `execve`, leaving no extra resident process, with transparent signal and exit behavior;
+- On Windows, it forwards child console events and the exit code.
 
-因为代理在 `clap` 解析与 trace 初始化之前分发，代理调用本身不会出现在 `JUX_TRACE_CHROME` 轨迹中。
+Because proxy dispatch occurs before `clap` parsing and trace initialization, proxy invocations themselves do not appear in `JUX_TRACE_CHROME` traces.
 
-## 下载、镜像与安全
+## Downloads, Mirrors, and Security
 
-- **SHA-256 强制校验**：下载内容边写盘边计算摘要，与索引记录不一致时**直接拒绝安装**，不会回退到其他镜像。安装先写入临时目录，成功后原子 `rename` 发布；并发安装同一 JDK 由跨进程锁协调，只会发布一份完整目录，失败或中断不会留下可被误认成功的半成品。
-- **中国大陆镜像**：对于 GA 的 Temurin 与 OpenJDK，jux 可在检测到中国大陆环境时优先使用 CERNET MirrorZ（`https://mirrors.cernet.edu.cn`）的下载路径。镜像返回 404/5xx 或连接失败时回退上游官方源；校验和不匹配时拒绝安装。
-- **镜像配置**：环境变量 `JUX_JDK_MIRROR` 优先于全局 `config.toml` 中的 `jdk_mirror`：
-  - `cernet`：固定使用 CERNET MirrorZ；
-  - `upstream` / `off` / `none`：禁用镜像，直接使用上游；
-  - 其他非空字符串：视为自定义镜像基础 URL（与 CERNET 相同路径拼接）。
-  未显式配置时才进行区域检测。默认仅依据本地 locale/timezone 信号判断，不会发起网络请求；本地信号无法判断时按上游源处理。显式设置 `JUX_JDK_REGION_PROBE=network` 可在本地信号无法判断时联网查询国家代码（结果缓存 24 小时）以启用中国大陆自动镜像，或直接设置 `JUX_JDK_MIRROR=cernet` / `upstream`。
-- **稀疏索引覆盖**：`JUX_JDK_INDEX_URL`（优先）或 `config.toml` 中的 `jdk_index_url` 可指定远程稀疏索引地址，便于企业内网分发。
-- **自动安装**：全局 `config.toml` 中的 `auto_install = true` 允许需要解析工具链的命令（如 `jux jdk path`、`build`、`test`、`run`）在缺少目标 JDK 时按需安装；`--offline` 调用与代理路径不会联网安装，代理始终只使用本地已安装或已接管的 JDK。
+- **Mandatory SHA-256 verification**: Downloads are hashed while being written to disk. If the digest does not match the index record, installation is **immediately rejected** with no fallback to another mirror. Installation writes to a temporary directory first and publishes via an atomic `rename` on success; concurrent installs of the same JDK are coordinated by a cross-process lock so only one complete directory is published, and failures or interruptions never leave a partial directory that could be mistaken for a successful install.
+- **Mainland China mirror**: For GA Temurin and OpenJDK builds, jux can prefer CERNET MirrorZ (`https://mirrors.cernet.edu.cn`) download paths when it detects a mainland China environment. If the mirror returns 404/5xx or fails to connect, jux falls back to the official upstream source; if the checksum mismatches, installation is rejected.
+- **Mirror configuration**: The `JUX_JDK_MIRROR` environment variable takes precedence over `jdk_mirror` in the global `config.toml`:
+  - `cernet`: Always use CERNET MirrorZ;
+  - `upstream` / `off` / `none`: Disable mirroring and use upstream directly;
+  - Any other non-empty string: Treated as a custom mirror base URL (using the same path concatenation as CERNET).
+  Region detection only runs when no mirror is explicitly configured. By default it uses only local locale/timezone signals without making any network requests; if local signals are inconclusive, it falls back to upstream. Setting `JUX_JDK_REGION_PROBE=network` explicitly allows looking up the country code over the network (cached for 24 hours) when local signals are inconclusive to enable automatic mainland China mirroring, or you can set `JUX_JDK_MIRROR=cernet` / `upstream` directly.
+- **Sparse index override**: `JUX_JDK_INDEX_URL` (takes precedence) or `jdk_index_url` in `config.toml` can specify a remote sparse index URL for internal enterprise distribution.
+- **Auto-install**: Setting `auto_install = true` in the global `config.toml` allows commands that need to resolve a toolchain (such as `jux jdk path`, `build`, `test`, and `run`) to install the target JDK on demand when it is missing. `--offline` invocations and the proxy path never install from the network; proxies always use only locally installed or adopted JDKs.
 
-## 接管已有 JDK
+## Adopt an Existing JDK
 
-如果你已经通过系统包管理器或企业镜像安装了 JDK，不想重复下载：
+If you have already installed a JDK via a system package manager or enterprise mirror and do not want to download it again:
 
 ```sh
 jux jdk adopt
-# 或明确指定
+# Or specify explicitly
 jux jdk adopt /Library/Java/JavaVirtualMachines/temurin-21.jdk
 ```
 
-`adopt` 只记录该 JDK 的主目录与版本信息（macOS 会自动归一化 `Contents/Home`），不会修改原安装目录。随后可以像受管 JDK 一样在 `jux.toml`、`--jdk` 或 proxy 中使用它。
+`adopt` only records the JDK's home directory and version metadata (on macOS it automatically normalizes `Contents/Home`) and does not modify the original installation directory. You can then use it in `jux.toml`, `--jdk`, or via proxies just like a managed JDK.
 
-## 下一步
+## Next Steps
 
-- 配置工具链声明：[`jux.toml` v1 规范](../reference/jux-toml-v1.md) 的 `[toolchain]` 与 `[workspace.toolchain]`。
-- 查看所有 JDK 相关参数：[CLI 参考](../reference/cli.md)。
+- Configure toolchain declarations: `[toolchain]` and `[workspace.toolchain]` in the [`jux.toml` v1 Specification](../reference/jux-toml-v1.md).
+- View all JDK-related flags: [CLI Reference](../reference/cli.md).

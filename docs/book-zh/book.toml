@@ -1,0 +1,16 @@
+[book]
+title = "jux"
+description = "面向 Java 项目的原生一体化工具链：JDK 管理、依赖、构建、测试、格式化、Lint 与 LSP。"
+authors = ["MioYiSama"]
+language = "zh-CN"
+src = "src"
+
+[output.html]
+site-url = "/zh/"
+default-theme = "light"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/MioYiSama/jux"
+edit-url-template = "https://github.com/MioYiSama/jux/edit/main/docs/book-zh/{path}"
+
+[output.html.search]
+enable = true
