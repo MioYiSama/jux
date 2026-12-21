@@ -3964,7 +3964,7 @@ fn import_merge_prefers_specific_rule_and_safe_delete() {
         );
         assert_eq!(
             fs::read_to_string(&file).expect("lint unsafe-fixed source"),
-            source.replace(import_line.trim_end(), ""),
+            fixed,
             "{specific}"
         );
     }
