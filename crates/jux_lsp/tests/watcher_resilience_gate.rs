@@ -107,6 +107,7 @@ fn unreadable_source_does_not_abort_mount() {
                     && message.contains(&unreadable_utf8.display().to_string())
             })
     });
+    assert_eq!(warning.params["type"], 2, "warning severity: {warning:?}");
     #[cfg(unix)]
     assert!(
         warning.params["message"]
