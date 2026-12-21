@@ -2,7 +2,7 @@ id = "jux"
 name = "jux"
 version = "1.0.0"
 schema_version = 1
-authors = ["jux contributors"]
+authors = ["MioYiSama"]
 description = "Java language support powered by jux"
 
 [grammars.java]

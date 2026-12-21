@@ -102,9 +102,9 @@ jobs:
           fi
           cp README.md "$stage/README.md"
           chmod 644 "$stage/README.md"
-          cp LICENSE-APACHE "$stage/LICENSE-APACHE"
-          chmod 644 "$stage/LICENSE-APACHE"
-          files+=(LICENSE-APACHE)
+          cp LICENSE "$stage/LICENSE"
+          chmod 644 "$stage/LICENSE"
+          files+=(LICENSE)
 
           # Reproducible archives: fixed mtimes, ownership, modes, and file order.
           create_python_archive() {
