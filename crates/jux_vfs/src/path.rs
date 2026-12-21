@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 ///
 /// # Errors
 /// Returns I/O errors from `std::path::absolute` or `dunce::canonicalize`.
+/// Fails when an existing component is a dangling symlink.
 pub fn normalize_path(path: &Path) -> std::io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut ancestor = absolute.as_path();
@@ -20,6 +21,12 @@ pub fn normalize_path(path: &Path) -> std::io::Result<PathBuf> {
                 return Ok(existing);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(_) => return Err(error),
+                    Err(metadata_error)
+                        if metadata_error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(metadata_error) => return Err(metadata_error),
+                }
                 let Some(name) = ancestor.file_name() else {
                     return Err(error);
                 };

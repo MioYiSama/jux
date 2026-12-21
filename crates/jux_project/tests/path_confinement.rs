@@ -173,3 +173,53 @@ fn maven_discovery_rejects_module_and_source_directory_escapes() {
         .to_string();
     assert!(error.contains("escapes workspace root"), "{error}");
 }
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_leaf_is_rejected() {
+    let temp = tempfile::tempdir().expect("workspace parent");
+    let root = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&root).expect("workspace root");
+    fs::create_dir_all(&outside).expect("outside directory");
+    std::os::unix::fs::symlink(outside.join("missing"), root.join("leaf")).expect("symlink");
+
+    ProjectModel::from_json_str(&model_json(
+        &root,
+        Path::new("leaf"),
+        Path::new("target/classes"),
+    ))
+    .expect_err("dangling leaf symlink must be rejected");
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_ancestor_is_rejected() {
+    let temp = tempfile::tempdir().expect("workspace parent");
+    let root = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&root).expect("workspace root");
+    fs::create_dir_all(&outside).expect("outside directory");
+    std::os::unix::fs::symlink(outside.join("missing"), root.join("ancestor")).expect("symlink");
+
+    ProjectModel::from_json_str(&model_json(
+        &root,
+        Path::new("ancestor/src/main/java"),
+        Path::new("target/classes"),
+    ))
+    .expect_err("dangling ancestor symlink must be rejected");
+}
+
+#[test]
+fn missing_source_and_output_tails_are_allowed() {
+    let temp = tempfile::tempdir().expect("workspace parent");
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).expect("workspace root");
+
+    ProjectModel::from_json_str(&model_json(
+        &root,
+        Path::new("missing/src/main/java"),
+        Path::new("target/missing/classes"),
+    ))
+    .expect("missing path tails inside the workspace are valid");
+}
