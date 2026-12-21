@@ -10,8 +10,8 @@ pub use graph::{
 };
 pub use jux_manifest::ResolutionProfile;
 pub use solver::{
-    Dependency, ModuleRequest, Resolution, ensure_locked_artifacts, resolve_execution,
-    resolve_module, resolve_workspace, resolve_workspace_offline,
+    Dependency, ModuleRequest, Resolution, configured_repositories, ensure_locked_artifacts,
+    resolve_execution, resolve_module, resolve_workspace, resolve_workspace_offline,
 };
 
 /// A dependency resolution or locked-artifact failure.

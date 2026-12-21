@@ -183,6 +183,19 @@ fn safe_url(url: &reqwest::Url) -> bool {
     }) && url.username().is_empty()
         && url.password().is_none()
 }
+fn origin_key(url: &reqwest::Url) -> (String, Option<u16>) {
+    (
+        format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()),
+        url.port_or_known_default(),
+    )
+}
+fn normalized_repository_url(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    if !safe_url(&parsed) {
+        return None;
+    }
+    Some(parsed.as_str().trim_end_matches('/').to_owned())
+}
 fn valid_segment(s: &str) -> bool {
     !s.is_empty()
         && s != "."
@@ -284,6 +297,18 @@ impl RepositoryClient {
             refreshed: Mutex::new(HashSet::new()),
         })
     }
+    /// Returns true when `(repository_id, source)` names a repository this
+    /// client was configured with, after setting mirrors have been applied.
+    #[must_use]
+    pub fn is_trusted_source(&self, repository_id: Option<&str>, source: &str) -> bool {
+        let Some(source) = normalized_repository_url(source) else {
+            return false;
+        };
+        self.repos.iter().any(|repo| {
+            repository_id.is_none_or(|id| repo.id == id)
+                && normalized_repository_url(&repo.url).as_deref() == Some(source.as_str())
+        })
+    }
     /// Disables all remote requests while retaining verified local cache access.
     #[must_use]
     pub fn offline(mut self) -> Self {
@@ -306,15 +331,27 @@ impl RepositoryClient {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let credential_origins: HashSet<(String, Option<u16>)> = self
+            .repos
+            .iter()
+            .filter(|repo| self.settings.credentials(&repo.id).is_some())
+            .filter_map(|repo| reqwest::Url::parse(&repo.url).ok())
+            .map(|url| origin_key(&url))
+            .collect();
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(self.read_timeout)
-            .redirect(reqwest::redirect::Policy::custom(|a| {
+            .redirect(reqwest::redirect::Policy::custom(move |a| {
+                // Credentialed repositories must not cross origins on redirect.
                 if a.previous().len() >= 10
                     || !safe_url(a.url())
                     || a.previous()
                         .last()
                         .is_some_and(|p| p.scheme() == "https" && a.url().scheme() != "https")
+                    || a.previous().last().is_some_and(|previous| {
+                        credential_origins.contains(&origin_key(previous))
+                            && origin_key(a.url()) != origin_key(previous)
+                    })
                 {
                     a.error("unsafe redirect")
                 } else {
@@ -1038,5 +1075,205 @@ impl RepositoryClient {
             });
         }
         Err(MavenError::Invalid(format!("artifact not found: {c}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Credentials;
+    use std::{
+        io::ErrorKind,
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Instant,
+    };
+
+    const SERVER_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn client_with_token(repo: Repository, cache: PathBuf, token: &str) -> RepositoryClient {
+        let id = repo.id.clone();
+        let mut settings = Settings::default();
+        settings.servers.insert(
+            id,
+            Credentials {
+                token: Some(token.to_owned()),
+                ..Credentials::default()
+            },
+        );
+        RepositoryClient {
+            repos: vec![repo],
+            cache,
+            settings,
+            offline: false,
+            read_timeout: READ_TIMEOUT,
+            network: OnceLock::new(),
+            refreshed: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn accept_before(listener: &TcpListener, timeout: Duration) -> io::Result<TcpStream> {
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for a repository request"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn read_request_headers(stream: &mut TcpStream) -> io::Result<String> {
+        stream.set_read_timeout(Some(SERVER_TIMEOUT))?;
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk)?;
+            assert!(read > 0, "request closed before the headers completed");
+            request.extend_from_slice(&chunk[..read]);
+        }
+        Ok(String::from_utf8_lossy(&request).into_owned())
+    }
+
+    fn write_response(stream: &mut TcpStream, response: &str) -> io::Result<()> {
+        stream.write_all(response.as_bytes())?;
+        stream.flush()
+    }
+
+    #[test]
+    fn trusted_source_matches_configured_repository() {
+        let client = client_with_token(
+            Repository {
+                id: "private".into(),
+                url: "https://repo.example/maven".into(),
+                releases: true,
+                snapshots: false,
+            },
+            PathBuf::new(),
+            "secret-token",
+        );
+        assert!(client.is_trusted_source(Some("private"), "https://repo.example/maven/"));
+        assert!(client.is_trusted_source(None, "https://repo.example/maven"));
+        assert!(!client.is_trusted_source(Some("other"), "https://repo.example/maven"));
+        assert!(!client.is_trusted_source(Some("private"), "https://attacker.example/maven"));
+        assert!(!client.is_trusted_source(Some("private"), "https://user:pw@repo.example/maven"));
+    }
+
+    #[test]
+    fn credentialed_cross_origin_redirect_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect source");
+        let source = listener.local_addr().expect("source address");
+        let other = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+        let target = other.local_addr().expect("target address");
+        other
+            .set_nonblocking(true)
+            .expect("blue nonblocking listener");
+        let server = thread::spawn(move || -> io::Result<()> {
+            let mut stream = accept_before(&listener, SERVER_TIMEOUT)?;
+            let headers = read_request_headers(&mut stream)?;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer secret-token"),
+                "missing bearer token in {headers:?}"
+            );
+            write_response(
+                &mut stream,
+                &format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target}/g/a/1/a-1.pom\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            )
+        });
+        let dir = tempfile::tempdir().expect("temporary cache");
+        let client = client_with_token(
+            Repository {
+                id: "private".into(),
+                url: format!("http://{source}"),
+                releases: true,
+                snapshots: false,
+            },
+            dir.path().to_path_buf(),
+            "secret-token",
+        );
+        let coord: ArtifactCoord = "g:a:1".parse().expect("coordinate");
+        let error = client.pom(&coord).expect_err("redirect must be rejected");
+        assert!(
+            error.to_string().to_lowercase().contains("redirect"),
+            "{error}"
+        );
+        server
+            .join()
+            .expect("server thread panicked")
+            .expect("server I/O");
+        let rejected = other
+            .accept()
+            .expect_err("redirect target must not be contacted");
+        assert_eq!(rejected.kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn same_origin_credentialed_redirect_keeps_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind repository server");
+        let source = listener.local_addr().expect("source address");
+        let server = thread::spawn(move || -> io::Result<()> {
+            let mut first = accept_before(&listener, SERVER_TIMEOUT)?;
+            let headers = read_request_headers(&mut first)?;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer secret-token"),
+                "missing bearer token on redirect request in {headers:?}"
+            );
+            write_response(
+                &mut first,
+                "HTTP/1.1 302 Found\r\nLocation: /g/a/1/a-1.pom\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?;
+            let mut second = accept_before(&listener, SERVER_TIMEOUT)?;
+            let headers = read_request_headers(&mut second)?;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer secret-token"),
+                "missing bearer token after redirect in {headers:?}"
+            );
+            let body = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>";
+            write_response(
+                &mut second,
+                &format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        });
+        let dir = tempfile::tempdir().expect("temporary cache");
+        let client = client_with_token(
+            Repository {
+                id: "private".into(),
+                url: format!("http://{source}"),
+                releases: true,
+                snapshots: false,
+            },
+            dir.path().to_path_buf(),
+            "secret-token",
+        );
+        let coord: ArtifactCoord = "g:a:1".parse().expect("coordinate");
+        let pom = client
+            .pom(&coord)
+            .expect("same-origin redirect must succeed");
+        assert_eq!(pom.artifact, "a");
+        server
+            .join()
+            .expect("server thread panicked")
+            .expect("server I/O");
     }
 }

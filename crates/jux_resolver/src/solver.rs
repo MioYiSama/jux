@@ -942,14 +942,10 @@ pub fn resolve_workspace_offline(
     resolve_workspace_with_mode(workspace, dirs, true)
 }
 
-fn resolve_workspace_with_mode(
-    workspace: &LoadedWorkspace,
-    dirs: &JuxDirs,
-    offline: bool,
-) -> Result<Lockfile, ResolveError> {
-    let _span = jux_base::trace::span_with_arg("resolve", "resolve_workspace", || {
-        format!("offline={offline}")
-    });
+/// Returns the ordered repositories configured by a workspace, after adding
+/// the implicit Maven Central repository when required.
+#[must_use]
+pub fn configured_repositories(workspace: &LoadedWorkspace) -> Vec<Repository> {
     let mut repositories: Vec<Repository> = workspace
         .manifest
         .repositories
@@ -990,6 +986,23 @@ fn resolve_workspace_with_mode(
             snapshots: false,
         });
     }
+    repositories
+}
+
+fn resolve_workspace_with_mode(
+    workspace: &LoadedWorkspace,
+    dirs: &JuxDirs,
+    offline: bool,
+) -> Result<Lockfile, ResolveError> {
+    let _span = jux_base::trace::span_with_arg("resolve", "resolve_workspace", || {
+        format!("offline={offline}")
+    });
+    let repositories = configured_repositories(workspace);
+    let profile = workspace
+        .manifest
+        .workspace
+        .as_ref()
+        .map_or(ResolutionProfile::PubGrub, |w| w.resolver);
     let client = RepositoryClient::new(repositories, dirs.cache_dir().to_path_buf())?;
     let client = if offline { client.offline() } else { client };
     let poms = EffectivePomResolver::new(&client).with_platform(TARGETS[0].0, TARGETS[0].1);
@@ -1287,6 +1300,48 @@ fn artifact_matches_platform(artifact: &jux_manifest::LockArtifact) -> bool {
     os_matches && arch_matches
 }
 
+fn ensure_trusted_source(
+    client: Option<&RepositoryClient>,
+    package_id: &str,
+    repository_id: Option<&str>,
+    source: &str,
+) -> Result<(), ResolveError> {
+    let Some(client) = client else {
+        unreachable!("offline replay returned before the source check");
+    };
+    if client.is_trusted_source(repository_id, source) {
+        Ok(())
+    } else {
+        Err(ResolveError::Invalid(format!(
+            "locked artifact {package_id} points to repository source {source:?} that is not in the configured repositories; run `jux sync` to refresh jux.lock"
+        )))
+    }
+}
+
+fn locked_repository_client<'a>(
+    clients: &'a mut BTreeMap<(String, Option<String>), RepositoryClient>,
+    source: &str,
+    repository_id: Option<&String>,
+    cache_dir: &std::path::Path,
+) -> Result<&'a RepositoryClient, ResolveError> {
+    let key = (source.to_owned(), repository_id.cloned());
+    if !clients.contains_key(&key) {
+        let repo = Repository {
+            id: repository_id.cloned().unwrap_or_else(|| "locked".into()),
+            url: source.to_owned(),
+            releases: true,
+            snapshots: true,
+        };
+        clients.insert(
+            key.clone(),
+            RepositoryClient::new(vec![repo], cache_dir.to_path_buf())?,
+        );
+    }
+    clients
+        .get(&key)
+        .ok_or_else(|| ResolveError::Invalid("missing repository client".into()))
+}
+
 /// Offline mode never constructs a repository client or performs network requests.
 ///
 /// # Errors
@@ -1295,9 +1350,13 @@ pub fn ensure_locked_artifacts(
     lock: &Lockfile,
     dirs: &JuxDirs,
     offline: bool,
+    repositories: &[Repository],
 ) -> Result<(), ResolveError> {
     let _span = jux_base::trace::span("resolve", "ensure_locked_artifacts");
     let cas = CasStore::new(dirs.cas_dir());
+    let trusted = (!offline)
+        .then(|| RepositoryClient::new(repositories.to_vec(), dirs.cache_dir().to_path_buf()))
+        .transpose()?;
     let mut clients = BTreeMap::new();
     for package in &lock.package {
         for artifact in &package.artifacts {
@@ -1333,22 +1392,14 @@ pub fn ensure_locked_artifacts(
                     package.id
                 )));
             }
-            let key = (source.to_owned(), repository_id.cloned());
-            if !clients.contains_key(&key) {
-                let repo = Repository {
-                    id: repository_id.cloned().unwrap_or_else(|| "locked".into()),
-                    url: source.to_owned(),
-                    releases: true,
-                    snapshots: true,
-                };
-                clients.insert(
-                    key.clone(),
-                    RepositoryClient::new(vec![repo], dirs.cache_dir().to_path_buf())?,
-                );
-            }
-            let client = clients
-                .get(&key)
-                .ok_or_else(|| ResolveError::Invalid("missing repository client".into()))?;
+            ensure_trusted_source(
+                trusted.as_ref(),
+                &package.id,
+                repository_id.map(String::as_str),
+                source,
+            )?;
+            let client =
+                locked_repository_client(&mut clients, source, repository_id, dirs.cache_dir())?;
             let coord = ArtifactCoord {
                 group: package.group.clone(),
                 artifact: package.artifact.clone(),

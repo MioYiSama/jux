@@ -288,7 +288,8 @@ pub(crate) fn sync(path: &Path, jdk: Option<&str>) -> Result<ProjectModel, SyncE
     let dirs = JuxDirs::discover()?;
     let lock = jux_resolver::resolve_workspace(&workspace, &dirs)
         .map_err(|error| SyncError::Tool(error.to_string()))?;
-    jux_resolver::ensure_locked_artifacts(&lock, &dirs, false)
+    let repositories = jux_resolver::configured_repositories(&workspace);
+    jux_resolver::ensure_locked_artifacts(&lock, &dirs, false, &repositories)
         .map_err(|error| SyncError::Tool(error.to_string()))?;
     let lock_path = workspace.root.join("jux.lock");
     let _guard = jux_cache::FileLockGuard::acquire_project_config(&lock_path)?;

@@ -835,10 +835,13 @@ fn artifact_identity_extensions_restore_selected_files() {
 #[test]
 fn artifact_identity_origin_replays_from_each_repository() {
     let temp = tempfile::tempdir().expect("fixture");
-    let (_, lock) = artifact_identity_fixture(temp.path());
+    let (workspace, lock) = artifact_identity_fixture(temp.path());
+    let repositories = jux_resolver::configured_repositories(&workspace);
     let dirs = JuxDirs::from_root(temp.path().join("cold-home")).expect("isolated cold cache");
-    jux_resolver::ensure_locked_artifacts(&lock, &dirs, false).expect("replay both repositories");
-    jux_resolver::ensure_locked_artifacts(&lock, &dirs, true).expect("replay offline");
+    jux_resolver::ensure_locked_artifacts(&lock, &dirs, false, &repositories)
+        .expect("replay both repositories");
+    jux_resolver::ensure_locked_artifacts(&lock, &dirs, true, &repositories)
+        .expect("replay offline");
     let cas = CasStore::new(dirs.cas_dir());
     for (module, filename, bytes) in [
         ("jar", "item-1.jar", b"jar item 1".as_slice()),
@@ -865,13 +868,13 @@ fn artifact_identity_origin_replays_from_each_repository() {
     fs::write(&classified, b"tampered").expect("corrupt classified artifact");
     let corrupt = JuxDirs::from_root(temp.path().join("corrupt-home")).expect("empty cache");
     assert!(
-        jux_resolver::ensure_locked_artifacts(&lock, &corrupt, false).is_err(),
+        jux_resolver::ensure_locked_artifacts(&lock, &corrupt, false, &repositories).is_err(),
         "checksum mismatch must fail"
     );
     fs::remove_file(classified).expect("remove classified artifact");
     let empty = JuxDirs::from_root(temp.path().join("missing-home")).expect("empty cache");
     assert!(
-        jux_resolver::ensure_locked_artifacts(&lock, &empty, false).is_err(),
+        jux_resolver::ensure_locked_artifacts(&lock, &empty, false, &repositories).is_err(),
         "missing artifact must fail"
     );
 }

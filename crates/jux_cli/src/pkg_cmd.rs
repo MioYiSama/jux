@@ -264,7 +264,8 @@ pub(crate) fn sync_lock(
             lock
         }
     };
-    jux_resolver::ensure_locked_artifacts(&lock, dirs, options.offline)?;
+    let repositories = jux_resolver::configured_repositories(workspace);
+    jux_resolver::ensure_locked_artifacts(&lock, dirs, options.offline, &repositories)?;
     Ok(lock)
 }
 
