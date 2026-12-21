@@ -50,6 +50,10 @@ pub(crate) fn normalize(file: &Path) -> PathBuf {
     }
     file.to_path_buf()
 }
+pub(crate) fn is_under_external_root(path: &Path, cache: &Path) -> bool {
+    let external = normalize(&cache.join("lsp-sources"));
+    normalize(path).starts_with(external)
+}
 
 pub(crate) struct RequestContext<'a> {
     pub(crate) ide: Context<'a>,

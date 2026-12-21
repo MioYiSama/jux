@@ -2,7 +2,7 @@
 use crate::{
     RequestContext, Result, ServerConfig, WorkspaceLoader, allocator, failed, invalid, path,
     position::Encoding,
-    protocol::{capabilities, error, normalize},
+    protocol::{capabilities, error, is_under_external_root, normalize},
     scheduler::{Finished, Flag, Output, Pool, Stamp},
     uri,
     watcher::{Loaded, Project, Reload, WatchEvent, build_file},
@@ -583,7 +583,7 @@ impl MainLoop {
                 | "textDocument/formatting"
                 | "textDocument/rangeFormatting"
                 | "textDocument/codeAction"
-        ) && path.starts_with(self.cache.join("lsp-sources"))
+        ) && is_under_external_root(&path, &self.cache)
         {
             return Err(failed("external source is read-only"));
         }
@@ -667,6 +667,9 @@ impl MainLoop {
             .ok_or_else(|| invalid("expected URI to SHA-256 map"))?;
         for (name, expected) in digests {
             let file = path(name)?;
+            if is_under_external_root(&file, &self.cache) {
+                return Err(failed("external source is read-only"));
+            }
             if !self.project.files.contains_key(&file) || self.documents.contains_key(&file) {
                 return Err(failed(format!("file ownership changed: {name}")));
             }

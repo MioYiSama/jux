@@ -9,7 +9,7 @@ fn action(req: &crate::RequestContext<'_>, action: code_actions::Action) -> crat
     let mut files: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (file, edit) in action.edits {
         let path = req.ide.session.path(file);
-        if path.starts_with(req.ide.cache.join("lsp-sources")) {
+        if crate::protocol::is_under_external_root(path, req.ide.cache) {
             return Err(crate::failed("external source is read-only"));
         }
         if !req.versions.contains_key(path) {

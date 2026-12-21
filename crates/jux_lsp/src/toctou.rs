@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{RequestContext, failed, invalid, uri};
+use crate::{RequestContext, failed, invalid, protocol::is_under_external_root, uri};
 
 pub(crate) fn handle(req: &RequestContext<'_>) -> crate::Result<Value> {
     let offset = req.offset()?;
@@ -37,7 +37,7 @@ pub(crate) fn handle(req: &RequestContext<'_>) -> crate::Result<Value> {
             let mut digests = serde_json::Map::new();
             for file in plan.files {
                 let path = req.ide.session.path(file.file_id);
-                if path.starts_with(req.ide.cache.join("lsp-sources")) {
+                if is_under_external_root(path, req.ide.cache) {
                     return Err(crate::failed("external source is read-only"));
                 }
                 let file_uri = uri(path)?;
