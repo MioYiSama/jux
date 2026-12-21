@@ -41,7 +41,7 @@ impl Mapping {
             "ignore" => Some("allow"),
             _ => None,
         };
-        let (mut recognized, mut complete) = self.format_module(module, name, severity);
+        let (mut recognized, mut complete, covered) = self.format_module(module, name, severity);
         complete &= level.is_some();
         for rule in jux_lint::rules()
             .iter()
@@ -51,6 +51,9 @@ impl Mapping {
             if let Some(level) = level {
                 complete &= self.rule(module, rule.code, level);
             }
+        }
+        if covered && recognized && complete {
+            note(&mut self.covered, &module.name);
         }
         if !recognized || !complete {
             note(&mut self.unmapped, &module.name);
@@ -89,20 +92,20 @@ impl Mapping {
         complete
     }
 
-    fn format_module(&mut self, module: &Module, name: &str, severity: &str) -> (bool, bool) {
+    fn format_module(&mut self, module: &Module, name: &str, severity: &str) -> (bool, bool, bool) {
         if matches!(name, "Checker" | "TreeWalker") {
-            return (true, module.properties.keys().all(|key| key == "severity"));
+            return (
+                true,
+                module.properties.keys().all(|key| key == "severity"),
+                false,
+            );
         }
         if severity == "ignore" {
-            return (false, true);
+            return (false, true, false);
         }
         match name {
             "LineLength" | "Indentation" | "FileTabCharacter" => {
-                let complete = self.format_options(module, name);
-                if complete {
-                    note(&mut self.covered, &module.name);
-                }
-                (true, complete)
+                (true, self.format_options(module, name), true)
             }
             "ImportOrder" | "CustomImportOrder" => {
                 if name == "ImportOrder" {
@@ -111,17 +114,14 @@ impl Mapping {
                     self.custom_import_order(module);
                 }
                 // Sorting, group separation, and regex matching are not all equivalent.
-                (true, false)
+                (true, false, false)
             }
             "WhitespaceAround" | "WhitespaceAfter" | "NoWhitespaceBefore" | "NoWhitespaceAfter"
             | "LeftCurly" | "RightCurly" | "NewlineAtEndOfFile" => {
                 let complete = module.properties.keys().all(|key| key == "severity");
-                if complete {
-                    note(&mut self.covered, &module.name);
-                }
-                (true, complete)
+                (true, complete, true)
             }
-            _ => (false, true),
+            _ => (false, true, false),
         }
     }
 

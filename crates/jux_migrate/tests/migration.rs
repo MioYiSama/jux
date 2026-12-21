@@ -153,6 +153,14 @@ fn invalid_or_unknown_checkstyle_format_options_are_unmapped() {
             "FileTabCharacter",
             r#"<module name="FileTabCharacter"><property name="unknownOption" value="value"/></module>"#,
         ),
+        (
+            "LineLength",
+            r#"<module name="LineLength"><property name="max" value="120"/><property name="severity" value="bogus"/></module>"#,
+        ),
+        (
+            "Indentation",
+            r#"<module name="Indentation"><property name="basicOffset" value="2"/><property name="severity" value="bogus"/></module>"#,
+        ),
     ];
     for (module, body) in cases {
         let xml = format!(r#"<module name="Checker">{body}</module>"#);

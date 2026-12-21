@@ -365,7 +365,7 @@ fn maven_toolchain_plugin_sets_jdk_without_existing_manifest() {
         dir.path(),
         "pom.xml",
         r"<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>app</artifactId><version>1</version>
-      <properties><maven.compiler.release>17</maven.compiler.release></properties>
+      <properties><maven.compiler.release>21</maven.compiler.release></properties>
       <build><plugins><plugin><artifactId>maven-toolchains-plugin</artifactId><executions><execution><configuration><toolchains><jdk><version>17</version><vendor>temurin</vendor></jdk></toolchains></configuration></execution></executions></plugin></plugins></build></project>",
     );
     assert!(
@@ -375,7 +375,7 @@ fn maven_toolchain_plugin_sets_jdk_without_existing_manifest() {
     let plan = migrate_maven_workspace(&dir.path().join("pom.xml")).expect("migration");
     assert_eq!(plan.files.len(), 1);
     let manifest: Value = toml::from_str(&plan.files[0].content).expect("manifest");
-    assert_eq!(manifest["compile"]["release"].as_str(), Some("17"));
+    assert_eq!(manifest["compile"]["release"].as_str(), Some("21"));
     assert_eq!(manifest["toolchain"]["java"].as_str(), Some("17"));
     assert_eq!(manifest["toolchain"]["vendor"].as_str(), Some("temurin"));
 }
