@@ -9,7 +9,7 @@ use crate::{
 };
 use crossbeam_channel::select;
 use jux_base::{FileId, LineIndex};
-use jux_ide::{Context, Index, ReadinessStage};
+use jux_ide::{BinaryIndex, Context, Index, ReadinessStage};
 use jux_sema::{AnalysisSession, QueryEventKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 struct Document {
@@ -44,6 +44,7 @@ struct MainLoop {
     documents: HashMap<PathBuf, Document>,
     versions: Arc<HashMap<PathBuf, i32>>,
     index: Option<Arc<Index>>,
+    binary: Arc<Mutex<Option<Arc<BinaryIndex>>>>,
     pending: HashMap<RequestId, Flag>,
     dirty: HashSet<PathBuf>,
     sync_requests: Vec<RequestId>,
@@ -91,18 +92,14 @@ pub(crate) fn run(
         documents: HashMap::new(),
         versions: Arc::default(),
         index: None,
+        binary: Arc::default(),
         pending: HashMap::new(),
         dirty: HashSet::new(),
         sync_requests: Vec::new(),
         loading: true,
     };
     state.status();
-    if let Some(error) = state.reload.watch_error() {
-        state.notify(
-            "window/showMessage",
-            json!({"type": 2, "message": format!("jux: file watching unavailable: {error}; use jux.syncProject to reload")}),
-        );
-    }
+    state.watch_warning();
     state.reload.request(false);
     let mut last_rss_trace = std::time::Instant::now();
     loop {
@@ -192,6 +189,13 @@ impl MainLoop {
     }
     fn warn(&self, message: &str) {
         self.notify("window/showMessage", json!({"type":2,"message":message}));
+    }
+    fn watch_warning(&self) {
+        if let Some(error) = self.reload.watch_error() {
+            self.warn(&format!(
+                "jux: file watching unavailable: {error}; use jux.syncProject to reload"
+            ));
+        }
     }
     fn status(&self) {
         self.notify("jux/status",json!({"stage":format!("{:?}",self.stage),"gaps":*self.project.gaps,"environmentEpoch":self.stamp.environment,"loading":self.loading}));
@@ -286,6 +290,14 @@ impl MainLoop {
                 let name = document_uri(p)?;
                 let file = path(name)?;
                 if let Some(doc) = self.documents.remove(&file) {
+                    let old_shape = self.index.as_ref().map(|_| {
+                        self.project
+                            .host
+                            .snapshot()
+                            .session()
+                            .decl_shape(doc.file)
+                            .clone()
+                    });
                     self.invalidate();
                     Arc::make_mut(&mut self.versions).remove(&file);
                     self.dirty.remove(&file);
@@ -300,7 +312,38 @@ impl MainLoop {
                     } else if !file.is_file() {
                         self.project.files.remove(&file);
                     }
-                    self.index = None;
+                    if self.index.is_some() {
+                        let new_id = self.project.files.get(&file).copied();
+                        let snapshot = self.project.host.snapshot();
+                        let session = snapshot.session();
+                        if let Some(index) = self.index.as_mut() {
+                            let index = Arc::make_mut(index);
+                            match new_id {
+                                Some(new_id) => {
+                                    let shape = session.decl_shape(new_id);
+                                    let filter =
+                                        jux_stub::IdentifierFilter::new(session.text(new_id));
+                                    let unchanged = new_id == doc.file
+                                        && old_shape.as_ref().is_some_and(|old| old == shape);
+                                    if new_id != doc.file {
+                                        index.remove_source(doc.file);
+                                    }
+                                    if unchanged {
+                                        index.update_filter(new_id, filter);
+                                    } else {
+                                        index.update_source(
+                                            new_id,
+                                            shape,
+                                            filter,
+                                            session.path(new_id),
+                                        );
+                                    }
+                                }
+                                None => index.remove_source(doc.file),
+                            }
+                        }
+                        self.stage = ReadinessStage::LocalSemanticReady;
+                    }
                     self.refresh(None);
                 }
             }
@@ -339,14 +382,31 @@ impl MainLoop {
         });
         self.invalidate();
         let id = self.project.overlay(&file, text.clone());
-        let unchanged = old_shape
-            .is_some_and(|shape| self.project.host.snapshot().session().decl_shape(id) == &shape);
-        if unchanged && let Some(index) = self.index.as_mut() {
-            Arc::make_mut(index)
-                .filters
-                .insert(id, jux_stub::IdentifierFilter::new(&text));
+        let unchanged = if self.index.is_some() {
+            let snapshot = self.project.host.snapshot();
+            let session = snapshot.session();
+            let new_shape = session.decl_shape(id);
+            let unchanged = previous == Some(id) && old_shape.as_ref() == Some(new_shape);
+            let filter = jux_stub::IdentifierFilter::new(&text);
+            if let Some(index) = self.index.as_mut() {
+                let index = Arc::make_mut(index);
+                if let Some(old) = previous
+                    && old != id
+                {
+                    index.remove_source(old);
+                }
+                if unchanged {
+                    index.update_filter(id, filter);
+                } else {
+                    index.update_source(id, new_shape, filter, session.path(id));
+                }
+            }
+            unchanged
         } else {
-            self.index = None;
+            false
+        };
+        if !unchanged && self.index.is_some() {
+            self.stage = ReadinessStage::LocalSemanticReady;
         }
         Arc::make_mut(&mut self.versions).insert(file.clone(), version);
         if open {
@@ -374,45 +434,87 @@ impl MainLoop {
     fn apply_disk_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let open: HashSet<PathBuf> = self.documents.keys().cloned().collect();
         let mut changed = false;
+        let mut index_changed = false;
         for raw_path in paths {
             let path = normalize(&raw_path);
-            let old_id = self.project.files.get(&path).copied();
-            let old_shape = old_id.filter(|_| self.index.is_some()).map(|id| {
-                self.project
-                    .host
-                    .snapshot()
-                    .session()
-                    .decl_shape(id)
-                    .clone()
-            });
+            let mut tracked: Vec<(PathBuf, FileId, Option<jux_stub::FileDeclShape>)> = Vec::new();
+            if self.index.is_some() {
+                if let Some(&id) = self.project.files.get(&path) {
+                    let shape = {
+                        let snapshot = self.project.host.snapshot();
+                        snapshot.session().decl_shape(id).clone()
+                    };
+                    tracked.push((path.clone(), id, Some(shape)));
+                } else if !path.is_file() {
+                    let snapshot = self.project.host.snapshot();
+                    let session = snapshot.session();
+                    for (existing, &id) in &self.project.files {
+                        if existing.starts_with(&path)
+                            && !open.contains(existing)
+                            && !existing.is_file()
+                        {
+                            tracked.push((
+                                existing.clone(),
+                                id,
+                                Some(session.decl_shape(id).clone()),
+                            ));
+                        }
+                    }
+                }
+            }
             if !self.project.sync_disk_java(&raw_path, &open) {
                 continue;
             }
             changed = true;
-            let new_id = self.project.files.get(&path).copied();
-            let unchanged_shape = old_shape.is_some_and(|shape| {
-                let Some(id) = new_id else {
-                    return false;
-                };
-                let snapshot = self.project.host.snapshot();
-                snapshot.session().decl_shape(id) == &shape
-            });
-            if unchanged_shape
-                && let Some(id) = new_id
-                && self.index.is_some()
-            {
-                let filter = {
-                    let snapshot = self.project.host.snapshot();
-                    jux_stub::IdentifierFilter::new(snapshot.session().text(id))
-                };
-                if let Some(index) = self.index.as_mut() {
-                    Arc::make_mut(index).filters.insert(id, filter);
+            if self.index.is_none() {
+                continue;
+            }
+            let snapshot = self.project.host.snapshot();
+            let session = snapshot.session();
+            let mut handled = HashSet::new();
+            let Some(index) = self.index.as_mut() else {
+                continue;
+            };
+            let index = Arc::make_mut(index);
+            for (old_path, old_id, old_shape) in tracked {
+                let new_id = self.project.files.get(&old_path).copied();
+                match new_id {
+                    None => {
+                        index.remove_source(old_id);
+                        index_changed = true;
+                    }
+                    Some(new_id) => {
+                        let shape = session.decl_shape(new_id);
+                        let filter = jux_stub::IdentifierFilter::new(session.text(new_id));
+                        let unchanged =
+                            new_id == old_id && old_shape.as_ref().is_some_and(|old| old == shape);
+                        if new_id != old_id {
+                            index.remove_source(old_id);
+                            index_changed = true;
+                        }
+                        if unchanged {
+                            index.update_filter(new_id, filter);
+                        } else {
+                            index.update_source(new_id, shape, filter, session.path(new_id));
+                            index_changed = true;
+                        }
+                        handled.insert(new_id);
+                    }
                 }
-            } else {
-                self.index = None;
+            }
+            if let Some(new_id) = self.project.files.get(&path).copied()
+                && !handled.contains(&new_id)
+            {
+                let shape = session.decl_shape(new_id);
+                let filter = jux_stub::IdentifierFilter::new(session.text(new_id));
+                index.update_source(new_id, shape, filter, session.path(new_id));
+                index_changed = true;
             }
         }
         if changed {
+            if index_changed {
+                self.stage = ReadinessStage::LocalSemanticReady;
+            }
             self.invalidate();
             self.refresh(None);
         }
@@ -425,14 +527,20 @@ impl MainLoop {
         }
         if self.index.is_none() && self.stage != ReadinessStage::SyntaxReady {
             self.stage = ReadinessStage::LocalSemanticReady;
+            let binary = self.binary.clone();
             self.pool.submit(
                 self.project.host.snapshot(),
                 self.stamp,
                 None,
                 false,
-                |session| {
+                move |session| {
                     let _span = jux_base::trace::span("lsp", "index_warmup");
-                    Output::Warm(Index::build(session))
+                    let mut cached = binary.lock().expect("binary index cache lock poisoned");
+                    let (index, rebuilt) = Index::build_with_binary(session, cached.as_deref());
+                    if let Some(rebuilt) = rebuilt {
+                        *cached = Some(Arc::new(rebuilt));
+                    }
+                    Output::Warm(index)
                 },
             );
         }
@@ -562,6 +670,12 @@ impl MainLoop {
             }
             "textDocument/rename" | "textDocument/prepareRename" | "textDocument/references"
                 if self.loading || self.stage != ReadinessStage::GlobalIndexReady =>
+            {
+                return Err(failed("global index warming up or project reloading"));
+            }
+            "workspace/symbol"
+                if !self.project.files.is_empty()
+                    && (self.loading || self.stage != ReadinessStage::GlobalIndexReady) =>
             {
                 return Err(failed("global index warming up or project reloading"));
             }
