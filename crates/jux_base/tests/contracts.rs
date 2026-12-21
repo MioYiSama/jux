@@ -377,6 +377,117 @@ fn release_target_spec_channel_and_platform_api_mode_enforce_contracts() {
 }
 
 #[test]
+fn release_target_rejects_classfile_major_overflow() {
+    // Classfile major is feature + 44; 65491 + 44 == u16::MAX.
+    const MAX_FEATURE: u16 = u16::MAX - 44;
+    assert_eq!(MAX_FEATURE, 65491);
+
+    let max_target = ReleaseTarget::try_new(MAX_FEATURE).expect("max representable target");
+    assert_eq!(max_target.classfile_major_version(), u16::MAX);
+    assert_eq!("65491".parse::<ReleaseTarget>(), Ok(max_target));
+
+    assert!(matches!(
+        ReleaseTarget::try_new(MAX_FEATURE + 1),
+        Err(InvalidReleaseTargetError::TooNew {
+            feature,
+            max
+        }) if feature == MAX_FEATURE + 1 && max == MAX_FEATURE
+    ));
+    assert!(matches!(
+        ReleaseTarget::try_new(u16::MAX),
+        Err(InvalidReleaseTargetError::TooNew { .. })
+    ));
+    assert!(matches!(
+        "65535".parse::<ReleaseTarget>(),
+        Err(InvalidReleaseTargetError::TooNew { .. })
+    ));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn release_target_serde_rejects_unrepresentable_feature() {
+    use serde::de::value::{Error as DeError, U16Deserializer};
+
+    let too_new = <ReleaseTarget as serde::Deserialize>::deserialize(
+        U16Deserializer::<DeError>::new(u16::MAX),
+    );
+    assert!(
+        too_new.is_err(),
+        "serde must reject features whose classfile major overflows u16"
+    );
+
+    let max_target = <ReleaseTarget as serde::Deserialize>::deserialize(
+        U16Deserializer::<DeError>::new(u16::MAX - 44),
+    )
+    .expect("max representable feature deserializes");
+    assert_eq!(
+        max_target,
+        ReleaseTarget::try_new(65491).expect("65491 is valid")
+    );
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_channel_payload(
+    profile: &'static str,
+    build_id: &'static str,
+) -> Result<SpecChannel, serde::de::value::Error> {
+    use std::collections::BTreeMap;
+
+    use serde::de::value::{MapAccessDeserializer, MapDeserializer};
+
+    // Mirrors the externally tagged JSON shape:
+    // {"Experimental":{"profile":"...","build_id":"..."}}.
+    let mut payload = BTreeMap::new();
+    payload.insert("profile", profile);
+    payload.insert("build_id", build_id);
+    let mut outer = BTreeMap::new();
+    outer.insert("Experimental", payload);
+    let map = MapDeserializer::<_, serde::de::value::Error>::new(outer.into_iter());
+    <SpecChannel as serde::Deserialize>::deserialize(MapAccessDeserializer::new(map))
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn spec_channel_serde_rejects_invalid_segments() {
+    let invalid_profile = deserialize_channel_payload("a:b", "c")
+        .expect_err("profile with namespace separator must be rejected");
+    assert!(
+        invalid_profile
+            .to_string()
+            .contains("invalid experimental spec channel profile"),
+        "unexpected error: {invalid_profile}"
+    );
+
+    let invalid_build = deserialize_channel_payload("valhalla", "bad build")
+        .expect_err("build id with whitespace must be rejected");
+    assert!(
+        invalid_build
+            .to_string()
+            .contains("invalid experimental spec channel build_id"),
+        "unexpected error: {invalid_build}"
+    );
+
+    let parsed = deserialize_channel_payload("valhalla", "jdk-29-valhalla-ea+12")
+        .expect("valid experimental channel deserializes");
+    let expected =
+        SpecChannel::experimental("valhalla", "jdk-29-valhalla-ea+12").expect("valid channel");
+    assert_eq!(parsed, expected);
+    assert_eq!(
+        parsed.cache_namespace(),
+        "experimental:valhalla:jdk-29-valhalla-ea+12"
+    );
+    assert_eq!(
+        parsed.to_string(),
+        "experimental:valhalla:jdk-29-valhalla-ea+12"
+    );
+    assert!(!parsed.is_stable());
+
+    // Direct construction of malformed payloads is impossible outside this
+    // module: ExperimentalChannel fields are private and its only constructor
+    // validates via SpecChannel::experimental.
+}
+
+#[test]
 fn digests_round_trip_hex_and_prevent_concatenation_collisions() {
     // Known empty-input test vectors
     let empty_blake3 = Digest::hash(b"");

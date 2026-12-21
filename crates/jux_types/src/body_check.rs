@@ -536,7 +536,7 @@ impl Checker<'_> {
                 .view(self.db)
                 .config(self.db)
                 .spec_channel,
-            jux_base::SpecChannel::Experimental { .. }
+            jux_base::SpecChannel::Experimental(_)
         ) && jux_hir::resolve_class(self.db, self.body.file(self.db), raw_type(ty)).is_some_and(
             |id| {
                 jux_augment::class_members(self.db, id)

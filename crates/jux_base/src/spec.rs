@@ -12,6 +12,11 @@ use crate::digest::DigestHasher;
 /// Java bytecode classfile major version offset: Java `N` uses major `44 + N`.
 const CLASSFILE_MAJOR_OFFSET: u16 = 44;
 
+/// Largest Java feature release whose classfile major version fits in `u16`
+/// (`65491 + 44 = 65535`). Kept tied to [`CLASSFILE_MAJOR_OFFSET`] so
+/// [`ReleaseTarget::classfile_major_version`] cannot overflow.
+const MAX_FEATURE: u16 = u16::MAX - CLASSFILE_MAJOR_OFFSET;
+
 /// Error returned when constructing an invalid [`ReleaseTarget`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InvalidReleaseTargetError {
@@ -20,6 +25,14 @@ pub enum InvalidReleaseTargetError {
     TooOld {
         /// The requested Java feature release number.
         feature: u16,
+    },
+    /// The feature release number maps to a classfile major version above `u16::MAX`.
+    #[error("unsupported Java release target {feature}: maximum supported is Java {max}")]
+    TooNew {
+        /// The requested Java feature release number.
+        feature: u16,
+        /// The largest feature release representable as a classfile major version.
+        max: u16,
     },
     /// The input string could not be parsed as a Java release number.
     #[error("invalid Java release target string: {input:?}")]
@@ -72,9 +85,20 @@ pub enum PlatformApiError {
 /// Java 7 is accepted for legacy source compatibility. The stable channel
 /// covers Java 8 through Java 25 LTS, with newer experimental targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[repr(transparent)]
 pub struct ReleaseTarget(u16);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ReleaseTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let feature = <u16 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::try_new(feature).map_err(serde::de::Error::custom)
+    }
+}
 
 impl ReleaseTarget {
     /// Minimum supported Java release target (Java 7).
@@ -99,11 +123,19 @@ impl ReleaseTarget {
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidReleaseTargetError::TooOld`] if `feature < 7`.
+    /// Returns [`InvalidReleaseTargetError::TooOld`] if `feature < 7`, or
+    /// [`InvalidReleaseTargetError::TooNew`] if the corresponding classfile
+    /// major version would exceed `u16::MAX`.
     #[inline]
     pub const fn try_new(feature: u16) -> Result<Self, InvalidReleaseTargetError> {
         if feature < Self::MIN_SUPPORTED.0 {
             return Err(InvalidReleaseTargetError::TooOld { feature });
+        }
+        if feature > MAX_FEATURE {
+            return Err(InvalidReleaseTargetError::TooNew {
+                feature,
+                max: MAX_FEATURE,
+            });
         }
         Ok(Self(feature))
     }
@@ -116,8 +148,15 @@ impl ReleaseTarget {
 
     /// Returns the JVMS classfile major version for this release (e.g. `52` for
     /// Java 8, `65` for Java 21, `69` for Java 25).
+    ///
+    /// Every constructible `ReleaseTarget` satisfies `self.0 <= MAX_FEATURE`,
+    /// so the addition cannot overflow.
     #[inline]
     pub const fn classfile_major_version(self) -> u16 {
+        debug_assert!(
+            self.0 <= MAX_FEATURE,
+            "release target feature exceeds representable classfile major range"
+        );
         self.0 + CLASSFILE_MAJOR_OFFSET
     }
 
@@ -176,12 +215,59 @@ pub enum SpecChannel {
     #[default]
     Stable,
     /// Isolated experimental preview channel tied to an explicit profile and EA build.
-    Experimental {
-        /// Logical preview profile name (for example `"valhalla"`).
-        profile: String,
-        /// Exact early-access build identifier (for example `"jdk-29-valhalla-ea+12"`).
-        build_id: String,
-    },
+    Experimental(ExperimentalChannel),
+}
+
+/// Validated payload for [`SpecChannel::Experimental`].
+///
+/// Fields stay private so malformed segments cannot bypass
+/// [`SpecChannel::experimental`] or serde validation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ExperimentalChannel {
+    profile: String,
+    build_id: String,
+}
+
+impl ExperimentalChannel {
+    /// Logical preview profile name (for example `"valhalla"`).
+    #[inline]
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// Exact early-access build identifier (for example `"jdk-29-valhalla-ea+12"`).
+    #[inline]
+    pub fn build_id(&self) -> &str {
+        &self.build_id
+    }
+
+    fn try_new(profile: String, build_id: String) -> Result<Self, InvalidSpecChannelError> {
+        if !is_valid_channel_segment(&profile) {
+            return Err(InvalidSpecChannelError::InvalidProfile { profile });
+        }
+        if !is_valid_channel_segment(&build_id) {
+            return Err(InvalidSpecChannelError::InvalidBuildId { build_id });
+        }
+        Ok(Self { profile, build_id })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ExperimentalChannel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawExperimentalChannel {
+            profile: String,
+            build_id: String,
+        }
+
+        let raw = <RawExperimentalChannel as serde::Deserialize>::deserialize(deserializer)?;
+        Self::try_new(raw.profile, raw.build_id).map_err(serde::de::Error::custom)
+    }
 }
 
 impl SpecChannel {
@@ -198,15 +284,7 @@ impl SpecChannel {
         profile: impl Into<String>,
         build_id: impl Into<String>,
     ) -> Result<Self, InvalidSpecChannelError> {
-        let profile = profile.into();
-        if !is_valid_channel_segment(&profile) {
-            return Err(InvalidSpecChannelError::InvalidProfile { profile });
-        }
-        let build_id = build_id.into();
-        if !is_valid_channel_segment(&build_id) {
-            return Err(InvalidSpecChannelError::InvalidBuildId { build_id });
-        }
-        Ok(Self::Experimental { profile, build_id })
+        ExperimentalChannel::try_new(profile.into(), build_id.into()).map(Self::Experimental)
     }
 
     /// Returns `true` if this is the [`SpecChannel::Stable`] channel.
@@ -220,9 +298,10 @@ impl SpecChannel {
     pub fn cache_namespace(&self) -> Cow<'_, str> {
         match self {
             Self::Stable => Cow::Borrowed("stable"),
-            Self::Experimental { profile, build_id } => {
-                Cow::Owned(format!("experimental:{profile}:{build_id}"))
-            }
+            Self::Experimental(channel) => Cow::Owned(format!(
+                "experimental:{}:{}",
+                channel.profile, channel.build_id
+            )),
         }
     }
 
@@ -232,10 +311,10 @@ impl SpecChannel {
             Self::Stable => {
                 hasher.update_u8(0);
             }
-            Self::Experimental { profile, build_id } => {
+            Self::Experimental(channel) => {
                 hasher.update_u8(1);
-                hasher.update_str(profile);
-                hasher.update_str(build_id);
+                hasher.update_str(&channel.profile);
+                hasher.update_str(&channel.build_id);
             }
         }
     }
