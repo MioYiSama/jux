@@ -1,9 +1,19 @@
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use zip::write::SimpleFileOptions;
+
+/// Domain separator for the embedded runtime cache key. Changing it invalidates old entries.
+const RUNTIME_CACHE_DOMAIN: &[u8] = b"jux-javacd-runtime-v2";
+/// Buffer size used when hashing the `javac` launcher binary.
+const HASH_BUFFER_BYTES: usize = 16 * 1024;
+
+struct JavacVersion {
+    output: Vec<u8>,
+    major: u16,
+}
 
 /// Compile Java 17 source files and package their classes in a deterministic cached JAR.
 ///
@@ -50,45 +60,20 @@ pub fn compile_embedded_runtime_release(
             "invalid runtime name",
         ));
     }
-    let digest = source_digest(sources, release)?;
+    let version = query_javac_version(javac)?;
+    let jdk8 = validate_javac_version(&version, release)?;
+    let digest = runtime_digest(javac, &version.output, sources, release)?;
     let runtime = cache_dir.join("runtime");
     fs::create_dir_all(&runtime)?;
     let jar = runtime.join(format!("{name}-{digest}.jar"));
     let lock = runtime.join(format!("{name}-{digest}.lock"));
     jux_cache::with_single_flight(
         lock,
-        || {
-            Ok(if jar.is_file() {
-                Some(jar.clone())
-            } else {
-                None
-            })
-        },
+        || Ok(jar.is_file().then(|| jar.clone())),
         || {
             let temp = tempfile::tempdir_in(&runtime)?;
             let classes = temp.path().join("classes");
             fs::create_dir(&classes)?;
-            let version = Command::new(javac).arg("-version").output()?;
-            if !version.status.success() {
-                return Err(io::Error::other("failed to query javac version"));
-            }
-            let version_text = if version.stdout.is_empty() {
-                &version.stderr
-            } else {
-                &version.stdout
-            };
-            let version_text = String::from_utf8_lossy(version_text);
-            let version_number = version_text
-                .split_whitespace()
-                .nth(1)
-                .ok_or_else(|| io::Error::other("unrecognized javac version"))?;
-            let jdk8 = version_number.starts_with("1.8.") || version_number == "1.8";
-            if jdk8 && release != 8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "JDK 8 can only compile the Java 8 runtime",
-                ));
-            }
             let release_text = release.to_string();
             let mut command = Command::new(javac);
             if jdk8 {
@@ -120,9 +105,147 @@ pub fn compile_embedded_runtime_release(
     )
 }
 
-fn source_digest(sources: &[(&str, &str)], release: u16) -> io::Result<String> {
+fn query_javac_version(javac: &Path) -> io::Result<JavacVersion> {
+    let output = Command::new(javac).arg("-version").output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "failed to query javac version: {}",
+            javac.display()
+        )));
+    }
+    let output = if output.stdout.is_empty() {
+        output.stderr
+    } else {
+        output.stdout
+    };
+    let text = String::from_utf8_lossy(&output);
+    let token = text
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| io::Error::other("unrecognized javac version"))?;
+    let major =
+        parse_major_version(token).ok_or_else(|| io::Error::other("unrecognized javac version"))?;
+    Ok(JavacVersion { output, major })
+}
+
+fn parse_major_version(token: &str) -> Option<u16> {
+    let mut parts = token
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty());
+    let first = parts.next()?.parse::<u16>().ok()?;
+    if first == 1 {
+        parts.next()?.parse::<u16>().ok()
+    } else {
+        Some(first)
+    }
+}
+
+fn validate_javac_version(version: &JavacVersion, release: u16) -> io::Result<bool> {
+    if version.major < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedded runtime requires JDK 8 or newer",
+        ));
+    }
+    if version.major == 8 && release != 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JDK 8 can only compile the Java 8 runtime",
+        ));
+    }
+    Ok(version.major == 8)
+}
+
+fn hash_field(hash: &mut Sha256, tag: &[u8], value: &[u8]) {
+    hash.update((tag.len() as u64).to_be_bytes());
+    hash.update(tag);
+    hash.update((value.len() as u64).to_be_bytes());
+    hash.update(value);
+}
+
+fn hash_optional_field(hash: &mut Sha256, tag: &[u8], value: Option<&[u8]>) {
+    if let Some(value) = value {
+        hash.update([1]);
+        hash_field(hash, tag, value);
+    } else {
+        hash.update([0]);
+        hash_field(hash, tag, &[]);
+    }
+}
+
+fn metadata_bytes(metadata: &fs::Metadata) -> io::Result<[u8; 21]> {
+    let modified = metadata.modified()?;
+    let (before_epoch, elapsed) = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => (0_u8, duration),
+        Err(error) => (1_u8, error.duration()),
+    };
+    let mut bytes = [0_u8; 21];
+    bytes[..8].copy_from_slice(&metadata.len().to_be_bytes());
+    bytes[8] = before_epoch;
+    bytes[9..17].copy_from_slice(&elapsed.as_secs().to_be_bytes());
+    bytes[17..].copy_from_slice(&elapsed.subsec_nanos().to_be_bytes());
+    Ok(bytes)
+}
+
+fn file_digest(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; HASH_BUFFER_BYTES];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let mut digest = [0_u8; 32];
+    digest.copy_from_slice(&hasher.finalize());
+    Ok(digest)
+}
+
+fn runtime_digest(
+    javac: &Path,
+    version_output: &[u8],
+    sources: &[(&str, &str)],
+    release: u16,
+) -> io::Result<String> {
+    let javac = fs::canonicalize(javac)?;
+    let metadata = fs::metadata(&javac)?;
+    let stats = metadata_bytes(&metadata)?;
+    let content = file_digest(&javac)?;
     let mut hash = Sha256::new();
-    hash.update(release.to_be_bytes());
+    hash_field(&mut hash, b"domain", RUNTIME_CACHE_DOMAIN);
+    hash_field(&mut hash, b"release", &release.to_be_bytes());
+    hash_field(
+        &mut hash,
+        b"javac-path",
+        javac.as_os_str().as_encoded_bytes(),
+    );
+    hash_field(&mut hash, b"javac-metadata", &stats);
+    hash_field(&mut hash, b"javac-content", &content);
+    hash_field(&mut hash, b"javac-version", version_output);
+    let home = javac.parent().and_then(Path::parent);
+    let release_file = home.map(|home| home.join("release"));
+    match release_file.as_deref().map(fs::read) {
+        Some(Ok(bytes)) => hash_optional_field(&mut hash, b"jdk-release", Some(&bytes)),
+        Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            hash_optional_field(&mut hash, b"jdk-release", None);
+        }
+        Some(Err(error)) => return Err(error),
+        None => hash_optional_field(&mut hash, b"jdk-release", None),
+    }
+    let modules = home.map(|home| home.join("lib/modules"));
+    match modules.as_deref().map(fs::metadata) {
+        Some(Ok(metadata)) => {
+            let stats = metadata_bytes(&metadata)?;
+            hash_optional_field(&mut hash, b"jdk-modules", Some(&stats));
+        }
+        Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            hash_optional_field(&mut hash, b"jdk-modules", None);
+        }
+        Some(Err(error)) => return Err(error),
+        None => hash_optional_field(&mut hash, b"jdk-modules", None),
+    }
     for (path, content) in sources {
         let p = Path::new(path);
         if p.components().any(|c| !matches!(c, Component::Normal(_))) {
@@ -131,10 +254,8 @@ fn source_digest(sources: &[(&str, &str)], release: u16) -> io::Result<String> {
                 "invalid source path",
             ));
         }
-        hash.update((path.len() as u64).to_be_bytes());
-        hash.update(path.as_bytes());
-        hash.update((content.len() as u64).to_be_bytes());
-        hash.update(content.as_bytes());
+        hash_field(&mut hash, b"source-path", path.as_bytes());
+        hash_field(&mut hash, b"source-content", content.as_bytes());
     }
     Ok(format!("{:x}", hash.finalize()))
 }

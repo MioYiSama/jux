@@ -30,15 +30,33 @@ impl Node {
             .flat_map(move |n| n.children.iter().filter(move |n| n.name == item))
     }
 }
+/// Maximum element nesting accepted from repository XML metadata.
+const MAX_XML_DEPTH: usize = 128;
+/// Maximum element count accepted from repository XML metadata.
+const MAX_XML_NODES: usize = 100_000;
+fn check_xml_limits(stack_len: usize, nodes: &mut usize) -> Result<(), MavenError> {
+    if stack_len > MAX_XML_DEPTH {
+        return Err(MavenError::Invalid("XML nesting limit exceeded".into()));
+    }
+    *nodes = nodes
+        .checked_add(1)
+        .ok_or_else(|| MavenError::Invalid("XML node limit exceeded".into()))?;
+    if *nodes > MAX_XML_NODES {
+        return Err(MavenError::Invalid("XML node limit exceeded".into()));
+    }
+    Ok(())
+}
 pub(crate) fn parse_xml(xml: &str) -> Result<Node, MavenError> {
     let mut reader = Reader::from_str(xml);
     let mut stack = vec![Node::default()];
+    let mut nodes = 0_usize;
     loop {
         match reader
             .read_event()
             .map_err(|e| MavenError::Invalid(format!("invalid XML: {e}")))?
         {
             Event::Start(e) => {
+                check_xml_limits(stack.len(), &mut nodes)?;
                 let name = e.local_name().as_ref().to_owned();
                 stack.push(Node {
                     name,
@@ -46,6 +64,7 @@ pub(crate) fn parse_xml(xml: &str) -> Result<Node, MavenError> {
                 });
             }
             Event::Empty(e) => {
+                check_xml_limits(stack.len(), &mut nodes)?;
                 let name = e.local_name().as_ref().to_owned();
                 if let Some(p) = stack.last_mut() {
                     p.children.push(Node {

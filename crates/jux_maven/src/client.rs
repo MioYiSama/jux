@@ -6,7 +6,7 @@ use jux_cache::{
     CasStore,
     rkyv_cache::{self, CacheNamespace},
 };
-use sha2::Digest as _;
+use sha1::Digest as _;
 use std::{
     collections::HashSet,
     fs,
@@ -21,6 +21,8 @@ use std::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle time between received response chunks before a stalled socket is aborted.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Opt-in environment flag enabling legacy SHA-1 sidecar verification.
+const ALLOW_SHA1_ENV: &str = "JUX_MAVEN_ALLOW_SHA1";
 /// Hard ceiling for in-memory metadata responses (POM, `.module`, metadata XML, checksums).
 const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
 /// Hard ceiling for a single artifact download streamed to disk.
@@ -70,6 +72,19 @@ pub struct Artifact {
     pub logical_filename: String,
 }
 type DownloadWithChecksum = (fs::File, Option<Vec<u8>>);
+enum LocalChecksum {
+    Sha256(Vec<u8>),
+    Sha1(Vec<u8>),
+}
+fn read_local_checksum(local: &Path, allow_sha1: bool) -> Option<LocalChecksum> {
+    if let Ok(sum) = fs::read(format!("{}.sha256", local.display())) {
+        return Some(LocalChecksum::Sha256(sum));
+    }
+    if allow_sha1 && let Ok(sum) = fs::read(format!("{}.sha1", local.display())) {
+        return Some(LocalChecksum::Sha1(sum));
+    }
+    None
+}
 
 struct Network {
     runtime: tokio::runtime::Runtime,
@@ -151,6 +166,7 @@ pub struct RepositoryClient {
     read_timeout: Duration,
     network: OnceLock<Network>,
     refreshed: Mutex<HashSet<(String, [u8; 8])>>,
+    allow_sha1: bool,
 }
 impl std::fmt::Debug for RepositoryClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -209,6 +225,29 @@ fn checksum(b: &[u8]) -> Result<&str, MavenError> {
         .split_whitespace()
         .next()
         .ok_or_else(|| MavenError::Invalid("empty checksum".into()))
+}
+fn verify_sha1(
+    file: &mut fs::File,
+    sum: &[u8],
+    coordinate: &ArtifactCoord,
+) -> Result<(), MavenError> {
+    let mut hash = sha1::Sha1::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let actual = format!("{:x}", hash.finalize());
+    if !actual.eq_ignore_ascii_case(checksum(sum)?) {
+        return Err(MavenError::Invalid(format!(
+            "SHA-1 mismatch for {coordinate}"
+        )));
+    }
+    Ok(())
 }
 fn coordinate_path(c: &ArtifactCoord) -> Result<String, MavenError> {
     if !c.group.split('.').all(valid_segment)
@@ -269,6 +308,7 @@ impl RepositoryClient {
         if settings.local_repository.is_none() {
             settings.local_repository = home.map(|h| h.join(".m2/repository"));
         }
+        settings.validate_repository_ids(repositories.iter().map(|repo| repo.id.as_str()))?;
         for repo in &mut repositories {
             if let Some(m) = settings
                 .mirrors
@@ -287,6 +327,7 @@ impl RepositoryClient {
                 )));
             }
         }
+        settings.validate_repository_ids(repositories.iter().map(|repo| repo.id.as_str()))?;
         Ok(Self {
             repos: repositories,
             cache: cache_dir,
@@ -295,6 +336,8 @@ impl RepositoryClient {
             read_timeout: READ_TIMEOUT,
             network: OnceLock::new(),
             refreshed: Mutex::new(HashSet::new()),
+            allow_sha1: std::env::var_os(ALLOW_SHA1_ENV).as_deref()
+                == Some(std::ffi::OsStr::new("1")),
         })
     }
     /// Returns true when `(repository_id, source)` names a repository this
@@ -308,6 +351,16 @@ impl RepositoryClient {
             repository_id.is_none_or(|id| repo.id == id)
                 && normalized_repository_url(&repo.url).as_deref() == Some(source.as_str())
         })
+    }
+    /// Enables legacy SHA-1 sidecar verification when a repository publishes no SHA-256.
+    ///
+    /// Disabled by default; prefer repositories that publish `.sha256`. Setting
+    /// `JUX_MAVEN_ALLOW_SHA1=1` or calling this method opts into legacy SHA-1 verification
+    /// for repositories without a `.sha256` sidecar.
+    #[must_use]
+    pub fn allow_legacy_sha1(mut self) -> Self {
+        self.allow_sha1 = true;
+        self
     }
     /// Disables all remote requests while retaining verified local cache access.
     #[must_use]
@@ -331,13 +384,14 @@ impl RepositoryClient {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let credential_origins: HashSet<(String, Option<u16>)> = self
-            .repos
-            .iter()
-            .filter(|repo| self.settings.credentials(&repo.id).is_some())
-            .filter_map(|repo| reqwest::Url::parse(&repo.url).ok())
-            .map(|url| origin_key(&url))
-            .collect();
+        let mut credential_origins = HashSet::new();
+        for repo in &self.repos {
+            if self.settings.try_credentials(&repo.id)?.is_some()
+                && let Ok(url) = reqwest::Url::parse(&repo.url)
+            {
+                credential_origins.insert(origin_key(&url));
+            }
+        }
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(self.read_timeout)
@@ -396,7 +450,7 @@ impl RepositoryClient {
         let network = self.network()?;
         network
             .runtime
-            .block_on(network.bytes(self.get(network, repo, url)))
+            .block_on(network.bytes(self.get(network, repo, url)?))
     }
     fn download(&self, repo: &Repository, path: &str) -> Result<Option<fs::File>, MavenError> {
         let url = repository_url(repo, path)?;
@@ -424,7 +478,7 @@ impl RepositoryClient {
         let network = self.network()?;
         network
             .runtime
-            .block_on(network.file(self.get(network, repo, url)))
+            .block_on(network.file(self.get(network, repo, url)?))
     }
 
     fn get(
@@ -432,18 +486,18 @@ impl RepositoryClient {
         network: &Network,
         repo: &Repository,
         url: reqwest::Url,
-    ) -> reqwest::RequestBuilder {
+    ) -> Result<reqwest::RequestBuilder, MavenError> {
         let request = network.client.get(url);
-        let Some(credentials) = self.settings.credentials(&repo.id) else {
-            return request;
+        let Some(credentials) = self.settings.try_credentials(&repo.id)? else {
+            return Ok(request);
         };
-        if let Some(token) = credentials.token {
+        Ok(if let Some(token) = credentials.token {
             request.bearer_auth(token)
         } else if let Some(user) = credentials.username {
             request.basic_auth(user, credentials.password)
         } else {
             request
-        }
+        })
     }
 
     fn download_with_sha256(
@@ -460,8 +514,8 @@ impl RepositoryClient {
             };
         }
         let network = self.network()?;
-        let download = self.get(network, repo, url);
-        let sha256 = self.get(network, repo, repository_url(repo, &checksum)?);
+        let download = self.get(network, repo, url)?;
+        let sha256 = self.get(network, repo, repository_url(repo, &checksum)?)?;
         let (file, bytes) = network
             .runtime
             .block_on(async { tokio::join!(network.file(download), network.bytes(sha256)) });
@@ -959,10 +1013,6 @@ impl RepositoryClient {
     ///
     /// # Errors
     /// Returns missing artifacts, missing checksums, mismatches, or I/O errors.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "artifact verification and cache publication share one ordered flow"
-    )]
     pub fn artifact(
         &self,
         c: &ArtifactCoord,
@@ -1004,60 +1054,52 @@ impl RepositoryClient {
                 .local_repository
                 .as_ref()
                 .map(|p| p.join(&path))
-                .filter(|p| p.is_file());
-            let local_data = local
-                .filter(|_| !mutable || self.offline)
-                .and_then(|local| {
-                    let checksum =
-                        |ext: &str| fs::read(format!("{}.{}", local.display(), ext)).ok();
-                    let sha256 = checksum("sha256");
-                    let sha1 = if sha256.is_none() {
-                        checksum("sha1")
-                    } else {
-                        None
+                .filter(|p| p.is_file())
+                .filter(|_| !mutable || self.offline);
+            let local_checksum = local
+                .as_ref()
+                .and_then(|local| read_local_checksum(local, self.allow_sha1));
+            let (mut file, sidecar) = match (local, local_checksum) {
+                (Some(local), Some(LocalChecksum::Sha256(sum))) => {
+                    (fs::File::open(local)?, LocalChecksum::Sha256(sum))
+                }
+                (Some(local), Some(LocalChecksum::Sha1(sum))) => {
+                    (fs::File::open(local)?, LocalChecksum::Sha1(sum))
+                }
+                (local, _) => {
+                    let Some((file, sha256)) = self.download_with_sha256(repo, &path)? else {
+                        if local.is_some() {
+                            return Err(MavenError::Invalid(format!(
+                                "no SHA-256 checksum for {c}"
+                            )));
+                        }
+                        continue;
                     };
-                    if sha256.is_some() || sha1.is_some() {
-                        Some((local, sha256, sha1))
-                    } else {
-                        None
+                    match sha256 {
+                        Some(sum) => (file, LocalChecksum::Sha256(sum)),
+                        None if self.allow_sha1 => {
+                            let Some(sum) = self.read_url(repo, &format!("{path}.sha1"))? else {
+                                return Err(MavenError::Invalid(format!("no checksum for {c}")));
+                            };
+                            (file, LocalChecksum::Sha1(sum))
+                        }
+                        None => {
+                            return Err(MavenError::Invalid(format!(
+                                "no SHA-256 checksum for {c}"
+                            )));
+                        }
                     }
-                });
-            let (mut file, sha256, sha1) = if let Some((local, sha256, sha1)) = local_data {
-                (fs::File::open(local)?, sha256, sha1)
-            } else {
-                let Some((file, sha256)) = self.download_with_sha256(repo, &path)? else {
-                    continue;
-                };
-                let sha1 = if sha256.is_none() {
-                    self.read_url(repo, &format!("{path}.sha1"))?
-                } else {
-                    None
-                };
-                (file, sha256, sha1)
+                }
             };
-            let expected = if let Some(sum) = sha256 {
-                Some(
+            let expected = match sidecar {
+                LocalChecksum::Sha256(sum) => Some(
                     Sha256Digest::from_str(checksum(&sum)?)
                         .map_err(|e| MavenError::Invalid(e.to_string()))?,
-                )
-            } else if let Some(sum) = sha1 {
-                let mut hash = sha1::Sha1::new();
-                let mut buffer = [0u8; 16384];
-                loop {
-                    let n = file.read(&mut buffer)?;
-                    if n == 0 {
-                        break;
-                    }
-                    hash.update(&buffer[..n]);
+                ),
+                LocalChecksum::Sha1(sum) => {
+                    verify_sha1(&mut file, &sum, c)?;
+                    None
                 }
-                file.seek(SeekFrom::Start(0))?;
-                let actual = format!("{:x}", hash.finalize());
-                if !actual.eq_ignore_ascii_case(checksum(&sum)?) {
-                    return Err(MavenError::Invalid(format!("SHA-1 mismatch for {c}")));
-                }
-                None
-            } else {
-                return Err(MavenError::Invalid(format!("no checksum for {c}")));
             };
             let size = file.metadata()?.len();
             let digest = store.put_jar_reader(file, expected)?;
@@ -1083,7 +1125,7 @@ mod tests {
     use super::*;
     use crate::Credentials;
     use std::{
-        io::ErrorKind,
+        io::{ErrorKind, Read},
         net::{TcpListener, TcpStream},
         thread,
         time::Instant,
@@ -1109,6 +1151,7 @@ mod tests {
             read_timeout: READ_TIMEOUT,
             network: OnceLock::new(),
             refreshed: Mutex::new(HashSet::new()),
+            allow_sha1: false,
         }
     }
 
@@ -1275,5 +1318,117 @@ mod tests {
             .join()
             .expect("server thread panicked")
             .expect("server I/O");
+    }
+
+    #[test]
+    fn token_credentials_take_precedence_over_basic_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind repository server");
+        let source = listener.local_addr().expect("source address");
+        let server = thread::spawn(move || -> io::Result<()> {
+            let mut stream = accept_before(&listener, SERVER_TIMEOUT)?;
+            let headers = read_request_headers(&mut stream)?;
+            let lower = headers.to_ascii_lowercase();
+            assert!(
+                lower.contains("authorization: bearer secret-token"),
+                "missing bearer token in {headers:?}"
+            );
+            assert!(
+                !lower.contains("authorization: basic "),
+                "basic credentials must not replace token auth in {headers:?}"
+            );
+            let body = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>";
+            write_response(
+                &mut stream,
+                &format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        });
+        let dir = tempfile::tempdir().expect("temporary cache");
+        let mut settings = Settings::default();
+        settings.servers.insert(
+            "private".into(),
+            Credentials {
+                username: Some("user".into()),
+                password: Some("password".into()),
+                token: Some("secret-token".into()),
+            },
+        );
+        let client = RepositoryClient {
+            repos: vec![Repository {
+                id: "private".into(),
+                url: format!("http://{source}"),
+                releases: true,
+                snapshots: false,
+            }],
+            cache: dir.path().to_path_buf(),
+            settings,
+            offline: false,
+            read_timeout: READ_TIMEOUT,
+            network: OnceLock::new(),
+            refreshed: Mutex::new(HashSet::new()),
+            allow_sha1: false,
+        };
+        let coord: ArtifactCoord = "g:a:1".parse().expect("coordinate");
+        let pom = client.pom(&coord).expect("token request must succeed");
+        assert_eq!(pom.artifact, "a");
+        server
+            .join()
+            .expect("server thread panicked")
+            .expect("server I/O");
+    }
+
+    #[test]
+    fn legacy_sha1_opt_in_verifies_and_rejects_mismatch() -> io::Result<()> {
+        use sha1::Digest as _;
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        let folder = repo.join("g/a/1");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("a-1.jar"), b"content")?;
+        fs::write(
+            folder.join("a-1.jar.sha1"),
+            format!("{:x}", sha1::Sha1::digest(b"content")),
+        )?;
+        let client = RepositoryClient {
+            repos: vec![Repository {
+                id: "fixture".into(),
+                url: format!("file://{}", repo.display()),
+                releases: true,
+                snapshots: false,
+            }],
+            cache: dir.path().join("cache"),
+            settings: Settings::default(),
+            offline: false,
+            read_timeout: READ_TIMEOUT,
+            network: OnceLock::new(),
+            refreshed: Mutex::new(HashSet::new()),
+            allow_sha1: false,
+        }
+        .allow_legacy_sha1();
+        let artifact = client
+            .artifact(
+                &"g:a:1".parse().expect("coordinate"),
+                &ArtifactFileSpec::default(),
+            )
+            .expect("valid SHA-1 is accepted with explicit opt-in");
+        assert_eq!(fs::read(&artifact.path)?, b"content");
+
+        let mismatch = repo.join("g/b/1");
+        fs::create_dir_all(&mismatch)?;
+        fs::write(mismatch.join("b-1.jar"), b"other")?;
+        fs::write(mismatch.join("b-1.jar.sha1"), "0".repeat(40))?;
+        let error = client
+            .artifact(
+                &"g:b:1".parse().expect("coordinate"),
+                &ArtifactFileSpec::default(),
+            )
+            .expect_err("SHA-1 mismatch must fail even with opt-in");
+        assert!(
+            matches!(&error, MavenError::Invalid(message) if message.contains("SHA-1 mismatch")),
+            "unexpected error: {error:?}"
+        );
+        Ok(())
     }
 }
