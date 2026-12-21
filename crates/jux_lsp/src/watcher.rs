@@ -233,17 +233,27 @@ pub(crate) struct Reload {
 impl Reload {
     pub(crate) fn new(config: &ServerConfig, loader: Arc<dyn WorkspaceLoader>) -> Self {
         let (events, changes) = unbounded::<WatchEvent>();
+        let cache = normalize(&config.cache);
         let (watch, watch_error) =
             match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 let Ok(event) = event else { return };
                 if event.kind.is_access() {
                     return;
                 }
-                if event.paths.iter().any(|path| build_file(path)) {
+                // Server cache writes (including materialized external sources) are
+                // internal bookkeeping even when the cache lives inside the workspace.
+                let paths: Vec<_> = event
+                    .paths
+                    .into_iter()
+                    .filter(|path| !normalize(path).starts_with(&cache))
+                    .collect();
+                if paths.is_empty() {
+                    return;
+                }
+                if paths.iter().any(|path| build_file(path)) {
                     let _ = events.send(WatchEvent::BuildFile);
                 }
-                let java: Vec<_> = event
-                    .paths
+                let java: Vec<_> = paths
                     .into_iter()
                     .filter(|path| java_source_file(path) || !path.exists())
                     .collect();
