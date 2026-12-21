@@ -535,10 +535,15 @@ impl MainLoop {
                 false,
                 move |session| {
                     let _span = jux_base::trace::span("lsp", "index_warmup");
-                    let mut cached = binary.lock().expect("binary index cache lock poisoned");
+                    // Cancellation unwinds through queries; keep the lock outside that scope.
+                    let cached = binary
+                        .lock()
+                        .expect("binary index cache lock poisoned")
+                        .clone();
                     let (index, rebuilt) = Index::build_with_binary(session, cached.as_deref());
                     if let Some(rebuilt) = rebuilt {
-                        *cached = Some(Arc::new(rebuilt));
+                        *binary.lock().expect("binary index cache lock poisoned") =
+                            Some(Arc::new(rebuilt));
                     }
                     Output::Warm(index)
                 },
