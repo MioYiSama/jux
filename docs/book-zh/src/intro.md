@@ -33,6 +33,7 @@ jux 提供 21 个顶层子命令：
 - 日常开发：[格式化与 Lint 检查](guides/formatting-and-linting.md)、[构建与测试](guides/build-and-test.md)、[单文件脚本](guides/scripts.md)、[LSP 与编辑器](guides/lsp-and-editors.md)、[性能剖析与 jux explain](guides/profiling-and-explain.md)。
 - 存量项目：[从 Maven 迁移](migration/from-maven.md)、[Gradle 互操作](migration/gradle-interop.md)、[从 Checkstyle 与 EditorConfig 迁移](migration/from-checkstyle.md)。
 - 协议与契约：[CLI 参考](reference/cli.md)、[`jux.toml` v1 规范](reference/jux-toml-v1.md)、[`jux.lock` v1 规范](reference/jux-lock-v1.md)、[`jux-project.json` v1 规范](reference/jux-project-json-v1.md)。
+- AI 编程 Agent：运行 `npx skills add https://github.com/MioYiSama/jux --skill jux` 安装官方英文 `jux` Skill（源码位于 [`skills/jux/`](https://github.com/MioYiSama/jux/tree/main/skills/jux)）。
 
 ## 版本与兼容性
 

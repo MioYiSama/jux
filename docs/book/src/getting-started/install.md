@@ -134,6 +134,16 @@ Override environment variables:
 
 See the environment variables table in the [CLI Reference](../reference/cli.md) for details.
 
+## Install the Agent Skill
+
+To teach AI coding agents how to use `jux` (CLI flags, `jux.toml` v1 schema, lint rules, single-file scripts, migrations, and diagnostics), install the official English skill:
+
+```sh
+npx skills add https://github.com/MioYiSama/jux --skill jux
+```
+
+The skill files live in [`skills/jux/`](https://github.com/MioYiSama/jux/tree/main/skills/jux) in the repository.
+
 ## Upgrade and Uninstall
 
 - **Upgrade**: Re-run the install script, or replace the existing `jux` binary with the newer version. If a project declares `toolchain.jux` in `jux.toml`, manifest parsing checks whether the current `jux` version satisfies the constraint; if not, it fails with a clear error prompting you to upgrade jux.

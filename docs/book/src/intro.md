@@ -33,6 +33,7 @@ See the [CLI Reference](reference/cli.md) for flags and exit codes for every com
 - Day-to-day development: [Formatting and Linting](guides/formatting-and-linting.md), [Building and Testing](guides/build-and-test.md), [Single-File Scripts](guides/scripts.md), [LSP and Editors](guides/lsp-and-editors.md), and [Profiling and `jux explain`](guides/profiling-and-explain.md).
 - Existing projects: [Migrating from Maven](migration/from-maven.md), [Gradle Interop](migration/gradle-interop.md), and [Migrating from Checkstyle and EditorConfig](migration/from-checkstyle.md).
 - Specifications: [CLI Reference](reference/cli.md), [`jux.toml` v1 Specification](reference/jux-toml-v1.md), [`jux.lock` v1 Specification](reference/jux-lock-v1.md), and [`jux-project.json` v1 Specification](reference/jux-project-json-v1.md).
+- AI coding agents: install the official `jux` skill with `npx skills add https://github.com/MioYiSama/jux --skill jux` (source in [`skills/jux/`](https://github.com/MioYiSama/jux/tree/main/skills/jux)).
 
 ## Versions and Compatibility
 

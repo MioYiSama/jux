@@ -298,6 +298,18 @@ Put `jux` on your `PATH` and install the extension for your editor:
 
 ---
 
+## Use with AI Agents
+
+Install the official English `jux` skill so coding agents know `jux` commands, `jux.toml` v1 rules, lint categories, migration steps, and single-file script syntax:
+
+```sh
+npx skills add https://github.com/MioYiSama/jux --skill jux
+```
+
+The skill source lives in [`skills/jux/`](skills/jux/SKILL.md) with on-demand reference guides for the CLI, manifest schema, lint rules, migration/interop, and diagnostics.
+
+---
+
 ## Learn More
 
 - **[Documentation Site](https://jux.mioyi.net/)** — full step-by-step guides and reference (English & [中文](https://jux.mioyi.net/zh/))

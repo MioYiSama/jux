@@ -134,6 +134,16 @@ jux 遵循操作系统的用户目录约定，也可以用环境变量整体重�
 
 详见 [CLI 参考](../reference/cli.md) 中的环境变量表。
 
+## 安装 Agent Skill
+
+如需让 AI 编程 Agent 掌握 `jux` 的用法（CLI 参数、`jux.toml` v1 规范、Lint 规则、单文件脚本、迁移与诊断），可以安装官方英文 Skill：
+
+```sh
+npx skills add https://github.com/MioYiSama/jux --skill jux
+```
+
+Skill 源码位于仓库的 [`skills/jux/`](https://github.com/MioYiSama/jux/tree/main/skills/jux) 目录。
+
 ## 升级与卸载
 
 - **升级**：重新运行安装脚本，或用新版本的二进制替换现有 `jux`。项目若在 `jux.toml` 中声明了 `toolchain.jux`，清单解析阶段会检查当前 `jux` 版本是否满足约束；不满足时会明确报错，提示升级 jux。
