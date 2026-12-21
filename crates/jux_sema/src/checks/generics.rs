@@ -2,7 +2,7 @@
 
 use super::{Check, has, incompatible_return, simple};
 use jux_augment::class_members;
-use jux_db::file_decl_shape;
+use jux_db::{file_decl_shape, file_source_map};
 use jux_hir::{bytecode_class_data, resolve_class, resolve_class_at, resolve_in_class};
 use jux_stub::{TypeDeclShape, TypeKind};
 use jux_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
@@ -20,6 +20,114 @@ fn class_name(node: &SyntaxNode) -> String {
         .collect::<Vec<_>>()
         .join(".")
 }
+fn type_node(node: &SyntaxNode) -> Option<SyntaxNode> {
+    match node.kind() {
+        K::ClassType | K::ArrayType | K::PrimitiveType | K::WildcardType => Some(node.clone()),
+        _ => node.children().find_map(|n| type_node(&n)),
+    }
+}
+fn type_text(node: &SyntaxNode) -> String {
+    if node.kind() == K::WildcardType {
+        let bound = node
+            .children()
+            .find(|n| matches!(n.kind(), K::ClassType | K::ArrayType))
+            .map(|n| type_text(&n));
+        if node.child_tokens().any(|t| t.kind() == K::ExtendsKw) {
+            return bound.map_or_else(|| "?".to_owned(), |b| format!("? extends {b}"));
+        }
+        if node.child_tokens().any(|t| t.kind() == K::SuperKw) {
+            return bound.map_or_else(|| "?".to_owned(), |b| format!("? super {b}"));
+        }
+        return "?".to_owned();
+    }
+    node.to_full_string()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+fn type_base_name(node: &SyntaxNode) -> String {
+    if node.kind() == K::ClassType {
+        return class_name(node);
+    }
+    node.descendants()
+        .find(|n| n.kind() == K::ClassType)
+        .map_or_else(String::new, |n| class_name(&n))
+}
+fn builtin_subtype(from: &str, to: &str) -> bool {
+    let (from, to) = (simple(from), simple(to));
+    if from == to || to == "Object" {
+        return true;
+    }
+    match to {
+        "Throwable" => matches!(
+            from,
+            "Exception"
+                | "RuntimeException"
+                | "Error"
+                | "IOException"
+                | "FileNotFoundException"
+                | "EOFException"
+                | "SQLException"
+                | "InterruptedException"
+                | "ReflectiveOperationException"
+                | "ClassNotFoundException"
+                | "NoSuchMethodException"
+                | "NoSuchFieldException"
+                | "IllegalAccessException"
+                | "InstantiationException"
+                | "IllegalArgumentException"
+                | "IllegalStateException"
+                | "NullPointerException"
+                | "IndexOutOfBoundsException"
+                | "ClassCastException"
+                | "ArithmeticException"
+                | "NumberFormatException"
+                | "UnsupportedOperationException"
+                | "AssertionError"
+        ),
+        "Exception" => matches!(
+            from,
+            "RuntimeException"
+                | "IOException"
+                | "FileNotFoundException"
+                | "EOFException"
+                | "SQLException"
+                | "InterruptedException"
+                | "ReflectiveOperationException"
+                | "ClassNotFoundException"
+                | "NoSuchMethodException"
+                | "NoSuchFieldException"
+                | "IllegalAccessException"
+                | "InstantiationException"
+                | "IllegalArgumentException"
+                | "IllegalStateException"
+                | "NullPointerException"
+                | "IndexOutOfBoundsException"
+                | "ClassCastException"
+                | "ArithmeticException"
+                | "NumberFormatException"
+                | "UnsupportedOperationException"
+        ),
+        "RuntimeException" => matches!(
+            from,
+            "IllegalArgumentException"
+                | "IllegalStateException"
+                | "NullPointerException"
+                | "IndexOutOfBoundsException"
+                | "ClassCastException"
+                | "ArithmeticException"
+                | "NumberFormatException"
+                | "UnsupportedOperationException"
+        ),
+        "Error" => matches!(from, "AssertionError"),
+        "Number" => matches!(
+            from,
+            "Byte" | "Short" | "Integer" | "Long" | "Float" | "Double"
+        ),
+        _ => false,
+    }
+}
+
 fn local_type(node: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
     node.ancestors()
         .filter(|n| n.kind() == K::Block)
@@ -59,7 +167,7 @@ fn local_bound_mismatch(
             bound
                 .children()
                 .filter(|n| n.kind() == K::ClassType)
-                .any(|ty| check.incompatible_bound(context, &class_name(&ty), actual))
+                .any(|ty| check.incompatible_bound(Some(context), &class_name(&ty), actual))
         })
 }
 
@@ -1632,7 +1740,7 @@ impl Check<'_> {
                 {
                     continue;
                 }
-                if self.incompatible_bound(class, bound, "String") {
+                if self.incompatible_bound(Some(class), bound, "String") {
                     self.emit(
                         "semantic/diamond-inference-bound",
                         format!("constructor argument cannot satisfy {bound}"),
@@ -1657,20 +1765,20 @@ impl Check<'_> {
             } else {
                 None
             };
-            let Some(actual) = actual else { continue };
-            if actual.descendants().any(|n| n.kind() == K::TypeArgList) {
+            let actual_text = type_text(&actual);
+            if actual_text == "?" {
                 continue;
             }
-            let name = class_name(&actual);
-            if parameter_in_scope(arg, &name) {
+            let base_name = type_base_name(&actual);
+            if parameter_in_scope(arg, &base_name) {
                 continue;
             }
-            if wildcard_extends && !self.definitely_final(&name) {
+            if wildcard_extends && !self.definitely_final(&base_name) {
                 if self.dependent_capture_conflict(class, param, arguments, &actual) {
                     self.emit(
                         "semantic/type-argument-bound",
                         format!(
-                            "type argument {name} does not satisfy its dependent capture bound"
+                            "type argument {base_name} does not satisfy its dependent capture bound"
                         ),
                         arg.text_range(),
                     );
@@ -1680,31 +1788,40 @@ impl Check<'_> {
             let Some((_, bounds)) = param.split_once(" extends ") else {
                 continue;
             };
+            let scope = self.enclosing_class_id(arg).or(Some(class));
             for bound in bounds.split('&').map(str::trim) {
                 let substituted = decl
                     .type_params
                     .iter()
                     .position(|p| p.split_whitespace().next() == Some(bound));
                 let bound = if let Some(index) = substituted {
-                    let Some(value) = arguments.get(index).filter(|n| n.kind() == K::ClassType)
-                    else {
+                    let Some(value) = arguments.get(index) else {
                         continue;
                     };
-                    let name = class_name(value);
-                    if parameter_in_scope(value, &name) {
+                    let Some(value) = type_node(value) else {
+                        continue;
+                    };
+                    if value.kind() == K::WildcardType
+                        && !value.child_tokens().any(|t| t.kind() == K::ExtendsKw)
+                    {
                         continue;
                     }
-                    name
+                    let text = type_text(&value);
+                    let name = type_base_name(&value);
+                    if parameter_in_scope(&value, &name) {
+                        continue;
+                    }
+                    match text.strip_prefix("? extends ") {
+                        Some(inner) => inner.trim().to_owned(),
+                        None => text,
+                    }
                 } else {
                     bound.to_owned()
                 };
-                if self.incompatible_bound(class, &bound, &name)
-                    || resolve_class_at(self.db, self.file, &actual)
-                        .is_some_and(|id| self.unrelated_root_class(id, &bound))
-                {
+                if self.incompatible_bound(scope, &bound, &actual_text) {
                     self.emit(
                         "semantic/type-argument-bound",
-                        format!("type argument {name} does not satisfy {bound}"),
+                        format!("type argument {actual_text} does not satisfy {bound}"),
                         arg.text_range(),
                     );
                     break;
@@ -1811,45 +1928,16 @@ impl Check<'_> {
         if decl.kind != TypeKind::Class || !decl.extends.is_empty() {
             return false;
         }
-        if let Some(target) = resolve_in_class(self.db, actual, bound) {
-            return target != actual && class_members(self.db, target).kind == TypeKind::Class;
-        }
-        if matches!(bound, "Object" | "java.lang.Object") {
+        if !self.type_known(scope, bound) || !self.type_known(scope, actual) {
             return false;
         }
-        if let Some(target) = self.binary_type(bound) {
-            return target.kind == TypeKind::Class;
+        if simple(bound) == "Object" && !bound.contains('<') {
+            return false;
         }
-        matches!(
-            bound,
-            "Number" | "java.lang.Number" | "String" | "java.lang.String"
-        )
-    }
-
-    fn incompatible_bound(&self, class: jux_hir::ClassId, bound: &str, actual: &str) -> bool {
-        let builtin_name = |name: &str| {
-            matches!(
-                name,
-                "Object"
-                    | "String"
-                    | "Number"
-                    | "Integer"
-                    | "Double"
-                    | "Long"
-                    | "Boolean"
-                    | "Character"
-                    | "Byte"
-                    | "Short"
-                    | "Float"
-            )
+        let Some(scope) = scope else {
+            return false;
         };
-        if [bound, actual]
-            .iter()
-            .any(|name| builtin_name(name) && resolve_class(self.db, self.file, name).is_some())
-        {
-            return false;
-        }
-        incompatible_return(self.db, class, class, bound, actual)
+        !self.known_subtype(scope, actual, bound)
     }
 
     fn definitely_final(&self, name: &str) -> bool {

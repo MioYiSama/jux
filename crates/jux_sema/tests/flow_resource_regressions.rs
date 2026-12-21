@@ -93,3 +93,20 @@ fn switch_initializer_does_not_assign_its_field_early() {
         "type/reassigned-final-field",
     );
 }
+
+#[test]
+fn inferred_var_resources_inherited_fields_and_clause_bindings() {
+    pass(
+        "class R implements AutoCloseable { public void close() {} } class C { R make(){return null;} void f(){ try (var r = make()) {} } }",
+    );
+    pass(
+        "class R implements AutoCloseable { public void close() {} } class Base { final R x = new R(); } class C extends Base { void f(){ try (R x = new R()) {} finally { x.close(); } } }",
+    );
+    pass(
+        "class R implements AutoCloseable { public void close() {} } class C { void f(){ try (R x = new R()) {} catch (Exception e) { R x = new R(); x.close(); } } }",
+    );
+    error(
+        "class C { void f(){ try (var x = «new Object()») {} } }",
+        "type/not-auto-closeable",
+    );
+}

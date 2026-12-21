@@ -295,3 +295,43 @@ fn jvm_dimension_limit() {
         "semantic/array-dimension-limit",
     );
 }
+
+#[test]
+fn generic_bounds_resolve_actual_types_and_parameterized_names() {
+    pass(
+        "class Box<T extends Number> {} class C { Box<Integer> a; Box<java.lang.Integer> b; Box<? extends Integer> c; Box<?> d; }",
+    );
+    pass(
+        "interface Collection<T> {} interface List<T> extends Collection<T> {} class Box<T extends Collection> {} class C { Box<List<String>> b; }",
+    );
+    pass("class Box<T extends Object> {} class C { Box<Number[]> a; Box<String[]> b; }");
+    error(
+        "class Box<T extends Number> {} class C { Box<«String»> b; }",
+        "semantic/type-argument-bound",
+    );
+    error(
+        "class Box<T extends Number> {} class C { Box<«Number[]»> b; }",
+        "semantic/type-argument-bound",
+    );
+    error(
+        "interface Collection<T> {} class Other {} class Box<T extends Collection> {} class C { Box<«Other»> b; }",
+        "semantic/type-argument-bound",
+    );
+}
+
+#[test]
+fn invalid_generic_bound_is_reported_once() {
+    use jux_sema::{AnalysisHost, CompilationView};
+    use std::sync::Arc;
+    let source = "class Box<T extends Number> {} class C { Box<String> b; }";
+    let mut host = AnalysisHost::default();
+    let module = host.add_module(CompilationView::default());
+    let file = host.add_file(module, "Example.java".into(), Arc::from(source));
+    let report = host.snapshot().session().check_file(file);
+    let count = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code.as_str() == "semantic/type-argument-bound")
+        .count();
+    assert_eq!(count, 1, "{:?}", report.diagnostics);
+}

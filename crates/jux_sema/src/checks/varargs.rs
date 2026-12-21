@@ -28,6 +28,57 @@ fn non_reifiable(ty: &SyntaxNode, context: &SyntaxNode) -> bool {
     parameter_in_scope(context, name)
 }
 
+fn annotation_named(annotation: &SyntaxNode, wanted: &str) -> bool {
+    super::annotation_use::name(annotation)
+        .is_some_and(|name| name == wanted || name.ends_with(&format!(".{wanted}")))
+}
+
+fn annotation_text_named(text: &str, wanted: &str) -> bool {
+    let head = text
+        .trim()
+        .trim_start_matches('@')
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim();
+    head == wanted || head.ends_with(&format!(".{wanted}"))
+}
+
+fn literal_value(token: &SyntaxToken) -> String {
+    let raw = token.text();
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut value = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            value.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => value.push('\n'),
+            Some('t') => value.push('\t'),
+            Some('r') => value.push('\r'),
+            Some('b') => value.push('\u{8}'),
+            Some('f') => value.push('\u{c}'),
+            Some('s') => value.push(' '),
+            Some('"') => value.push('"'),
+            Some('\'') => value.push('\''),
+            Some('\\') => value.push('\\'),
+            Some(other) => value.push(other),
+            None => {}
+        }
+    }
+    value
+}
+
+fn suppression_matches(token: &SyntaxToken, category: &str) -> bool {
+    let value = literal_value(token);
+    value == category || value == "all"
+}
+
 fn suppressed(node: &SyntaxNode, category: &str) -> bool {
     node.ancestors().any(|owner| {
         owner
@@ -37,10 +88,12 @@ fn suppressed(node: &SyntaxNode, category: &str) -> bool {
                 mods.children()
                     .filter(|n| n.kind() == K::Annotation)
                     .any(|ann| {
-                        let text = ann.to_full_string();
-                        text.contains("SuppressWarnings")
-                            && (text.contains(&format!("\"{category}\""))
-                                || text.contains("\"all\""))
+                        annotation_named(&ann, "SuppressWarnings")
+                            && ann
+                                .descendants_with_tokens()
+                                .filter_map(jux_syntax::SyntaxElement::into_token)
+                                .filter(|t| t.kind() == K::StringLiteral)
+                                .any(|token| suppression_matches(&token, category))
                     })
             })
     })
@@ -52,8 +105,45 @@ fn safe_varargs(method: &SyntaxNode) -> bool {
         .filter(|n| n.kind() == K::Modifiers)
         .any(|mods| {
             mods.children()
-                .any(|n| n.kind() == K::Annotation && n.to_full_string().contains("SafeVarargs"))
+                .any(|n| n.kind() == K::Annotation && annotation_named(&n, "SafeVarargs"))
         })
+}
+
+fn shape_safe_varargs(method: &jux_stub::MethodDeclShape) -> bool {
+    method
+        .annotations
+        .iter()
+        .any(|annotation| annotation_text_named(annotation, "SafeVarargs"))
+}
+
+fn non_reifiable_text(ty: &str) -> bool {
+    let ty = ty.trim();
+    let Some(start) = ty.find('<') else {
+        return false;
+    };
+    let Some(end) = ty.rfind('>') else {
+        return false;
+    };
+    if end <= start {
+        return false;
+    }
+    let inner = &ty[start + 1..end];
+    let mut depth = 0_u32;
+    let mut last = 0;
+    let mut parts = Vec::new();
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[last..i].trim());
+                last = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[last..].trim());
+    parts.iter().any(|arg| *arg != "?")
 }
 
 fn raw_conversion(from: &str, to: &str) -> bool {
@@ -761,20 +851,20 @@ impl Check<'_> {
         }) else {
             return;
         };
-        let methods: Vec<_> = interface
-            .descendants()
-            .filter(|n| n.kind() == K::MethodDecl)
-            .collect();
-        if methods.len() != 1 {
+        if interface.kind != jux_stub::TypeKind::Interface {
             return;
         }
-        let Some(sam_params) = methods[0].children().find(|n| n.kind() == K::ParamList) else {
+        let mut methods = interface
+            .methods
+            .iter()
+            .filter(|method| !method.constructor);
+        let Some(sam) = methods.next() else {
             return;
         };
-        let sam: Vec<_> = sam_params
-            .children()
-            .filter(|n| n.kind() == K::Param)
-            .collect();
+        if methods.next().is_some() {
+            return;
+        }
+        let sam_len = sam.params.len();
         for reference in field.descendants().filter(|n| n.kind() == K::MethodRefExpr) {
             let Some(name) = reference.last_token() else {
                 continue;
@@ -788,48 +878,50 @@ impl Check<'_> {
             if !constructor && owner_name.trim() != "this" {
                 continue;
             }
-            let enclosing = field.ancestors().find(|n| n.kind() == K::ClassDecl);
-            let mut candidates = root.descendants().filter(|n| {
+            let target_class = if constructor {
+                scope
+                    .and_then(|class| resolve_in_class(self.db, class, owner_name.trim()))
+                    .or_else(|| resolve_class(self.db, self.file, owner_name.trim()))
+            } else {
+                scope
+            };
+            let Some(target_class) = target_class else {
+                continue;
+            };
+            let target_shape = class_members(self.db, target_class);
+            let mut candidates = target_shape.methods.iter().filter(|method| {
                 if constructor {
-                    n.kind() == K::ConstructorDecl
-                        && n.child_tokens()
-                            .any(|t| t.kind() == K::Ident && t.text() == owner_name.trim())
+                    method.constructor && method.name == owner_name.trim()
                 } else {
-                    n.kind() == K::MethodDecl
-                        && n.child_tokens()
-                            .any(|t| t.kind() == K::Ident && t.text() == name.text())
-                        && n.ancestors()
-                            .find(|a| a.kind() == K::ClassDecl)
-                            .as_ref()
-                            .map(SyntaxNode::text_range)
-                            == enclosing.as_ref().map(SyntaxNode::text_range)
+                    !method.constructor && method.name == name.text()
                 }
             });
             let Some(method) = candidates.next() else {
                 continue;
             };
-            if candidates.next().is_some() || safe_varargs(&method) {
+            if candidates.next().is_some() || shape_safe_varargs(method) {
                 continue;
             }
-            let Some(params) = method.children().find(|n| n.kind() == K::ParamList) else {
+            let Some(last) = method.params.last().filter(|param| param.varargs) else {
                 continue;
             };
-            let params: Vec<_> = params.children().filter(|n| n.kind() == K::Param).collect();
-            let Some(last) = params.last() else { continue };
-            if !last.child_tokens().any(|t| t.kind() == K::DotDotDot) {
+            let element = last.ty.trim().trim_end_matches("[]");
+            let base = element.split('<').next().unwrap_or(element).trim();
+            let generic_parameter = target_shape
+                .type_params
+                .iter()
+                .chain(&method.type_params)
+                .any(|param| param.split_whitespace().next() == Some(base));
+            if (!generic_parameter && !non_reifiable_text(&last.ty))
+                || sam_len < method.params.len().saturating_sub(1)
+            {
                 continue;
             }
-            let Some(element) = last.children().find(type_node) else {
-                continue;
-            };
-            if !non_reifiable(&element, last) || sam.len() < params.len().saturating_sub(1) {
-                continue;
-            }
-            if sam.len() == params.len()
+            if sam_len == method.params.len()
                 && sam
+                    .params
                     .last()
-                    .and_then(|p| p.children().find(type_node))
-                    .is_some_and(|t| t.kind() == K::ArrayType)
+                    .is_some_and(|param| param.ty.trim().ends_with("[]"))
             {
                 continue;
             }
@@ -841,7 +933,6 @@ impl Check<'_> {
             );
         }
     }
-
     fn varargs_escape(
         &mut self,
         method: &SyntaxNode,
@@ -904,42 +995,71 @@ impl Check<'_> {
         if owner.is_some_and(|n| suppressed(n, "unchecked")) || suppressed(call, "unchecked") {
             return;
         }
+        let Some(args) = call.children().find(|n| n.kind() == K::ArgList) else {
+            return;
+        };
+        let args: Vec<_> = args.children().collect();
+        if let Some((_, id)) = facts
+            .resolved_calls
+            .iter()
+            .find(|(range, _)| *range == call.text_range())
+        {
+            self.resolved_varargs_call(call, *id, &args, facts, base);
+            return;
+        }
+        if facts
+            .resolved_symbols
+            .iter()
+            .any(|(range, _)| *range == call.text_range())
+        {
+            return;
+        }
         let Some(callee) = call.children().find(|n| n.kind() == K::NameExpr) else {
             return;
         };
         let Some(name) = callee.first_token() else {
             return;
         };
-        let mut candidates = root.descendants().filter(|n| {
-            n.kind() == K::MethodDecl
-                && n.child_tokens()
-                    .any(|t| t.kind() == K::Ident && t.text() == name.text())
-        });
-        let Some(method) = candidates.next() else {
+        let candidates: Vec<_> = root
+            .descendants()
+            .filter(|n| {
+                if n.kind() != K::MethodDecl
+                    || !n
+                        .child_tokens()
+                        .any(|t| t.kind() == K::Ident && t.text() == name.text())
+                {
+                    return false;
+                }
+                let Some(params) = n.children().find(|p| p.kind() == K::ParamList) else {
+                    return false;
+                };
+                let params: Vec<_> = params.children().filter(|p| p.kind() == K::Param).collect();
+                params.last().is_some_and(|last| {
+                    last.child_tokens().any(|t| t.kind() == K::DotDotDot)
+                        && args.len() >= params.len().saturating_sub(1)
+                })
+            })
+            .collect();
+        let [method] = candidates.as_slice() else {
             return;
         };
-        if candidates.next().is_some() || safe_varargs(&method) {
+        if safe_varargs(method) {
             return;
         }
         let Some(params) = method.children().find(|n| n.kind() == K::ParamList) else {
             return;
         };
         let params: Vec<_> = params.children().filter(|n| n.kind() == K::Param).collect();
-        let Some(last) = params.last() else { return };
+        let Some(last) = params.last() else {
+            return;
+        };
         if !last.child_tokens().any(|t| t.kind() == K::DotDotDot) {
             return;
         }
         let Some(element) = last.children().find(type_node) else {
             return;
         };
-        let Some(args) = call.children().find(|n| n.kind() == K::ArgList) else {
-            return;
-        };
-        let args: Vec<_> = args.children().collect();
         let fixed = params.len() - 1;
-        if args.len() < fixed {
-            return;
-        }
         if args.len() == params.len()
             && inferred_type(facts, &args[fixed])
                 .is_some_and(|ty| ty.ends_with("[]") || ty == "null")
@@ -955,6 +1075,60 @@ impl Check<'_> {
                 .any(|ty| ty.contains('<') && !ty.ends_with("<?>"))
         } else {
             non_reifiable(&element, last)
+        };
+        if unsafe_array {
+            self.lint(
+                "unchecked",
+                "type/unchecked-generic-array-creation",
+                "unchecked generic array creation for variable arity invocation",
+                absolute(call.text_range(), base),
+            );
+        }
+    }
+
+    fn resolved_varargs_call(
+        &mut self,
+        call: &SyntaxNode,
+        id: MethodId,
+        args: &[SyntaxNode],
+        facts: &jux_types::BodyInferenceResult,
+        base: jux_base::Utf8Offset,
+    ) {
+        let class = id.class(self.db);
+        let shape = class_members(self.db, class);
+        let Some(method) = shape.methods.get(id.index(self.db) as usize) else {
+            return;
+        };
+        if method.constructor || shape_safe_varargs(method) {
+            return;
+        }
+        let Some(last) = method.params.last().filter(|param| param.varargs) else {
+            return;
+        };
+        let fixed = method.params.len() - 1;
+        if args.len() < fixed {
+            return;
+        }
+        if args.len() == method.params.len()
+            && inferred_type(facts, &args[fixed])
+                .is_some_and(|ty| ty.ends_with("[]") || ty == "null")
+        {
+            return;
+        }
+        let element = last.ty.trim().trim_end_matches("[]");
+        let base_name = element.split('<').next().unwrap_or(element).trim();
+        let generic_parameter = shape
+            .type_params
+            .iter()
+            .chain(&method.type_params)
+            .any(|param| param.split_whitespace().next() == Some(base_name));
+        let unsafe_array = if generic_parameter {
+            args[fixed..]
+                .iter()
+                .filter_map(|arg| inferred_type(facts, arg))
+                .any(|ty| ty.contains('<') && !ty.ends_with("<?>"))
+        } else {
+            non_reifiable_text(&last.ty)
         };
         if unsafe_array {
             self.lint(

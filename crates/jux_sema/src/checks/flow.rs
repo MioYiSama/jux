@@ -4,7 +4,7 @@ use super::{Check, has, ordinal, simple};
 use crate::absolute;
 use jux_augment::class_members;
 use jux_db::{SourceFile, file_decl_shape, file_source_map};
-use jux_hir::{BodyId, ClassId, lower_body_hir, resolve_class};
+use jux_hir::{BodyId, ClassId, lower_body_hir, resolve_class, resolve_in_class};
 use jux_stub::{TypeDeclShape, TypeKind};
 use jux_syntax::{SyntaxKind as K, SyntaxNode};
 use rustc_hash::FxHashSet;
@@ -1830,18 +1830,137 @@ impl Check<'_> {
         }
     }
 
-    fn resource_type(&self, name: &str, parameters: &[String]) -> Option<bool> {
-        let name = name.trim().split('<').next()?.trim();
+    fn class_field(&self, class: ClassId, name: &str) -> Option<(String, bool)> {
+        enum Node {
+            Source(ClassId),
+            Binary(std::sync::Arc<TypeDeclShape>),
+        }
+        let db = self.db;
+        let mut stack = vec![Node::Source(class)];
+        let mut seen_sources = FxHashSet::default();
+        let mut seen_binary = FxHashSet::default();
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Source(id) => {
+                    if !seen_sources.insert(id) {
+                        continue;
+                    }
+                    let shape = class_members(db, id);
+                    if let Some(field) = shape.fields.iter().find(|field| field.name == name) {
+                        return Some((field.ty.clone(), has(&field.modifiers, "final")));
+                    }
+                    for parent in shape.extends.iter().chain(&shape.implements) {
+                        let raw = raw_type_name(parent);
+                        if let Some(parent) = resolve_in_class(db, id, &raw) {
+                            stack.push(Node::Source(parent));
+                        } else if let Some(parent) = self.exception_binary_type(id.file(db), &raw) {
+                            stack.push(Node::Binary(parent));
+                        }
+                    }
+                }
+                Node::Binary(shape) => {
+                    let key = std::sync::Arc::as_ptr(&shape) as usize;
+                    if !seen_binary.insert(key) {
+                        continue;
+                    }
+                    if let Some(field) = shape.fields.iter().find(|field| field.name == name) {
+                        return Some((field.ty.clone(), has(&field.modifiers, "final")));
+                    }
+                    for parent in shape.extends.iter().chain(&shape.implements) {
+                        let raw = raw_type_name(parent);
+                        if let Some(parent) = self.exception_binary_type(self.file, &raw) {
+                            stack.push(Node::Binary(parent));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn class_has_field(&self, class: Option<ClassId>, owner: &TypeDeclShape, name: &str) -> bool {
+        if let Some(class) = class
+            && self.class_field(class, name).is_some()
+        {
+            return true;
+        }
+        owner.fields.iter().any(|field| field.name == name)
+    }
+
+    fn source_resource_type(&self, class: ClassId) -> Option<bool> {
+        enum Node {
+            Source(ClassId),
+            Binary(std::sync::Arc<TypeDeclShape>),
+        }
+        let db = self.db;
+        let mut stack = vec![Node::Source(class)];
+        let mut seen_sources = FxHashSet::default();
+        let mut seen_binary = FxHashSet::default();
+        let mut unknown = false;
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Source(id) => {
+                    if !seen_sources.insert(id) {
+                        continue;
+                    }
+                    let shape = class_members(db, id);
+                    for parent in shape.extends.iter().chain(&shape.implements) {
+                        let raw = raw_type_name(parent);
+                        if let Some(parent) = resolve_in_class(db, id, &raw) {
+                            stack.push(Node::Source(parent));
+                        } else if let Some(parent) = self.exception_binary_type(id.file(db), &raw) {
+                            stack.push(Node::Binary(parent));
+                        } else if is_closeable_name(&raw) {
+                            return Some(true);
+                        } else if !known_non_resource(&raw) {
+                            unknown = true;
+                        }
+                    }
+                }
+                Node::Binary(shape) => {
+                    if matches!(shape.name.as_str(), "AutoCloseable" | "Closeable") {
+                        return Some(true);
+                    }
+                    let key = std::sync::Arc::as_ptr(&shape) as usize;
+                    if !seen_binary.insert(key) {
+                        continue;
+                    }
+                    for parent in shape.extends.iter().chain(&shape.implements) {
+                        let raw = raw_type_name(parent);
+                        if let Some(parent) = self.exception_binary_type(self.file, &raw) {
+                            stack.push(Node::Binary(parent));
+                        } else if is_closeable_name(&raw) {
+                            return Some(true);
+                        } else if !known_non_resource(&raw) {
+                            unknown = true;
+                        }
+                    }
+                }
+            }
+        }
+        (!unknown).then_some(false)
+    }
+
+    fn resource_type(
+        &self,
+        name: &str,
+        parameters: &[String],
+        context: Option<ClassId>,
+    ) -> Option<bool> {
+        let raw = raw_type_name(name);
+        if raw.is_empty() {
+            return None;
+        }
         if let Some(parameter) = parameters
             .iter()
-            .find(|p| p.split_whitespace().next() == Some(name))
+            .find(|p| p.split_whitespace().next() == Some(raw.as_str()))
         {
             let Some((_, bounds)) = parameter.split_once("extends") else {
                 return Some(false);
             };
             let mut unknown = false;
             for bound in bounds.split('&') {
-                match self.resource_type(bound, &[]) {
+                match self.resource_type(bound, &[], context) {
                     Some(true) => return Some(true),
                     None => unknown = true,
                     Some(false) => {}
@@ -1860,29 +1979,40 @@ impl Check<'_> {
                 | "float" | "char" | "byte" | "short" => continue,
                 _ => {}
             }
-            let class = context
-                .and_then(|id| jux_hir::resolve_in_class(self.db, id, raw))
-                .or_else(|| self.exception_class(file, raw));
-            let Some(class) = class else {
-                unknown = true;
-                continue;
-            };
-            if !visited.insert(class) {
-                continue;
+            let mut stack = vec![binary];
+            let mut seen = FxHashSet::default();
+            let mut unknown = false;
+            while let Some(shape) = stack.pop() {
+                let key = std::sync::Arc::as_ptr(&shape) as usize;
+                if !seen.insert(key) {
+                    continue;
+                }
+                for parent in shape.extends.iter().chain(&shape.implements) {
+                    let raw = raw_type_name(parent);
+                    if let Some(parent) = self.exception_binary_type(self.file, &raw) {
+                        stack.push(parent);
+                    } else if is_closeable_name(&raw) {
+                        return Some(true);
+                    } else if !known_non_resource(&raw) {
+                        unknown = true;
+                    }
+                }
             }
-            let shape = class_members(self.db, class);
-            for parent in shape.extends.iter().chain(&shape.implements) {
-                stack.push((class.file(self.db), parent.clone(), Some(class)));
-            }
+            return (!unknown).then_some(false);
         }
-        (!unknown).then_some(false)
+        None
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resource checks thread body inference and declaration context"
+    )]
     fn check_resource_expression(
         &mut self,
         root: &SyntaxNode,
         resource: &SyntaxNode,
         owner: &TypeDeclShape,
+        class: Option<ClassId>,
         method: &jux_stub::MethodDeclShape,
         facts: &jux_types::BodyInferenceResult,
         base: jux_base::Utf8Offset,
@@ -1944,11 +2074,17 @@ impl Check<'_> {
                     .as_ref()
                     .is_some_and(|d| d.children().next().is_none()),
             );
-            let nonfinal_field = owner
-                .fields
-                .iter()
-                .find(|f| f.name == name.text())
-                .is_some_and(|f| !has(&f.modifiers, "final"))
+            let field_final = class
+                .and_then(|class| self.class_field(class, name.text()))
+                .map(|(_, final_flag)| final_flag)
+                .or_else(|| {
+                    owner
+                        .fields
+                        .iter()
+                        .find(|f| f.name == name.text())
+                        .map(|f| has(&f.modifiers, "final"))
+                });
+            let nonfinal_field = field_final == Some(false)
                 && declaration.is_none()
                 && !method.params.iter().any(|p| p.name == name.text());
             if mutations > permitted || nonfinal_field {
@@ -1969,21 +2105,27 @@ impl Check<'_> {
     ) {
         for nested in body
             .descendants()
-            .filter(|n| matches!(n.kind(), K::VarDeclarator | K::CatchParam))
+            .filter(|n| {
+                matches!(
+                    n.kind(),
+                    K::VarDeclarator | K::CatchParam | K::EnhancedForStmt | K::TypePattern
+                )
+            })
             .filter(|n| {
                 !n.ancestors()
                     .take_while(|a| a != body)
                     .any(|a| a.kind() == K::ClassBody)
             })
         {
-            if let Some(token) = nested
-                .child_tokens()
-                .find(|t| t.kind() == K::Ident && t.text() == name)
-            {
+            if binding_name(&nested).as_deref() == Some(name) {
+                let token = nested
+                    .child_tokens()
+                    .find(|t| t.kind() == K::Ident && t.text() == name)
+                    .map_or_else(|| nested.text_range(), |t| t.text_range());
                 self.emit(
                     "type/duplicate-resource",
                     format!("variable {name} conflicts with a resource"),
-                    absolute(token.text_range(), base),
+                    absolute(token, base),
                 );
             }
         }
@@ -2018,34 +2160,39 @@ impl Check<'_> {
         &mut self,
         statement: &SyntaxNode,
         owner: &TypeDeclShape,
+        class: Option<ClassId>,
+        method: &jux_stub::MethodDeclShape,
         name: &str,
         base: jux_base::Utf8Offset,
     ) {
+        let field = self.class_has_field(class, owner, name);
+        let parameter = method.params.iter().any(|param| param.name == name);
         for clause in statement
             .children()
             .filter(|n| matches!(n.kind(), K::CatchClause | K::FinallyClause))
         {
-            let shadowed = clause
-                .descendants()
-                .filter(|n| matches!(n.kind(), K::CatchParam | K::VarDeclarator))
-                .any(|n| {
-                    n.child_tokens()
-                        .any(|t| t.kind() == K::Ident && t.text() == name)
-                });
-            if !shadowed && !owner.fields.iter().any(|f| f.name == name) {
-                for reference in clause.descendants().filter(|n| {
-                    n.kind() == K::NameExpr && n.first_token().is_some_and(|t| t.text() == name)
-                }) {
-                    self.emit(
-                        "name/unresolved",
-                        format!("resource {name} is out of scope"),
-                        absolute(reference.text_range(), base),
-                    );
+            let Some(body) = clause.children().find(|n| n.kind() == K::Block) else {
+                continue;
+            };
+            for reference in body.descendants().filter(|n| {
+                n.kind() == K::NameExpr && n.first_token().is_some_and(|t| t.text() == name)
+            }) {
+                if field || parameter || lexically_bound(&reference, name) {
+                    continue;
                 }
+                self.emit(
+                    "name/unresolved",
+                    format!("resource {name} is out of scope"),
+                    absolute(reference.text_range(), base),
+                );
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resource checks thread body inference and declaration context"
+    )]
     fn check_resource_scope(
         &mut self,
         root: &SyntaxNode,
@@ -2053,6 +2200,7 @@ impl Check<'_> {
         spec: &SyntaxNode,
         method: &jux_stub::MethodDeclShape,
         owner: &TypeDeclShape,
+        class: Option<ClassId>,
         base: jux_base::Utf8Offset,
     ) {
         let Some(body) = statement.children().find(|n| n.kind() == K::Block) else {
@@ -2068,25 +2216,35 @@ impl Check<'_> {
                                 && n.text_range().start() < statement.text_range().start()
                                 && n.child_tokens()
                                     .any(|t| t.kind() == K::Ident && t.text() == name.text())
-                        }))
+                        })
+                        || self.class_has_field(class, owner, name.text()))
                 {
                     for nested in body
                         .descendants()
-                        .filter(|n| matches!(n.kind(), K::VarDeclarator | K::CatchParam))
+                        .filter(|n| {
+                            matches!(
+                                n.kind(),
+                                K::VarDeclarator
+                                    | K::CatchParam
+                                    | K::EnhancedForStmt
+                                    | K::TypePattern
+                            )
+                        })
                         .filter(|n| {
                             !n.ancestors()
                                 .take_while(|a| a != &body)
                                 .any(|a| a.kind() == K::ClassBody)
                         })
                     {
-                        if let Some(token) = nested
-                            .child_tokens()
-                            .find(|t| t.kind() == K::Ident && t.text() == name.text())
-                        {
+                        if binding_name(&nested).as_deref() == Some(name.text()) {
+                            let token = nested
+                                .child_tokens()
+                                .find(|t| t.kind() == K::Ident && t.text() == name.text())
+                                .map_or_else(|| nested.text_range(), |t| t.text_range());
                             self.emit(
                                 "type/duplicate-resource",
                                 format!("variable {} conflicts with a local variable", name.text()),
-                                absolute(token.text_range(), base),
+                                absolute(token, base),
                             );
                         }
                     }
@@ -2099,12 +2257,13 @@ impl Check<'_> {
             let previous_local = root
                 .descendants()
                 .filter(|n| {
-                    n.kind() == K::VarDeclarator
-                        && n.text_range().start() < statement.text_range().start()
+                    matches!(
+                        n.kind(),
+                        K::VarDeclarator | K::CatchParam | K::EnhancedForStmt | K::TypePattern
+                    ) && n.text_range().start() < statement.text_range().start()
                 })
                 .any(|n| {
-                    n.child_tokens()
-                        .any(|t| t.kind() == K::Ident && t.text() == name.text())
+                    binding_name(&n).as_deref() == Some(name.text())
                         && n.ancestors()
                             .find(|a| {
                                 matches!(
@@ -2126,7 +2285,7 @@ impl Check<'_> {
                 );
             }
             self.check_declared_resource_body(&body, name.text(), base);
-            self.check_resource_clauses(statement, owner, name.text(), base);
+            self.check_resource_clauses(statement, owner, class, method, name.text(), base);
         }
     }
 
@@ -2135,12 +2294,14 @@ impl Check<'_> {
         resource: &SyntaxNode,
         method: &jux_stub::MethodDeclShape,
         owner: &TypeDeclShape,
+        class: Option<ClassId>,
         facts: &jux_types::BodyInferenceResult,
         base: jux_base::Utf8Offset,
     ) {
         let type_node = resource
             .children()
             .find(|n| matches!(n.kind(), K::ClassType | K::PrimitiveType));
+        let decl = resource.children().find(|n| n.kind() == K::VarDeclarator);
         let expr = resource
             .children()
             .find(|n| matches!(n.kind(), K::NameExpr | K::FieldAccessExpr));
@@ -2163,13 +2324,16 @@ impl Check<'_> {
                     })
             });
         let Some(text) = text else { return };
+        if text.trim() == "var" {
+            return;
+        }
         let parameters: Vec<_> = owner
             .type_params
             .iter()
             .chain(&method.type_params)
             .cloned()
             .collect();
-        if self.resource_type(&text, &parameters) == Some(false) {
+        if self.resource_type(&text, &parameters, class) == Some(false) {
             let range = type_node
                 .as_ref()
                 .or(expr.as_ref())
@@ -2208,6 +2372,7 @@ impl Check<'_> {
         root: &SyntaxNode,
         method: &jux_stub::MethodDeclShape,
         owner: &TypeDeclShape,
+        class: Option<ClassId>,
         facts: &jux_types::BodyInferenceResult,
         base: jux_base::Utf8Offset,
     ) {
@@ -2225,7 +2390,7 @@ impl Check<'_> {
                 }
                 continue;
             };
-            self.check_resource_scope(root, &statement, &spec, method, owner, base);
+            self.check_resource_scope(root, &statement, &spec, method, owner, class, base);
             let mut names = FxHashSet::default();
             for resource in spec.children().filter(|n| n.kind() == K::Resource) {
                 if self
@@ -2253,8 +2418,8 @@ impl Check<'_> {
                         absolute(name.text_range(), base),
                     );
                 }
-                self.check_resource_expression(root, &resource, owner, method, facts, base);
-                self.check_resource_type_and_close(&resource, method, owner, facts, base);
+                self.check_resource_expression(root, &resource, owner, class, method, facts, base);
+                self.check_resource_type_and_close(&resource, method, owner, class, facts, base);
             }
         }
     }
@@ -2517,7 +2682,8 @@ impl Check<'_> {
             let base = map.body_anchors[index as usize].base;
             self.local_default_constructor_exceptions(root, base);
             self.check_catches(root, facts, base);
-            self.check_resources(root, method, ty, facts, base);
+            let owner = ClassId::new(db, file, map.body_anchors[index as usize].owner);
+            self.check_resources(root, method, ty, Some(owner), facts, base);
             self.check_switch_local_reads(root, base);
             for node in root
                 .descendants()

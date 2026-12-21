@@ -206,3 +206,52 @@ fn raw_value_assigned_to_parameterized_type_warns() {
         report.diagnostics
     );
 }
+
+#[test]
+fn qualified_receiver_and_overloads_select_the_resolved_varargs_declaration() {
+    let source = "class Other { <T> void f(T... xs) {} } class Target { void f(String s) {} } class C { void g(Target t, String s, java.util.List<String> xs) { t.f(s); new Other().f(xs); } }";
+    let report = analyze(source, &["-Xlint:unchecked"]);
+    let hits: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code.as_str() == "type/unchecked-generic-array-creation")
+        .collect();
+    assert_eq!(hits.len(), 1, "{:?}", report.diagnostics);
+    assert_eq!(
+        &source[hits[0].primary_span.range.to_usize_range()],
+        "new Other().f(xs)"
+    );
+}
+
+#[test]
+fn overloaded_methods_different_arity_are_resolved_by_signature() {
+    let source = "class C { static <T> void f(T... xs) {} static void f(String a, String b) {} void g(java.util.List<String> xs) { f(xs); f(\"a\", \"b\"); } }";
+    let report = analyze(source, &["-Xlint:unchecked"]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code.as_str() == "type/unchecked-generic-array-creation")
+            .count(),
+        1,
+        "{:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn suppression_requires_an_exact_category_value() {
+    let with = |annotations: &str| {
+        let source = format!(
+            "class C {{ static <T> void f(T... xs) {{}} {annotations} void g(java.util.List<String> x) {{ f(x); }} }}"
+        );
+        analyze(&source, &["-Xlint:unchecked"])
+            .diagnostics
+            .iter()
+            .filter(|d| d.code.as_str() == "type/unchecked-generic-array-creation")
+            .count()
+    };
+    assert_eq!(with("@SuppressWarnings(\"unchecked\")"), 0);
+    assert_eq!(with("@SuppressWarnings({\"unchecked\", \"rawtypes\"})"), 0);
+    assert_eq!(with("@SuppressWarnings(\"myunchecked\")"), 1);
+}

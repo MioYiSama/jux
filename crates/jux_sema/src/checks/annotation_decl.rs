@@ -3,7 +3,7 @@
 use super::Check;
 use jux_augment::class_members;
 use jux_db::{file_decl_shape, parse_skeleton};
-use jux_hir::{bytecode_class_data, resolve_class};
+use jux_hir::{binary_declaration, bytecode_class_data, resolve_class};
 use jux_stub::TypeKind;
 use jux_syntax::{SyntaxKind as K, SyntaxNode};
 use rustc_hash::FxHashSet;
@@ -254,6 +254,49 @@ impl Check<'_> {
         }
     }
 
+    fn binary_type_named(&self, name: &str) -> Option<std::sync::Arc<jux_stub::TypeDeclShape>> {
+        let db = self.db;
+        let view = self.file.view(db);
+        let shape = file_decl_shape(db, self.file);
+        let lookup = |path: &str| binary_declaration(db, view, path).map(|(_, ty)| ty);
+        if name.contains('.') {
+            return lookup(name);
+        }
+        for import in shape
+            .imports
+            .iter()
+            .filter(|import| !import.wildcard && !import.is_module)
+        {
+            if import.path.rsplit('.').next() == Some(name) {
+                return lookup(&import.path);
+            }
+        }
+        if let Some(package) = &shape.package {
+            if let Some(ty) = lookup(&format!("{package}.{name}")) {
+                return Some(ty);
+            }
+        } else if let Some(ty) = lookup(name) {
+            return Some(ty);
+        }
+        let mut found = None;
+        for import in shape
+            .imports
+            .iter()
+            .filter(|import| import.wildcard && !import.is_module)
+        {
+            if let Some(ty) = lookup(&format!("{}.{name}", import.path)) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ty);
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+        lookup(&format!("java.lang.{name}"))
+    }
+
     fn valid_element_type(
         &self,
         element: &SyntaxNode,
@@ -289,19 +332,7 @@ impl Check<'_> {
                 TypeKind::Annotation | TypeKind::Enum
             );
         }
-        let view = self.file.view(self.db);
-        let shape = file_decl_shape(self.db, self.file);
-        let imported = shape.imports.iter().find(|i| {
-            !i.wildcard && !i.is_static && i.path.rsplit('.').next() == Some(name.as_str())
-        });
-        let binary_name = if name.contains('.') {
-            name.clone()
-        } else if let Some(import) = imported {
-            import.path.clone()
-        } else {
-            format!("java.lang.{name}")
-        };
-        if let Some(binary) = bytecode_class_data(self.db, view, &binary_name) {
+        if let Some(binary) = self.binary_type_named(&name) {
             return matches!(binary.kind, TypeKind::Annotation | TypeKind::Enum);
         }
         // Unresolved references are diagnosed by name resolution, not guessed here.

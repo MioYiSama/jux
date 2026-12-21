@@ -279,3 +279,21 @@ fn redundant_qualified_superinterfaces_are_rejected() {
         "semantic/illegal-interface-super",
     );
 }
+
+#[test]
+fn static_interface_calls_through_parameters_and_fields() {
+    error(
+        "interface I { static void f() {} } class C { void m(I i) { i.«f»(); } }",
+        "semantic/static-interface-instance-call",
+    );
+    error(
+        "interface I { static void f() {} } class C { I i; void m() { i.«f»(); } }",
+        "semantic/static-interface-instance-call",
+    );
+    pass(
+        "interface I { static void f() {} } class A { void f() {} } class C { I i; void m() { A i = new A(); i.f(); } }",
+    );
+    pass(
+        "interface I { static void f() {} } class A { void f() {} } class C { I i; void m(A i) { i.f(); } }",
+    );
+}

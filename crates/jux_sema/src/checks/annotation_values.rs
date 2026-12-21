@@ -3,7 +3,8 @@
 use super::{Check, annotation_use, has, simple};
 use jux_augment::class_members;
 use jux_db::SourceFile;
-use jux_hir::resolve_class;
+use jux_db::file_decl_shape;
+use jux_hir::{binary_declaration, resolve_class};
 use jux_stub::TypeKind;
 use jux_syntax::{SyntaxKind as K, SyntaxNode};
 use rustc_hash::FxHashSet;
@@ -180,6 +181,16 @@ impl Check<'_> {
             return;
         }
         let expected = component.unwrap_or(expected);
+        if let Some(numeric) = numeric_value(expr) {
+            if !literal_compatible(expected, &numeric) {
+                self.emit(
+                    "type/annotation-value",
+                    format!("literal is not compatible with {}", simple(expected)),
+                    expr.text_range(),
+                );
+            }
+            return;
+        }
         if expr.kind() == K::LiteralExpr
             && let Some(token) = expr.first_token()
         {
@@ -187,21 +198,6 @@ impl Check<'_> {
             let compatible = match token.kind() {
                 K::TrueKw | K::FalseKw => expected == "boolean",
                 K::StringLiteral | K::TextBlockLiteral => expected == "String",
-                K::CharLiteral => matches!(
-                    expected,
-                    "byte" | "short" | "char" | "int" | "long" | "float" | "double"
-                ),
-                K::IntLiteral if token.text().ends_with(['l', 'L']) => {
-                    matches!(expected, "long" | "float" | "double")
-                }
-                K::IntLiteral => matches!(
-                    expected,
-                    "byte" | "short" | "char" | "int" | "long" | "float" | "double"
-                ),
-                K::FloatLiteral if token.text().ends_with(['f', 'F']) => {
-                    matches!(expected, "float" | "double")
-                }
-                K::FloatLiteral => expected == "double",
                 _ => true,
             };
             if !compatible {
@@ -259,6 +255,27 @@ impl Check<'_> {
             && class_members(self.db, id).kind == TypeKind::Enum
         {
             let ty = class_members(self.db, id);
+            if expr.kind() == K::FieldAccessExpr
+                && let Some(receiver) = expr.children().next()
+            {
+                let receiver_name = receiver
+                    .to_full_string()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>();
+                if !receiver_name.is_empty()
+                    && annotation_use::resolve(self, file, &receiver, &receiver_name) != Some(id)
+                {
+                    self.emit(
+                        "type/annotation-value",
+                        format!(
+                            "annotation element of type {expected} requires an enum constant of that type"
+                        ),
+                        expr.text_range(),
+                    );
+                    return;
+                }
+            }
             if !ty.enum_constants.iter().any(|n| n == last.text()) {
                 self.emit(
                     "type/annotation-value",
@@ -271,6 +288,40 @@ impl Check<'_> {
                 self.emit(
                     "type/annotation-value",
                     format!("enum constant {} is not in scope", last.text()),
+                    last.text_range(),
+                );
+            }
+        } else if let Some(binary) = self.binary_shape_named(expected)
+            && binary.kind == TypeKind::Enum
+        {
+            if expr.kind() == K::FieldAccessExpr
+                && let Some(receiver) = expr.children().next()
+            {
+                let receiver_name = receiver
+                    .to_full_string()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>();
+                let matches = resolve_class(self.db, self.file, &receiver_name)
+                    .is_some_and(|id| class_members(self.db, id).name == binary.name)
+                    || self
+                        .binary_shape_named(&receiver_name)
+                        .is_some_and(|shape| shape.name == binary.name);
+                if !matches {
+                    self.emit(
+                        "type/annotation-value",
+                        format!(
+                            "annotation element of type {expected} requires an enum constant of that type"
+                        ),
+                        expr.text_range(),
+                    );
+                    return;
+                }
+            }
+            if !binary.enum_constants.iter().any(|n| n == last.text()) {
+                self.emit(
+                    "type/annotation-value",
+                    format!("{} is not a constant of {expected}", last.text()),
                     last.text_range(),
                 );
             }

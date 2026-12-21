@@ -9,6 +9,12 @@ use jux_syntax::{SyntaxKind as K, SyntaxNode};
 use jux_types::MethodSignature;
 use rustc_hash::FxHashSet;
 
+enum ReceiverType {
+    Source(ClassId),
+    Binary(std::sync::Arc<TypeDeclShape>),
+    Shadowed,
+}
+
 fn parents(db: &dyn SourceDatabase, class: ClassId) -> (Vec<ClassId>, bool) {
     let mut found = Vec::new();
     let mut seen = FxHashSet::default();
@@ -597,7 +603,6 @@ impl Check<'_> {
     }
 
     fn static_interface_calls(&mut self, root: &SyntaxNode) {
-        let db = self.db;
         for call in root.descendants().filter(|n| n.kind() == K::CallExpr) {
             let Some(access) = call.children().find(|n| n.kind() == K::FieldAccessExpr) else {
                 continue;
@@ -614,31 +619,6 @@ impl Check<'_> {
             let Some(args) = call.children().find(|n| n.kind() == K::ArgList) else {
                 continue;
             };
-            let position = call.text_range().to_usize_range().start;
-            let mut variable_type = None;
-            for block in call.ancestors().filter(|n| n.kind() == K::Block) {
-                for local in block.children().filter(|n| {
-                    n.kind() == K::LocalVarDeclStmt
-                        && n.text_range().to_usize_range().start < position
-                }) {
-                    if local
-                        .children()
-                        .filter(|n| n.kind() == K::VarDeclarator)
-                        .any(|v| {
-                            v.child_tokens()
-                                .any(|t| t.kind() == K::Ident && t.text() == receiver_name.text())
-                        })
-                    {
-                        variable_type = local.children().find(|n| n.kind() == K::ClassType);
-                    }
-                }
-                if variable_type.is_some() {
-                    break;
-                }
-            }
-            let Some(variable_type) = variable_type else {
-                continue;
-            };
             let Some(class) = self.enclosing_class(&call) else {
                 continue;
             };
@@ -649,18 +629,19 @@ impl Check<'_> {
             else {
                 continue;
             };
-            let interface = class_members(db, owner);
-            if interface.kind != TypeKind::Interface {
-                continue;
-            }
-            let methods: Vec<_> = interface
-                .methods
-                .iter()
-                .filter(|m| {
-                    m.name == method_name.text() && m.params.len() == args.children().count()
-                })
-                .collect();
-            if !methods.is_empty() && methods.iter().all(|m| has(&m.modifiers, "static")) {
+            let arity = args.children().count();
+            let violation = match declaration {
+                ReceiverType::Source(owner) => Self::static_interface_violation(
+                    class_members(self.db, owner),
+                    method_name.text(),
+                    arity,
+                ),
+                ReceiverType::Binary(shape) => {
+                    Self::static_interface_violation(&shape, method_name.text(), arity)
+                }
+                ReceiverType::Shadowed => false,
+            };
+            if violation {
                 self.emit(
                     "semantic/static-interface-instance-call",
                     "static interface methods must be called through the interface type",
