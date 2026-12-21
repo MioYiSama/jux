@@ -28,8 +28,8 @@ pub use digest::{Digest, DigestHasher, ParseDigestError, Sha256Digest, Sha256Has
 pub use idx::{Arena, ArenaIter, FileId, Idx, IdxOverflowError, IdxRange, IdxRangeIter};
 pub use line_index::{LineIndex, TextTooLargeError};
 pub use spec::{
-    InvalidReleaseTargetError, InvalidSpecChannelError, PlatformApiError, PlatformApiMode,
-    ReleaseTarget, SpecChannel,
+    ExperimentalChannel, InvalidReleaseTargetError, InvalidSpecChannelError, PlatformApiError,
+    PlatformApiMode, ReleaseTarget, SpecChannel,
 };
 pub use text::{
     DisplayCol, InvalidRangeError, LineCol, LspPosition, TextOffsetOverflowError, Utf8Offset,
