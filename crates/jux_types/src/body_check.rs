@@ -102,6 +102,7 @@ struct Checker<'db> {
     body: BodyId,
     class: ClassId,
     vars: HashMap<String, Value>,
+    unclosed_resources: Vec<Utf8Range>,
     exhaustive_switches: std::collections::HashSet<Utf8Range>,
     has_local_types: bool,
     source_level: jux_base::ReleaseTarget,
@@ -129,6 +130,7 @@ pub fn infer_body(db: &dyn SourceDatabase, body: BodyId) -> BodyInferenceResult 
         body,
         class,
         vars: HashMap::new(),
+        unclosed_resources: Vec::new(),
         exhaustive_switches: std::collections::HashSet::new(),
         has_local_types: false,
         source_level: body.file(db).view(db).config(db).source_level,
@@ -185,16 +187,22 @@ pub fn infer_body(db: &dyn SourceDatabase, body: BodyId) -> BodyInferenceResult 
     }
     checker.check_lexical_types(&hir.root);
     cfg::analyze(&mut checker, &hir.root);
+    let mut resources = checker.unclosed_resources;
     for value in checker.vars.values() {
         if value.resource && !value.closed && !value.escaped {
-            checker.result.diagnostics.push(BodyDiagnostic {
-                code: "correctness/unclosed-resource",
-                message: "resource is not closed on all paths".into(),
-                range: value.range,
-                severity: Severity::Warning,
-                replacement: None,
-            });
+            resources.push(value.range);
         }
+    }
+    resources.sort_by_key(|range| (range.start(), range.end()));
+    resources.dedup();
+    for range in resources {
+        checker.result.diagnostics.push(BodyDiagnostic {
+            code: "correctness/unclosed-resource",
+            message: "resource is not closed on all paths".into(),
+            range,
+            severity: Severity::Warning,
+            replacement: None,
+        });
     }
     checker.result
 }
@@ -406,7 +414,11 @@ impl Checker<'_> {
                 }
                 // A different range shadows an outer binding, whose value is kept;
                 // new local/pattern bindings are dropped when leaving the scope.
-                Some(_) | None => {}
+                Some(_) | None => {
+                    if value.resource && !value.closed && !value.escaped {
+                        self.unclosed_resources.push(value.range);
+                    }
+                }
             }
         }
         self.vars = merged;
@@ -1677,7 +1689,13 @@ impl Checker<'_> {
         }
     }
 
-    fn selected(&mut self, site: &CallSite<'_>, method: &jux_stub::MethodDeclShape, marked: bool) {
+    fn selected(
+        &mut self,
+        site: &CallSite<'_>,
+        method: &jux_stub::MethodDeclShape,
+        marked: bool,
+        varargs: bool,
+    ) {
         let CallSite {
             node,
             method_name,
@@ -1687,7 +1705,15 @@ impl Checker<'_> {
             ..
         } = *site;
 
-        for (arg, param) in args.iter().zip(&method.params) {
+        for (index, arg) in args.iter().enumerate() {
+            let param = if varargs && index >= method.params.len().saturating_sub(1) {
+                method.params.last()
+            } else {
+                method.params.get(index)
+            };
+            let Some(param) = param else {
+                continue;
+            };
             let n = self
                 .result
                 .expr_types

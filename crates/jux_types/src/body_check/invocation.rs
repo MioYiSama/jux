@@ -1180,7 +1180,7 @@ impl<'db> Checker<'db> {
             .owner
             .class()
             .is_some_and(|id| null_marked(db, id, Some(method.declaration)));
-        self.selected(site, method.declaration, marked);
+        self.selected(site, method.declaration, marked, candidate.varargs);
         self.check_conversions(site, method, candidate);
         self.record_throws(site, method, bindings);
         let first_diagnostic = self.result.diagnostics.len();

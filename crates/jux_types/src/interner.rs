@@ -330,6 +330,16 @@ impl TypeInterner {
     ) -> TypeId {
         self.lub_inner(left, right, &is_subtype)
     }
+    fn wildcard_upper(&mut self, id: TypeId) -> TypeId {
+        match self.kind(id).cloned() {
+            Some(TypeKind::Wildcard(WildcardBound::Extends(upper))) => upper,
+            Some(TypeKind::Wildcard(WildcardBound::Unbounded | WildcardBound::Super(_))) => {
+                self.object()
+            }
+            _ => id,
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "exhaustive structural pair matching keeps the recursive LUB cases together"
@@ -403,18 +413,17 @@ impl TypeInterner {
                                 args.push(x);
                                 continue;
                             }
-                            let wildcard = if matches!(self.kind(x), Some(TypeKind::Wildcard(_)))
-                                || matches!(self.kind(y), Some(TypeKind::Wildcard(_)))
-                            {
+                            let left = self.wildcard_upper(x);
+                            let right = self.wildcard_upper(y);
+                            let upper = self.lub_inner(left, right, is_subtype);
+                            let wildcard = if matches!(
+                                self.kind(upper),
+                                Some(TypeKind::Declared { name, .. })
+                                    if name == "Object" || name == "java.lang.Object"
+                            ) {
                                 WildcardBound::Unbounded
                             } else {
-                                let upper = self.lub_inner(x, y, is_subtype);
-                                if matches!(self.kind(upper), Some(TypeKind::Declared { name, .. }) if name == "Object" || name == "java.lang.Object")
-                                {
-                                    WildcardBound::Unbounded
-                                } else {
-                                    WildcardBound::Extends(upper)
-                                }
+                                WildcardBound::Extends(upper)
                             };
                             args.push(self.intern(TypeKind::Wildcard(wildcard)));
                         }
@@ -505,6 +514,30 @@ mod tests {
             Some(TypeKind::Captured { .. })
         ));
     }
+    #[test]
+    fn lub_preserves_wildcard_upper_bounds() {
+        let mut types = TypeInterner::new();
+        let box_string = types.parse("Box<String>", Nullness::NonNull);
+        let box_char_seq = types.parse("Box<? extends CharSequence>", Nullness::NonNull);
+        assert_eq!(
+            types.lub(box_string, box_char_seq, |sub, sup| {
+                sub == "String" && sup == "CharSequence"
+            }),
+            box_char_seq
+        );
+        let box_number = types.parse("Box<? extends Number>", Nullness::NonNull);
+        let box_integer = types.parse("Box<? extends Integer>", Nullness::NonNull);
+        assert_eq!(
+            types.lub(box_number, box_integer, |sub, sup| {
+                sub == "Integer" && sup == "Number"
+            }),
+            box_number
+        );
+        let box_double = types.parse("Box<Integer>", Nullness::NonNull);
+        let box_generic = types.parse("Box<?>", Nullness::NonNull);
+        assert_eq!(types.lub(box_string, box_double, |_, _| false), box_generic);
+    }
+
     #[test]
     fn lub_uses_hierarchy_and_preserves_nullable() {
         let mut types = TypeInterner::new();

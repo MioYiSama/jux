@@ -141,6 +141,19 @@ fn java_features_and_pattern_coverage() {
 }
 
 #[test]
+fn varargs_checks_nullability_of_every_expanded_argument() {
+    error(
+        "@NullMarked class Example { void take(String... xs) {} \
+         void f(@Nullable String x) { take(\"a\", «x»); } }",
+        "nullness/nullable-assignment",
+    );
+    pass(
+        "@NullMarked class Example { void take(String... xs) {} \
+         void f() { take(\"a\", \"b\"); } }",
+    );
+}
+
+#[test]
 fn null_flow_assignment_and_checked_exceptions() {
     pass(
         "@NullMarked class Example { void f(@Nullable String text) { if(text!=null) text.length(); } }",
