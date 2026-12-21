@@ -8,8 +8,11 @@ use std::path::{Component, Path};
 ///
 /// Absolute paths beneath `cwd` lose the `cwd` prefix; relative paths lose a
 /// leading `.` component. Paths outside `cwd` keep their prefix, and
-/// components are joined with `/` regardless of platform separators.
+/// components are joined with `/` regardless of platform separators. Windows
+/// verbatim prefixes are removed when safe so normalized paths still match cwd.
 pub(crate) fn display_path(path: &Path, cwd: &Path) -> String {
+    let path = dunce::simplified(path);
+    let cwd = dunce::simplified(cwd);
     let display = if path.is_absolute() {
         path.strip_prefix(cwd).unwrap_or(path)
     } else {
@@ -196,6 +199,22 @@ mod tests {
             .join("Scratch.java");
         let expected = outside.to_string_lossy().replace('\\', "/");
         assert_eq!(display_path(&outside, &cwd), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn display_path_normalizes_verbatim_windows_prefixes() {
+        let cwd = Path::new(r"C:\Users\runner\project");
+        let verbatim = Path::new(r"\\?\C:\Users\runner\project\target\a.jar");
+        assert_eq!(display_path(verbatim, cwd), "target/a.jar");
+        assert_eq!(
+            display_path(
+                &cwd.join("target").join("a.jar"),
+                Path::new(r"\\?\C:\Users\runner\project")
+            ),
+            "target/a.jar"
+        );
+        assert_eq!(display_path(cwd, verbatim), "C:/Users/runner/project");
     }
 
     #[test]
