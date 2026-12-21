@@ -41,6 +41,7 @@ pub(crate) struct Project {
     pub(crate) files: HashMap<PathBuf, FileId>,
     pub(crate) archives: Arc<HashMap<PathBuf, PathBuf>>,
     pub(crate) gaps: Arc<Vec<String>>,
+    pub(crate) warnings: Vec<String>,
     roots: Vec<(PathBuf, CompilationViewInput)>,
     fallback: CompilationViewInput,
     external: CompilationViewInput,
@@ -62,15 +63,17 @@ impl Project {
             files: HashMap::new(),
             archives: Arc::default(),
             gaps: Arc::default(),
+            warnings: Vec::new(),
             roots: Vec::new(),
             fallback,
             external,
             external_root: normalize(&cache.join("lsp-sources")),
         }
     }
-    fn mount(layout: WorkspaceLayout, cache: &Path) -> Result<Self, String> {
+    fn mount(layout: WorkspaceLayout, cache: &Path, strict: bool) -> Result<Self, String> {
         let mut host = AnalysisHost::new(Some(cache.join("stubs")));
         let mut files = HashMap::new();
+        let mut warnings = Vec::new();
         let mut roots = Vec::new();
         let mut first = None;
         let mut external_view = CompilationView::default();
@@ -92,12 +95,24 @@ impl Project {
             roots.extend(paths.iter().map(|p| (normalize(p), module)));
             for source in sources {
                 let path = normalize(&source);
-                let text =
-                    fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let id = host
-                    .try_add_file(module, path.clone(), text.into())
-                    .map_err(|e| e.to_string())?;
-                files.insert(path, id);
+                let text = match fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(error) if strict && error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(format!("{}: {error}", path.display()));
+                    }
+                    Err(error) => {
+                        warnings.push(format!("cannot read {}: {error}", path.display()));
+                        continue;
+                    }
+                };
+                match host.try_add_file(module, path.clone(), text.into()) {
+                    Ok(id) => {
+                        files.insert(path, id);
+                    }
+                    Err(error) => {
+                        warnings.push(format!("cannot read {}: {error}", path.display()));
+                    }
+                }
             }
         }
         let fallback = first.unwrap_or_else(|| host.add_module(CompilationView::default()));
@@ -108,6 +123,7 @@ impl Project {
             files,
             archives: Arc::new(layout.archives),
             gaps: Arc::new(gaps),
+            warnings,
             roots,
             fallback,
             external,
@@ -211,33 +227,40 @@ pub(crate) struct Reload {
     pub(crate) changes: Receiver<WatchEvent>,
     pub(crate) loaded: Receiver<Loaded>,
     pub(crate) sequence: u64,
+    watch_error: Option<String>,
     _watch: Option<notify::RecommendedWatcher>,
 }
 impl Reload {
     pub(crate) fn new(config: &ServerConfig, loader: Arc<dyn WorkspaceLoader>) -> Self {
         let (events, changes) = unbounded::<WatchEvent>();
-        let watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            let Ok(event) = event else { return };
-            if event.kind.is_access() {
-                return;
-            }
-            if event.paths.iter().any(|path| build_file(path)) {
-                let _ = events.send(WatchEvent::BuildFile);
-            }
-            let java: Vec<_> = event
-                .paths
-                .into_iter()
-                .filter(|path| java_source_file(path) || !path.exists())
-                .collect();
-            if !java.is_empty() {
-                let _ = events.send(WatchEvent::JavaFiles(java));
-            }
-        })
-        .and_then(|mut w| {
-            w.watch(&config.root, RecursiveMode::Recursive)?;
-            Ok(w)
-        })
-        .ok();
+        let (watch, watch_error) =
+            match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let Ok(event) = event else { return };
+                if event.kind.is_access() {
+                    return;
+                }
+                if event.paths.iter().any(|path| build_file(path)) {
+                    let _ = events.send(WatchEvent::BuildFile);
+                }
+                let java: Vec<_> = event
+                    .paths
+                    .into_iter()
+                    .filter(|path| java_source_file(path) || !path.exists())
+                    .collect();
+                if !java.is_empty() {
+                    let _ = events.send(WatchEvent::JavaFiles(java));
+                }
+            })
+            .and_then(|mut w| {
+                w.watch(&config.root, RecursiveMode::Recursive)?;
+                Ok(w)
+            }) {
+                Ok(watch) => (Some(watch), None),
+                Err(error) => (
+                    None,
+                    Some(format!("cannot watch {}: {error}", config.root.display())),
+                ),
+            };
         let changes = if watch.is_some() {
             changes
         } else {
@@ -264,7 +287,7 @@ impl Reload {
                 } else {
                     loader.discover(&config.root)
                 };
-                let project = result.and_then(|layout| Project::mount(layout, &config.cache));
+                let project = result.and_then(|layout| Project::mount(layout, &config.cache, sync));
                 if tx.send(Loaded { sequence, project }).is_err() {
                     break;
                 }
@@ -275,8 +298,12 @@ impl Reload {
             changes,
             loaded: results,
             sequence: 0,
+            watch_error,
             _watch: watch,
         }
+    }
+    pub(crate) fn watch_error(&self) -> Option<&str> {
+        self.watch_error.as_deref()
     }
     pub(crate) fn request(&mut self, sync: bool) {
         self.sequence += 1;
@@ -309,7 +336,8 @@ mod tests {
             archives: HashMap::new(),
             gaps: Vec::new(),
         };
-        let mut project = Project::mount(layout, &cache).expect("project mounts");
+        let mut project = Project::mount(layout, &cache, false).expect("project mounts");
+        assert!(project.warnings.is_empty(), "{:?}", project.warnings);
         let workspace = project.files[&normalize(&source)];
         let external = cache.join("lsp-sources/stubs/digest/Ext.java");
         fs::create_dir_all(external.parent().expect("external parent"))

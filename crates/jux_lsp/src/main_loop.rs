@@ -97,6 +97,12 @@ pub(crate) fn run(
         loading: true,
     };
     state.status();
+    if let Some(error) = state.reload.watch_error() {
+        state.notify(
+            "window/showMessage",
+            json!({"type": 2, "message": format!("jux: file watching unavailable: {error}; use jux.syncProject to reload")}),
+        );
+    }
     state.reload.request(false);
     let mut last_rss_trace = std::time::Instant::now();
     loop {
@@ -213,10 +219,17 @@ impl MainLoop {
                     doc.lint = Arc::new(self.loader.lint(path));
                     doc.format = Arc::new(self.loader.format(path));
                 }
+                let warnings = std::mem::take(&mut project.warnings);
                 self.project = project;
                 self.stamp.environment += 1;
                 self.index = None;
                 allocator::release();
+                if !warnings.is_empty() {
+                    self.warn(&format!(
+                        "jux: skipped unreadable sources: {}",
+                        warnings.join("; ")
+                    ));
+                }
                 Ok(Value::Null)
             }
             Err(reason) => {
