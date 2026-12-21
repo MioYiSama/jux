@@ -406,71 +406,46 @@ fn release_target_rejects_classfile_major_overflow() {
 #[cfg(feature = "serde")]
 #[test]
 fn release_target_serde_rejects_unrepresentable_feature() {
-    use serde::de::value::{Error as DeError, U16Deserializer};
-
-    let too_new = <ReleaseTarget as serde::Deserialize>::deserialize(
-        U16Deserializer::<DeError>::new(u16::MAX),
-    );
-    assert!(
-        too_new.is_err(),
-        "serde must reject features whose classfile major overflows u16"
-    );
-
-    let max_target = <ReleaseTarget as serde::Deserialize>::deserialize(
-        U16Deserializer::<DeError>::new(u16::MAX - 44),
-    )
-    .expect("max representable feature deserializes");
+    let max_target: ReleaseTarget =
+        serde_json::from_str("65491").expect("max representable feature deserializes");
     assert_eq!(
         max_target,
         ReleaseTarget::try_new(65491).expect("65491 is valid")
     );
-}
+    assert_eq!(
+        serde_json::to_string(&max_target).expect("serialize max target"),
+        "65491"
+    );
+    assert_eq!(
+        serde_json::to_string(&ReleaseTarget::JAVA_25).expect("serialize Java 25"),
+        "25"
+    );
 
-#[cfg(feature = "serde")]
-fn deserialize_channel_payload(
-    profile: &'static str,
-    build_id: &'static str,
-) -> Result<SpecChannel, serde::de::value::Error> {
-    use std::collections::BTreeMap;
-
-    use serde::de::value::{MapAccessDeserializer, MapDeserializer};
-
-    // Mirrors the externally tagged JSON shape:
-    // {"Experimental":{"profile":"...","build_id":"..."}}.
-    let mut payload = BTreeMap::new();
-    payload.insert("profile", profile);
-    payload.insert("build_id", build_id);
-    let mut outer = BTreeMap::new();
-    outer.insert("Experimental", payload);
-    let map = MapDeserializer::<_, serde::de::value::Error>::new(outer.into_iter());
-    <SpecChannel as serde::Deserialize>::deserialize(MapAccessDeserializer::new(map))
+    for json in ["65492", "65535"] {
+        let error = serde_json::from_str::<ReleaseTarget>(json)
+            .expect_err("feature whose classfile major overflows u16 must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported Java release target"),
+            "unexpected error for {json}: {error}"
+        );
+    }
+    assert!(serde_json::from_str::<ReleaseTarget>("6").is_err());
 }
 
 #[cfg(feature = "serde")]
 #[test]
 fn spec_channel_serde_rejects_invalid_segments() {
-    let invalid_profile = deserialize_channel_payload("a:b", "c")
-        .expect_err("profile with namespace separator must be rejected");
-    assert!(
-        invalid_profile
-            .to_string()
-            .contains("invalid experimental spec channel profile"),
-        "unexpected error: {invalid_profile}"
-    );
-
-    let invalid_build = deserialize_channel_payload("valhalla", "bad build")
-        .expect_err("build id with whitespace must be rejected");
-    assert!(
-        invalid_build
-            .to_string()
-            .contains("invalid experimental spec channel build_id"),
-        "unexpected error: {invalid_build}"
-    );
-
-    let parsed = deserialize_channel_payload("valhalla", "jdk-29-valhalla-ea+12")
-        .expect("valid experimental channel deserializes");
     let expected =
         SpecChannel::experimental("valhalla", "jdk-29-valhalla-ea+12").expect("valid channel");
+    let serialized = serde_json::to_string(&expected).expect("serialize experimental channel");
+    assert_eq!(
+        serialized,
+        r#"{"Experimental":{"profile":"valhalla","build_id":"jdk-29-valhalla-ea+12"}}"#
+    );
+
+    let parsed: SpecChannel = serde_json::from_str(&serialized).expect("round trip");
     assert_eq!(parsed, expected);
     assert_eq!(
         parsed.cache_namespace(),
@@ -481,6 +456,34 @@ fn spec_channel_serde_rejects_invalid_segments() {
         "experimental:valhalla:jdk-29-valhalla-ea+12"
     );
     assert!(!parsed.is_stable());
+
+    let stable_json = serde_json::to_string(&SpecChannel::Stable).expect("serialize stable");
+    assert_eq!(stable_json, r#""Stable""#);
+    assert_eq!(
+        serde_json::from_str::<SpecChannel>(&stable_json).expect("stable round trip"),
+        SpecChannel::Stable
+    );
+
+    let invalid_profile =
+        serde_json::from_str::<SpecChannel>(r#"{"Experimental":{"profile":"a:b","build_id":"c"}}"#)
+            .expect_err("profile with namespace separator must be rejected");
+    assert!(
+        invalid_profile
+            .to_string()
+            .contains("invalid experimental spec channel profile"),
+        "unexpected error: {invalid_profile}"
+    );
+
+    let invalid_build = serde_json::from_str::<SpecChannel>(
+        r#"{"Experimental":{"profile":"valhalla","build_id":"bad build"}}"#,
+    )
+    .expect_err("build id with whitespace must be rejected");
+    assert!(
+        invalid_build
+            .to_string()
+            .contains("invalid experimental spec channel build_id"),
+        "unexpected error: {invalid_build}"
+    );
 
     // Direct construction of malformed payloads is impossible outside this
     // module: ExperimentalChannel fields are private and its only constructor

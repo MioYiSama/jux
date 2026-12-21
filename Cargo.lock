@@ -1027,6 +1027,7 @@ dependencies = [
  "blake3",
  "memchr",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "unicode-width",
