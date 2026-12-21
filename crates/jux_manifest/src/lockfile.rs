@@ -259,15 +259,39 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    let creation_permissions = if permissions.is_none() {
+        Some(default_creation_permissions(parent)?)
+    } else {
+        None
+    };
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(bytes)?;
     if let Some(permissions) = permissions {
         temporary.as_file().set_permissions(permissions)?;
         temporary.persist(path).map_err(|error| error.error)?;
     } else {
+        #[cfg(unix)]
+        if let Some(permissions) = creation_permissions {
+            temporary.as_file().set_permissions(permissions)?;
+        }
         temporary
             .persist_noclobber(path)
             .map_err(|error| error.error)?;
     }
     Ok(())
+}
+
+// Derive the process umask without changing it by reading a throwaway file
+// created with the standard 0o666 mode.
+#[cfg(unix)]
+fn default_creation_permissions(parent: &Path) -> io::Result<fs::Permissions> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = tempfile::Builder::new()
+        .prefix(".jux-mode-")
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(parent)?;
+    let mode = probe.as_file().metadata()?.permissions().mode() & 0o777;
+    Ok(fs::Permissions::from_mode(mode))
 }

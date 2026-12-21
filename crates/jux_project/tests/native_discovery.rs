@@ -25,6 +25,28 @@ fn tool_configuration_does_not_hide_maven() {
 }
 
 #[test]
+fn inline_package_table_is_discovered_as_native_project() {
+    let dir = tempfile::tempdir().expect("workspace");
+    fs::write(
+        dir.path().join("jux.toml"),
+        "package = { name = 'inline-sample' }\n",
+    )
+    .expect("manifest");
+    fs::write(
+        dir.path().join("pom.xml"),
+        "<project><artifactId>example</artifactId></project>",
+    )
+    .expect("pom");
+    let jdk = dir.path().join("jdk");
+    fs::create_dir(&jdk).expect("JDK fixture");
+    fs::write(jdk.join("release"), "JAVA_VERSION=\"21\"\n").expect("JDK release");
+    let model = discover(dir.path(), None, Some(jdk.to_str().expect("UTF-8 path")))
+        .expect("discover native project");
+    assert_eq!(model.build_system, BuildSystemKind::Jux);
+    assert_eq!(model.modules[0].name, "inline-sample");
+}
+
+#[test]
 fn native_manifest_has_priority_and_missing_lock_is_partial() {
     let dir = tempfile::tempdir().expect("workspace");
     fs::write(

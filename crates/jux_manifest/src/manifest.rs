@@ -738,11 +738,11 @@ pub fn has_project_or_workspace_manifest(text: &str) -> Result<bool, ManifestErr
         .map_err(|e: toml_edit::TomlError| ManifestError::new("<manifest>", e.to_string()))?;
     Ok(doc
         .get("package")
-        .and_then(toml_edit::Item::as_table)
+        .and_then(toml_edit::Item::as_table_like)
         .is_some()
         || doc
             .get("workspace")
-            .and_then(toml_edit::Item::as_table)
+            .and_then(toml_edit::Item::as_table_like)
             .is_some_and(|w| w.contains_key("members")))
 }
 

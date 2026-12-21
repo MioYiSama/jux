@@ -89,22 +89,42 @@ fn replace_file_impl(
 }
 
 pub(crate) fn create_file_safely(path: &Path, content: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    let permissions = default_creation_permissions(parent_for(path))?;
     let mut temp = temp_for(path)?;
     temp.write_all(content)?;
     temp.flush()?;
+    #[cfg(unix)]
+    temp.as_file().set_permissions(permissions)?;
     temp.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(())
 }
 
-fn temp_for(path: &Path) -> io::Result<tempfile::NamedTempFile> {
-    let parent = path
-        .parent()
+// Derive the process umask without changing it by reading a throwaway file
+// created with the standard 0o666 mode.
+#[cfg(unix)]
+fn default_creation_permissions(parent: &Path) -> io::Result<fs::Permissions> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = tempfile::Builder::new()
+        .prefix(".jux-mode-")
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(parent)?;
+    let mode = probe.as_file().metadata()?.permissions().mode() & 0o777;
+    Ok(fs::Permissions::from_mode(mode))
+}
+
+fn parent_for(path: &Path) -> &Path {
+    path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn temp_for(path: &Path) -> io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()
         .prefix(".jux-write-")
         .suffix(".tmp")
-        .tempfile_in(parent)
+        .tempfile_in(parent_for(path))
 }
 
 #[cfg(test)]

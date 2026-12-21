@@ -59,6 +59,33 @@ fn declaration_order_defaults_and_toolchain_aliases() {
 }
 
 #[test]
+fn manifest_detection_accepts_inline_tables() {
+    for text in [
+        "package = { name = 'app' }",
+        "workspace = { members = ['app'] }",
+        "[package]\nname = 'app'",
+    ] {
+        assert!(
+            has_project_or_workspace_manifest(text).expect("valid TOML"),
+            "{text}"
+        );
+    }
+    for text in [
+        "",
+        "# only a comment\n",
+        "[dependencies]",
+        "workspace = {}",
+        "package = 'not a table'",
+    ] {
+        assert!(
+            !has_project_or_workspace_manifest(text).expect("valid TOML"),
+            "{text}"
+        );
+    }
+    assert!(has_project_or_workspace_manifest("package = {").is_err());
+}
+
+#[test]
 fn repository_credentials_are_rejected_in_all_forms() {
     for text in [
         "[[repositories]]\nid='a'\nurl='https://user:secret@example.com'",
