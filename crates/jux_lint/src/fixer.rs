@@ -74,8 +74,12 @@ fn improves_parse(errors: usize, best_errors: usize) -> bool {
     errors < best_errors
 }
 
-fn break_after_full_candidate<E>(first_candidate: bool, accepted: &[E]) -> bool {
+fn break_after_full_candidate<E, M>(first_candidate: bool, _metric: M, accepted: &[E]) -> bool {
     first_candidate && accepted.len() > 1
+}
+
+fn stop_at_zero_errors<E>(_first_candidate: bool, errors: usize, _accepted: &[E]) -> bool {
+    errors == 0
 }
 
 #[expect(
@@ -90,13 +94,18 @@ fn select_best<E, T, M: Copy>(
     mut evaluate: impl FnMut(&[E]) -> Option<(T, M)>,
     no_worse: impl Fn(M, M) -> bool,
     improves: impl Fn(M, M) -> bool,
-    should_break: impl Fn(bool, &[E]) -> bool,
+    should_break: impl Fn(bool, M, &[E]) -> bool,
 ) -> Option<T> {
     let mut accepted: Vec<E> = Vec::new();
     let (mut best, mut best_metric) = match initial {
         Some((value, metric)) => (Some(value), Some(metric)),
         None => (None, None),
     };
+    if let Some(metric) = best_metric
+        && should_break(true, metric, &accepted)
+    {
+        return best;
+    }
     for edits in candidates {
         let old_len = accepted.len();
         if old_len != 0 && !can_extend(&accepted, &edits) {
@@ -114,7 +123,7 @@ fn select_best<E, T, M: Copy>(
         if best_metric.is_none_or(|best| improves(metric, best)) {
             best_metric = Some(metric);
             best = Some(value);
-            if should_break(old_len == 0, &accepted) {
+            if should_break(old_len == 0, metric, &accepted) {
                 break;
             }
         }
@@ -295,7 +304,7 @@ impl LintEngine {
                 },
                 |errors, baseline| errors <= baseline,
                 improves_parse,
-                |_, _| false,
+                stop_at_zero_errors,
             );
             let Some((next, next_parsed)) = next else {
                 return FixResult {
@@ -339,7 +348,7 @@ mod tests {
             },
             no_worse_counts,
             improves_counts,
-            |_, _| false,
+            |_, _, _| false,
         );
         assert_eq!(best, Some(1));
     }
@@ -361,7 +370,7 @@ mod tests {
             },
             no_worse_counts,
             improves_counts,
-            |_, _| false,
+            |_, _, _| false,
         );
         assert_eq!(best, Some(1));
         assert_eq!(
@@ -417,7 +426,7 @@ mod tests {
             |accepted| Some((*accepted.last().expect("accepted edit"), 0usize)),
             |errors, baseline| errors <= baseline,
             improves_parse,
-            |_, _| false,
+            |_, _, _| false,
         );
         assert_eq!(best, Some(99));
 
@@ -435,8 +444,48 @@ mod tests {
             },
             |errors, baseline| errors <= baseline,
             improves_parse,
-            |_, _| false,
+            |_, _, _| false,
         );
         assert_eq!(best, Some(2));
+    }
+
+    #[test]
+    fn syntax_selection_stops_evaluating_after_zero_errors() {
+        let mut evaluations = 0;
+        let best = select_best(
+            0usize,
+            Some((0usize, 0usize)),
+            [vec![1], vec![2]],
+            |_, _| true,
+            |accepted| {
+                evaluations += 1;
+                Some((*accepted.last().expect("accepted edit"), 0usize))
+            },
+            |errors, baseline| errors <= baseline,
+            improves_parse,
+            stop_at_zero_errors,
+        );
+        assert_eq!(best, Some(0));
+        assert_eq!(evaluations, 0);
+
+        let mut evaluations = 0;
+        let best = select_best(
+            1usize,
+            Some((0usize, 1usize)),
+            [vec![1], vec![2], vec![3]],
+            |_, _| true,
+            |accepted| {
+                evaluations += 1;
+                Some((
+                    *accepted.last().expect("accepted edit"),
+                    usize::from(evaluations > 1),
+                ))
+            },
+            |errors, baseline| errors <= baseline,
+            improves_parse,
+            stop_at_zero_errors,
+        );
+        assert_eq!(best, Some(1));
+        assert_eq!(evaluations, 1);
     }
 }
