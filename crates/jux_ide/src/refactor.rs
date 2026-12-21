@@ -34,6 +34,10 @@ fn selected(ctx: &Context<'_>, range: Utf8Range) -> Option<SyntaxNode> {
         .find(|node| node.text_range() == range && pure_expression(node))
 }
 
+fn usable_local_type(ty: &str) -> bool {
+    !ty.is_empty() && !matches!(ty, "var" | "null") && !ty.contains('|') && !ty.contains("capture")
+}
+
 fn fresh(source: &str, prefix: &str) -> String {
     let mut candidate = prefix.to_owned();
     let mut suffix = 2;
@@ -148,6 +152,9 @@ pub fn extract_method(ctx: &Context<'_>, range: Utf8Range) -> Option<Action> {
         let r = node.text_range();
         let name = source.get(r.start().as_usize()..r.end().as_usize())?;
         let (_, ty) = facts.locals.iter().find(|(local, _)| local == name)?;
+        if !usable_local_type(ty) {
+            return None;
+        }
         if !args.iter().any(|(existing, _)| *existing == name) {
             args.push((name, ty));
         }
@@ -397,6 +404,9 @@ pub fn extract_statements(ctx: &Context<'_>, range: Utf8Range) -> Option<Action>
             }
             let name = source.get(r.start().as_usize()..r.end().as_usize())?;
             let (_, ty) = facts.locals.iter().find(|(local, _)| local == name)?;
+            if !usable_local_type(ty) {
+                return None;
+            }
             if written.as_deref() == Some(name) && defined {
                 continue;
             }
@@ -418,7 +428,7 @@ pub fn extract_statements(ctx: &Context<'_>, range: Utf8Range) -> Option<Action>
     } else {
         "void"
     };
-    if result_type.is_empty() || result_type == "var" {
+    if result_type != "void" && !usable_local_type(result_type) {
         return None;
     }
     let name = fresh(source, "extracted");
@@ -709,25 +719,34 @@ mod tests {
     }
 
     #[test]
-    fn control_flow_bindings_are_rejected_conservatively() {
-        let method_cases = [
+    fn control_flow_bindings_use_known_types_and_reject_unknown_ones() {
+        // Cursor facts now supply declared types for enhanced-for and catch
+        // bindings, so extraction can safely pass them as typed parameters.
+        let typed_method_cases = [
             (
                 "class A {\n  String m(java.util.List<String> list) {\n    for (String x : list) {\n      return x + \"!\";\n    }\n    return \"\";\n  }\n}",
                 "x + \"!\"",
-            ),
-            (
-                "class A {\n  String m(Object o) {\n    if (o instanceof String s) {\n      return s + \"!\";\n    }\n    return \"\";\n  }\n}",
-                "s + \"!\"",
+                "x",
+                "String",
             ),
             (
                 "class A {\n  String m() {\n    try {\n      return \"\";\n    } catch (RuntimeException e) {\n      return e + \"!\";\n    }\n  }\n}",
                 "e + \"!\"",
+                "e",
+                "RuntimeException",
             ),
         ];
-        for (source, selection) in method_cases {
+        for (source, selection, binding, ty) in typed_method_cases {
+            let (action, rewritten) = refactor_and_check(source, selection, extract_method)
+                .unwrap_or_else(|| panic!("extract_method is offered for `{selection}`"));
+            let inserted = &action.edits[1].1.text;
             assert!(
-                refactor_and_check(source, selection, extract_method).is_none(),
-                "extract_method must reject untyped binding for `{selection}`"
+                inserted.contains(&format!("private String extracted({ty} {binding})")),
+                "{selection}: {inserted}"
+            );
+            assert!(
+                rewritten.contains(&format!("extracted({binding})")),
+                "{selection}: {rewritten}"
             );
             assert!(
                 refactor_and_check(source, selection, extract_local).is_some(),
@@ -735,26 +754,61 @@ mod tests {
             );
         }
 
-        let statement_cases = [
+        // Pattern bindings are still absent from cursor local facts, so method
+        // extraction must stay conservative until their type is available.
+        let pattern_method_source = "class A {\n  String m(Object o) {\n    if (o instanceof String s) {\n      return s + \"!\";\n    }\n    return \"\";\n  }\n}";
+        assert!(
+            refactor_and_check(pattern_method_source, "s + \"!\"", extract_method).is_none(),
+            "extract_method must reject a pattern binding without a known type"
+        );
+        assert!(
+            refactor_and_check(pattern_method_source, "s + \"!\"", extract_local).is_some(),
+            "extract_local does not need the binding type"
+        );
+
+        let typed_statement_cases = [
             (
                 "class A {\n  String m(java.util.List<String> list) {\n    for (String x : list) {\n      x = x + \"!\";\n    }\n    return \"\";\n  }\n}",
                 "x = x + \"!\";",
-            ),
-            (
-                "class A {\n  String m(Object o) {\n    if (o instanceof String s) {\n      s = s + \"!\";\n    }\n    return \"\";\n  }\n}",
-                "s = s + \"!\";",
+                "private String extracted(String x)",
+                "x = extracted(x);",
             ),
             (
                 "class A {\n  String m() {\n    try {\n      return \"\";\n    } catch (RuntimeException e) {\n      e = null;\n      return \"\";\n    }\n  }\n}",
                 "e = null;",
+                "private RuntimeException extracted()",
+                "e = extracted();",
             ),
         ];
-        for (source, selection) in statement_cases {
-            assert!(
-                refactor_and_check(source, selection, extract_statements).is_none(),
-                "extract_statements must reject untyped binding for `{selection}`"
-            );
+        for (source, selection, signature, invocation) in typed_statement_cases {
+            let (action, rewritten) = refactor_and_check(source, selection, extract_statements)
+                .unwrap_or_else(|| panic!("extract_statements is offered for `{selection}`"));
+            let inserted = &action.edits[1].1.text;
+            assert!(inserted.contains(signature), "{selection}: {inserted}");
+            assert!(rewritten.contains(invocation), "{selection}: {rewritten}");
         }
+
+        let pattern_statement_source = "class A {\n  String m(Object o) {\n    if (o instanceof String s) {\n      s = s + \"!\";\n    }\n    return \"\";\n  }\n}";
+        assert!(
+            refactor_and_check(
+                pattern_statement_source,
+                "s = s + \"!\";",
+                extract_statements
+            )
+            .is_none(),
+            "extract_statements must reject a pattern binding without a known type"
+        );
+
+        let multi_catch_source = "class A {\n  String m() {\n    try {\n      return \"\";\n    } catch (RuntimeException | Error e) {\n      return e + \"!\";\n    }\n  }\n}";
+        assert!(
+            refactor_and_check(multi_catch_source, "e + \"!\"", extract_method).is_none(),
+            "extract_method must reject a multi-catch union type as a parameter"
+        );
+        let multi_catch_statements = "class A {\n  String m() {\n    try {\n      return \"\";\n    } catch (RuntimeException | Error e) {\n      e = null;\n      return \"\";\n    }\n  }\n}";
+        assert!(
+            refactor_and_check(multi_catch_statements, "e = null;", extract_statements).is_none(),
+            "extract_statements must reject a multi-catch union type as a helper signature"
+        );
     }
 
     #[test]

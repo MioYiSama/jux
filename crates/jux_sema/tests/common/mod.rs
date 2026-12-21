@@ -24,11 +24,20 @@ pub(super) fn pass(source: &str) {
 }
 
 pub(super) fn error(marked: &str, code: &str) {
+    error_with_parse_status(marked, code, true);
+}
+
+pub(super) fn error_with_parse_status(marked: &str, code: &str, parse_ok: bool) {
     let (prefix, rest) = marked.split_once('«').expect("marked start");
     let (token, suffix) = rest.split_once('»').expect("marked end");
     let source = format!("{prefix}{token}{suffix}");
     let report = analyze(&source);
-    assert!(report.parse.ok(), "{source}: {:?}", report.parse.errors());
+    assert_eq!(
+        report.parse.ok(),
+        parse_ok,
+        "{source}: {:?}",
+        report.parse.errors()
+    );
     let range = prefix.len()..prefix.len() + token.len();
     assert!(
         report

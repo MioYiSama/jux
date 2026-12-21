@@ -1,7 +1,7 @@
 //! Declaration-site generics, Java method erasure and inherited signatures.
 
 mod common;
-use common::{error, pass};
+use common::{error, error_with_parse_status, pass};
 
 #[test]
 fn erasure_is_distinct_from_overriding() {
@@ -57,7 +57,13 @@ fn inherited_conflicts_require_a_common_override() {
 
 #[test]
 fn parameter_bounds_and_class_literals() {
-    error("class A { void f(«void» a){} }", "semantic/void-parameter");
+    // The parser rejects `void` parameter types before semantic checks run; the
+    // semantic diagnostic must still be emitted at the exact token range.
+    error_with_parse_status(
+        "class A { void f(«void» a){} }",
+        "semantic/void-parameter",
+        false,
+    );
     error(
         "class A { void f(«final» A this){} }",
         "semantic/receiver-modifier",
@@ -116,9 +122,12 @@ fn generic_type_uses_and_creation() {
         "class Box<T> {} class C { Box«<String, Integer>» b; }",
         "semantic/type-argument-arity",
     );
-    error(
+    // Bare primitive type arguments are rejected by the parser as non-reference
+    // types; the semantic check must still report at the argument's range.
+    error_with_parse_status(
         "class Box<T> {} class C { Box<«int»> b; }",
         "semantic/primitive-type-argument",
+        false,
     );
     pass(
         "class Base {} class Derived extends Base {} class Box<T extends Base> {} class C { Box<Derived> b; }",
