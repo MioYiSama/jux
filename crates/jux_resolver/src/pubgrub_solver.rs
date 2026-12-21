@@ -14,8 +14,8 @@ use crate::{Dependency, ResolveError};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Package {
     Root,
-    Artifact(GroupArtifact, Vec<ExclusionPattern>),
-    Constraint(GroupArtifact),
+    Artifact(ArtifactIdentity, Vec<ExclusionPattern>),
+    Constraint(ArtifactIdentity),
     Capability(GroupArtifact),
 }
 
@@ -23,10 +23,59 @@ impl fmt::Display for Package {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Root => f.write_str("workspace"),
-            Self::Artifact(ga, _) => ga.fmt(f),
-            Self::Constraint(ga) => write!(f, "version constraint for {ga}"),
+            Self::Artifact(identity, _) => identity.fmt(f),
+            Self::Constraint(identity) => write!(f, "version constraint for {identity}"),
             Self::Capability(ga) => write!(f, "capability {ga}"),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ArtifactIdentity {
+    group: String,
+    artifact: String,
+    kind: String,
+    classifier: String,
+}
+
+impl ArtifactIdentity {
+    fn from_dep(dep: &jux_maven::Dependency) -> Self {
+        let (group, artifact, kind, classifier) = dep.management_key();
+        Self {
+            group: group.to_owned(),
+            artifact: artifact.to_owned(),
+            kind: kind.to_owned(),
+            classifier: classifier.to_owned(),
+        }
+    }
+
+    fn group_artifact(&self) -> GroupArtifact {
+        GroupArtifact {
+            group: self.group.clone(),
+            artifact: self.artifact.clone(),
+        }
+    }
+
+    fn key(&self) -> String {
+        crate::solver::artifact_key(
+            &self.group,
+            &self.artifact,
+            Some(&self.kind),
+            Some(&self.classifier),
+        )
+    }
+}
+
+impl fmt::Display for ArtifactIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.group, self.artifact)?;
+        if self.kind != "jar" || !self.classifier.is_empty() {
+            write!(f, ":{}", self.kind)?;
+            if !self.classifier.is_empty() {
+                write!(f, ":{}", self.classifier)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -56,13 +105,6 @@ fn constrain(requirements: &mut Requirements, package: Package, range: Ranges<Ch
         .or_insert(range);
 }
 
-fn identity(dep: &jux_maven::Dependency) -> GroupArtifact {
-    GroupArtifact {
-        group: dep.group.clone(),
-        artifact: dep.artifact.clone(),
-    }
-}
-
 struct Provider<'a> {
     poms: &'a EffectivePomResolver<'a>,
     roots: &'a [Dependency],
@@ -84,7 +126,11 @@ impl Provider<'_> {
         }
         let constraint: VersionConstraint = text.parse()?;
         let mut range = Ranges::empty();
-        for version in self.poms.repository().versions(&identity(dep))? {
+        for version in self
+            .poms
+            .repository()
+            .versions(&ArtifactIdentity::from_dep(dep).group_artifact())?
+        {
             let version: MavenVersion = version.parse()?;
             if constraint.contains(&version) {
                 range = range.union(&Ranges::singleton(Choice::Version(version)));
@@ -128,19 +174,24 @@ impl Provider<'_> {
                 }
             }
             let range = self.constraint(&dep)?;
-            let ga = identity(&dep);
+            let identity = ArtifactIdentity::from_dep(&dep);
             let exclusions = crate::solver::extend_exclusions(inherited.to_vec(), dep.exclusions);
-            constrain(&mut requirements, Package::Artifact(ga, exclusions), range);
+            constrain(
+                &mut requirements,
+                Package::Artifact(identity, exclusions),
+                range,
+            );
         }
         Ok(requirements)
     }
 
     fn component(
         &self,
-        ga: &GroupArtifact,
+        identity: &ArtifactIdentity,
         version: &MavenVersion,
         inherited: &[ExclusionPattern],
     ) -> Result<Requirements, MavenError> {
+        let ga = identity.group_artifact();
         let mut coord = ArtifactCoord {
             group: ga.group.clone(),
             artifact: ga.artifact.clone(),
@@ -176,7 +227,7 @@ impl Provider<'_> {
         // corresponding virtual package to its own version; otherwise absence is valid.
         constrain(
             &mut requirements,
-            Package::Constraint(ga.clone()),
+            Package::Constraint(identity.clone()),
             Ranges::singleton(Choice::Version(version.clone())),
         );
         for dep in constraints.into_iter().filter(|dep| dep.version.is_some()) {
@@ -185,7 +236,7 @@ impl Provider<'_> {
                 .union(&Ranges::singleton(Choice::Absent));
             constrain(
                 &mut requirements,
-                Package::Constraint(identity(&dep)),
+                Package::Constraint(ArtifactIdentity::from_dep(&dep)),
                 range,
             );
         }
@@ -194,6 +245,8 @@ impl Provider<'_> {
                 group: cap.group,
                 artifact: cap.name,
             };
+            // Capability names remain group/name. They never install artifacts, and only
+            // default jar artifacts query Gradle capabilities, so the provider GA suffices.
             constrain(
                 &mut requirements,
                 Package::Capability(capability),
@@ -232,13 +285,13 @@ impl DependencyProvider for Provider<'_> {
         if matches!(package, Package::Constraint(_)) && range.contains(&Choice::Absent) {
             return Ok(Some(Choice::Absent));
         }
-        let (Package::Artifact(ga, _) | Package::Constraint(ga)) = package else {
+        let (Package::Artifact(identity, _) | Package::Constraint(identity)) = package else {
             return Ok(None);
         };
         let mut versions = self
             .poms
             .repository()
-            .versions(ga)?
+            .versions(&identity.group_artifact())?
             .into_iter()
             .map(|version| version.parse::<MavenVersion>().map(Choice::Version))
             .collect::<Result<Vec<_>, _>>()?;
@@ -267,8 +320,8 @@ impl DependencyProvider for Provider<'_> {
                 });
                 self.constraints(roots, false, &[])?
             }
-            (Package::Artifact(ga, inherited), Choice::Version(version)) => {
-                self.component(ga, version, inherited)?
+            (Package::Artifact(identity, inherited), Choice::Version(version)) => {
+                self.component(identity, version, inherited)?
             }
             _ => Requirements::default(),
         };
@@ -294,8 +347,10 @@ pub(crate) fn solve(
         Ok(solution) => Ok(solution
             .into_iter()
             .filter_map(|(package, choice)| {
-                if let (Package::Artifact(ga, _), Choice::Version(version)) = (package, choice) {
-                    Some((ga.to_string(), version.to_string()))
+                if let (Package::Artifact(identity, _), Choice::Version(version)) =
+                    (package, choice)
+                {
+                    Some((identity.key(), version.to_string()))
                 } else {
                     None
                 }

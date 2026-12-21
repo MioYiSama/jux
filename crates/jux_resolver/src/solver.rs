@@ -280,6 +280,19 @@ pub(crate) fn gradle_variant(
     }
 }
 
+pub(crate) fn artifact_key(
+    group: &str,
+    artifact: &str,
+    kind: Option<&str>,
+    classifier: Option<&str>,
+) -> String {
+    format!(
+        "{group}:{artifact}:{}:{}",
+        kind.unwrap_or("jar"),
+        classifier.unwrap_or("")
+    )
+}
+
 pub(crate) fn extend_exclusions(
     mut inherited: Vec<ExclusionPattern>,
     added: Vec<ExclusionPattern>,
@@ -541,12 +554,11 @@ fn role_graph(
         if !visible(profile, role, &scope) {
             continue;
         }
-        let key = format!(
-            "{}:{}:{}:{}",
-            dep.group,
-            dep.artifact,
-            dep.kind.as_deref().unwrap_or("jar"),
-            dep.classifier.as_deref().unwrap_or("")
+        let key = artifact_key(
+            &dep.group,
+            &dep.artifact,
+            dep.kind.as_deref(),
+            dep.classifier.as_deref(),
         );
         let first = seen.insert(key.clone());
         let exclusions = extend_exclusions(pending.exclusions, std::mem::take(&mut dep.exclusions));
@@ -554,12 +566,12 @@ fn role_graph(
             if !first {
                 continue;
             }
-        } else if !expanded.insert((key, scope.clone(), exclusions.clone())) {
+        } else if !expanded.insert((key.clone(), scope.clone(), exclusions.clone())) {
             continue;
         }
         let ga = format!("{}:{}", dep.group, dep.artifact);
         let version = selected
-            .get(&ga)
+            .get(&key)
             .cloned()
             .map_or_else(|| select_version(client, &dep), Ok)?;
         let mut coord = ArtifactCoord {
