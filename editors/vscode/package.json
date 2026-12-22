@@ -80,14 +80,14 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "check": "tsc --noEmit -p ./"
-  },
-  "dependencies": {
-    "vscode-languageclient": "^9.0.0"
+    "check": "tsc --noEmit -p ./",
+    "vscode:prepublish": "esbuild src/extension.ts --bundle --minify --platform=node --target=node18 --format=cjs --external:vscode --outfile=out/extension.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
-    "typescript": "^5.0.0"
+    "esbuild": "^0.28.2",
+    "typescript": "^5.0.0",
+    "vscode-languageclient": "^9.0.0"
   }
 }
