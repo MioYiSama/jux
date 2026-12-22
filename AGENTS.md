@@ -5,3 +5,16 @@
 - Use `workspace.dependencies` to manage every dependency.
 - Verify Windows build with `cargo-xwin`.
 - Remember to update `tests/fuzz/Cargo.lock` when the jux version changes.
+
+## CI Economy
+
+Minimize CI runs and runner minutes:
+
+- Test/lint/build locally first; never debug via CI.
+- Batch fixes into one push; add `[skip ci]` for docs/non-code edits.
+- Never re-run passing or unaffected jobs.
+- Retry ONLY the failed job, never the whole workflow.
+- Max 1 retry for flakes; read logs and fix root cause before re-running.
+- Cancel superseded in-progress runs on new pushes.
+- Pass fast checks before heavy/matrix suites; minimize manual trigger scope.
+- Stop and report infra/auth/quota failures—do not retry.
